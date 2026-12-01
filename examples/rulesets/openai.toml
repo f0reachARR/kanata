@@ -1,0 +1,13 @@
+# The OpenAI API with an API key ("Authorization: Bearer <key>").
+[rulesets.openai]
+description = "OpenAI API and its API key"
+
+[rulesets.openai.slots.api_key]
+placeholder = "sk-proj-{id}"
+hints = { env = ["OPENAI_API_KEY"] }
+
+[[rulesets.openai.inject]]
+slot = "api_key"
+hosts = ["api.openai.com"]
+header = "authorization"
+refresh_on_status = [401]

@@ -1,0 +1,111 @@
+# Deployment and security
+
+## Interception
+
+kanata runs unprivileged and never changes the firewall itself. `kanata nft-rules` prints the
+nftables rules for the settings; the operator (or the caller that creates clients) applies them.
+
+- **redirect** (`listen.interception = "redirect"`): `REDIRECT` in the host or network namespace
+  that clients' traffic passes through. The original destination is read from the socket. Works
+  for traffic forwarded through the proxy host too.
+- **tproxy**: the proxy host is the clients' gateway and `TPROXY` delivers connections to
+  `listen.transparent`. Also apply `kanata nft-rules --routes`. Needs `CAP_NET_ADMIN`.
+- **none**: no interception. Clients reach the listeners directly, for example because the
+  fake-ip range is routed to the proxy host. Only ports 80 and 443 are known.
+
+Listening on ports 80 and 443 directly needs `CAP_NET_BIND_SERVICE`.
+
+All TCP from clients goes to the proxy whatever the port: ports and `tunnel` rules change at run
+time, so nftables does not decide them. The generated rules drop UDP other than DNS (QUIC
+included), other protocols, IPv6 when `dns.range6` is not set (with `--interface`), and clients'
+connections to the proxy host's other services (metrics). DNS over TLS (port 853) reaches the
+proxy like any TCP and is refused unless a rule allows it; DNS over HTTPS is refused unless a rule
+allows the resolver.
+
+When interception is missing, clients' traffic leaves without the proxy and the proxy cannot
+notice. Check it when setting up:
+
+```sh
+sudo kanata nft-rules -s /etc/kanata/kanata.toml --check
+# from a client:
+curl http://proxy.internal/v1/whoami
+```
+
+`tests/netns/run.sh` sets up a client in a network namespace and checks the whole path.
+
+## Trusting source addresses
+
+Clients are recognized by source address only. This is safe only when the network prevents
+spoofing: a veth or tap per client, source address checks on the router, security groups.
+Make sure of this before deploying. PROXY protocol from a trusted L4 load balancer is not
+supported yet.
+
+## DNS
+
+With `dns.mode = "fake-ip"` the proxy answers every query with an address from a reserved range,
+per client, and never asks upstream. Route the range to the proxy (or hold it on the proxy host
+for ports 80 and 443 only). Queries cannot carry data out, every connection is named (also SSH),
+and connections to real addresses are refused (`direct-ip`). Tools that look at real addresses
+see fake ones, and a name that does not exist only fails when connecting (502 for HTTP).
+
+`tunnel` relays TCP by name without looking at it. Keys stay in the client, and what is sent
+cannot be narrowed (for example which repositories over SSH). When keys must not reach clients,
+or repositories must be narrowed, use HTTPS with token injection instead. `passthrough` and
+`tunnel` cannot stop a client from reaching another site on the same CDN.
+
+## IAM permissions
+
+The proxy host's role needs:
+
+- `ssm:GetParameter` on the parameters (narrow by path, e.g.
+  `arn:aws:ssm:ap-northeast-1:123456789012:parameter/agents/*`), and `kms:Decrypt` for
+  `SecureString` keys.
+- `secretsmanager:GetSecretValue` on the secrets.
+- `sts:AssumeRole` on roles named by `assume_role`.
+
+Clients must not reach the metadata endpoint: link-local addresses are refused unless listed in
+`private.allow`.
+
+## Who may change what
+
+kanata checks the configuration's consistency but not who asked for it. Before calling the admin
+API, the caller should check:
+
+- Who may combine which secret source and secret with which destination. Anyone who can write
+  rulesets, profiles or secrets can send any value the proxy can read to a destination they
+  choose. `allow_refs` narrows the refs per source.
+- Who may add `allow_private`, `passthrough` and `tunnel` rules.
+- Who may change clients' sources (they decide who gets which permissions).
+- Which warnings require confirmation (`derived-rule-widens`, `wildcard-inject`,
+  `nested-client-delete`).
+
+## Invariants
+
+1. Real values leave the proxy only in injected requests to upstreams: never in the admin API,
+   logs, metrics, responses to clients, or on disk.
+2. Clients reach neither the admin API, nor the secret sources, nor the proxy host's metadata
+   endpoint.
+3. When the configuration cannot be used, the client is unknown, or fetching a value fails, the
+   request is stopped. When there is no value or no assignment, it is sent without injecting.
+4. A client's placeholders and assignments are never used for another client's requests.
+5. The upstream is chosen by name (SNI, Host, or the fake-ip name), never by the address the
+   client dialed.
+6. Injection happens only over decrypted TLS unless a rule says `plaintext = true`.
+7. Upstream connections are not shared between clients.
+
+## Not protected
+
+- **Response bodies.** An API that echoes the injected value, or issues credentials (STS, OAuth
+  token exchange), hands an equally strong value to the client. Narrow destinations and the
+  permissions of the assigned credentials.
+- **Exfiltration through allowed destinations.** What can be sent to an allowed destination can
+  leave through it.
+- **Values in memory.** Values are wiped when dropped, but network buffers are not; this keeps
+  values in memory briefly, it is not a guarantee.
+
+## Not implemented yet
+
+- Signing (`sign`, AWS SigV4) and slots with fields, request context for brokers (`context`,
+  `deny`): the extension part of the design.
+- Admin API over mutual TLS (only the Unix socket), PROXY protocol, per-profile CAs.
+- Stores shared by several proxies (the interface allows it; only SQLite exists).

@@ -1,0 +1,100 @@
+# Admin API
+
+The admin API listens on a Unix socket (`admin.socket`, mode 600). Clients of the proxy cannot
+reach it. Authentication and authorization of people (who may change which ruleset) belong to the
+caller in front of the API; kanata records the socket peer of every change in the audit log.
+
+```sh
+curl --unix-socket /run/kanata/admin.sock http://kanata/v1/config
+```
+
+## Versions
+
+Every response about the configuration carries `ETag: "<generation>"`. Changes accept
+`If-Match: "<generation>"`; a stale one is refused with 412. Without `If-Match`, a change is made
+against the configuration the proxy currently has. The generation is assigned by the store and
+also appears in logs and metrics.
+
+Every change is validated first; nothing changes when validation fails (422 with `errors` and
+`warnings`). `?dry_run=true` returns the result of validation and the affected clients without
+applying. In `static` mode changes are refused with 409 (dry runs still work).
+
+## Configuration
+
+| Request | |
+| --- | --- |
+| `GET /v1/config` | The whole configuration |
+| `PUT /v1/config` | Replace it |
+| `GET /v1/{kind}` | `secret_sources`, `secrets`, `rulesets`, `profiles` or `clients` |
+| `GET`, `PUT`, `DELETE /v1/{kind}/{name}` | One resource |
+| `GET /v1/history?limit=` | Past generations (who, when, what) |
+| `GET /v1/history/{generation}` | A past configuration, while kept (the last 50) |
+| `POST /v1/rollback` | `{"generation": n}`: apply a past configuration as a new generation |
+| `GET /v1/nodes` | The generation each proxy sharing the store applied |
+| `GET /v1/capabilities` | API versions and features |
+| `GET /v1/schema` | The JSON Schema of the configuration |
+
+A successful change returns:
+
+```json
+{ "generation": 13, "report": { "errors": [], "warnings": [] }, "affected_clients": ["ws-12"], "dry_run": false }
+```
+
+## Checking before changing
+
+`POST /v1/validate` validates a whole configuration (`{"config": {...}}`) or one change
+(`{"kind": "rulesets", "name": "guard", "resource": {...}}`, `"resource": null` to delete) and
+returns `errors`, `warnings` and `affected_clients`. Warnings carry the rule, the related rule
+and the affected clients and profiles as data.
+
+`POST /v1/evaluate` tells what would happen to a request, without fetching any secret:
+
+```json
+{ "client": "ws-12", "host": "api.github.com", "port": 443, "method": "DELETE",
+  "path": "/repos/o/r", "headers": ["authorization"] }
+```
+
+`source` may be given instead of `client`, `headers` may be an object of names and values, and
+`config` evaluates against a configuration that is not applied. A request log line is accepted as
+is. The answer has the decision, the reason, the rule that decided (with its origin), the inject
+rules whose conditions fit (`candidates`) and the planned injections with the chosen secrets.
+
+`GET /v1/clients/{name}/effective` returns the rules in effect for a client, in evaluation order,
+with their origin (`ruleset`, `index`, `derived_from`) and `shadowed` for rules that never match.
+
+## Secrets and placeholders
+
+| Request | |
+| --- | --- |
+| `GET /v1/secrets` | Each secret's state (last success, last error, cache expiry, use counts, where it is assigned) and each source's health. Never values |
+| `POST /v1/secrets/{name}/refresh` | Drop the cached value (on every proxy sharing the store) |
+| `GET /v1/placeholders?client=` | Issued placeholders with the slots' hints (issuing missing ones for the client) |
+| `POST /v1/placeholders` | `{"client", "slot", "placeholder"}`: register an already issued value |
+
+## Logs and health
+
+`GET /v1/logs?client=&decision=&limit=&follow=true` returns recent records as JSON Lines and,
+with `follow`, keeps streaming. `GET /healthz`, `/readyz` and `/metrics` are served here and on
+`admin.metrics`. The proxy is ready when its configuration is usable and its listeners are up; a
+secret source being down does not make it unready.
+
+## Refusal codes
+
+Blocked requests are answered with this JSON and the header `x-kanata-reason`:
+
+```json
+{ "error": "blocked by kanata", "reason": "not-allowed", "host": "example.com", "hint": "..." }
+```
+
+| Code | Status | Why |
+| --- | --- | --- |
+| `not-allowed`, `path-denied`, `bad-path` | 403 | Traffic rules |
+| `no-sni`, `sni-host-mismatch` | 403 | No SNI, or SNI and Host disagree |
+| `placeholder-to-unbound-host` | 403 | A placeholder sent where it is not injected |
+| `client-unknown`, `client-expired` | 403 | The source matches no client, or it expired |
+| `private-address` | 403 | The name resolves to an internal address |
+| `dns-host-mismatch`, `direct-ip` | 403 | The fake-ip name and SNI/Host disagree, or an address that was not given out |
+| `unscannable-body` | 403 | `on_unscannable = "block"` |
+| `secret-unavailable` | 503 | Fetching a value failed |
+| `rate-limited` | 503 | Per-client limits of broker queries |
+| `store-unavailable` | 503 | The configuration cannot be used |

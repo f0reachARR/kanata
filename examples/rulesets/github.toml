@@ -1,0 +1,25 @@
+# GitHub over HTTPS with a token: the REST API and git (Basic credentials, any user name).
+[rulesets.github]
+description = "GitHub API and git over HTTPS with a token"
+
+[rulesets.github.slots.token]
+placeholder = "ghp_{id}"
+hints = { env = ["GH_TOKEN", "GITHUB_TOKEN"] }
+
+[[rulesets.github.inject]]
+slot = "token"
+hosts = ["api.github.com"]
+header = "authorization"
+
+[[rulesets.github.inject]]
+slot = "token"
+hosts = ["github.com"]
+header = "authorization"
+format = "basic-password"
+username = "x-access-token"
+
+# Downloads that need no token.
+[[rulesets.github.rules]]
+hosts = ["codeload.github.com", "objects.githubusercontent.com", "raw.githubusercontent.com"]
+methods = ["GET", "HEAD"]
+action = "allow"

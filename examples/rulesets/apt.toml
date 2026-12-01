@@ -1,0 +1,8 @@
+# Debian and Ubuntu package mirrors (read only, plain HTTP and HTTPS).
+[rulesets.apt]
+description = "Debian and Ubuntu package mirrors"
+
+[[rulesets.apt.rules]]
+hosts = ["deb.debian.org", "security.debian.org", "archive.ubuntu.com", "security.ubuntu.com", "*.archive.ubuntu.com"]
+methods = ["GET", "HEAD"]
+action = "allow"

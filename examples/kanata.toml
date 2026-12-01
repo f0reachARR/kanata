@@ -1,0 +1,27 @@
+# Settings for one proxy in front of clients on 10.250.0.0/16 (see docs/configuration.md).
+state_dir = "/var/lib/kanata"
+mode = "static"
+config_file = "/etc/kanata/config.toml"
+internal_host = "proxy.internal"
+
+[listen]
+http = ["0.0.0.0:8080"]
+https = ["0.0.0.0:8443"]
+transparent = ["0.0.0.0:8000"]
+interception = "redirect"
+
+[admin]
+socket = "/run/kanata/admin.sock"
+metrics = "127.0.0.1:9090"
+
+[dns]
+mode = "fake-ip"
+listen = ["10.250.0.1:5353"]
+range = "198.18.0.0/15"
+
+[secrets]
+file_refs = ["/etc/kanata/secrets/"]
+
+[log]
+file = "/var/log/kanata/requests.jsonl"
+audit = "/var/log/kanata/audit.jsonl"

@@ -410,3 +410,37 @@ to = "unix:/run/chloe/ask.sock"
         assert!(toml::from_str::<Settings>("state_dir = \"/x\"\nfoo = 1").is_err());
     }
 }
+
+#[cfg(test)]
+mod examples {
+    /// The examples are valid together.
+    #[test]
+    fn examples_are_valid() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples");
+        let settings =
+            super::Settings::load(std::path::Path::new(&format!("{root}/kanata.toml"))).unwrap();
+        let mut text = std::fs::read_to_string(format!("{root}/config.toml")).unwrap();
+        let mut rulesets: Vec<_> = std::fs::read_dir(format!("{root}/rulesets"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        rulesets.sort();
+        for path in rulesets {
+            text.push('\n');
+            text.push_str(&std::fs::read_to_string(path).unwrap());
+        }
+        let config = kanata_policy::Config::from_toml(&text).unwrap();
+        let (snapshot, report) = kanata_policy::compile(&config, &settings.policy_settings());
+        assert!(report.is_ok(), "{:#?}", report.errors);
+        let ws = snapshot.unwrap();
+        let ws = &ws.client("ws-12").unwrap().effective;
+        assert!(ws.rules.iter().any(|r| r.id == "anthropic/inject/0/allow"));
+        // Only the openai ruleset is unused.
+        let unused: Vec<_> = report
+            .warnings
+            .iter()
+            .filter(|w| w.code == "unused-ruleset")
+            .collect();
+        assert_eq!(unused.len(), 1, "{unused:#?}");
+    }
+}

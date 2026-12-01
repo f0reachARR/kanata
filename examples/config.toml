@@ -1,0 +1,39 @@
+# A configuration using the example rulesets (see docs/configuration.md).
+# Build it with: cat examples/config.toml examples/rulesets/*.toml > /etc/kanata/config.toml
+api_version = "v1"
+
+[secret_sources.prod-ssm]
+type = "aws-ssm"
+region = "ap-northeast-1"
+cache_ttl = "5m"
+allow_refs = ["/agents/"]
+
+[secrets.anthropic-team-a]
+source = "prod-ssm"
+ref = "/agents/team-a/anthropic_api_key"
+
+[secrets.github-team-a]
+source = "prod-ssm"
+ref = "/agents/team-a/github_token"
+
+[rulesets.guard]
+description = "Rules for every client"
+
+[[rulesets.guard.rules]]
+name = "github-no-delete"
+hosts = ["api.github.com"]
+methods = ["DELETE"]
+action = "deny"
+
+[profiles.team-a]
+rulesets = ["guard", "anthropic", "github", "apt"]
+hint = "{host} is not allowed; ask in #infra"
+
+[profiles.team-a.secrets]
+"anthropic.api_key" = "anthropic-team-a"
+"github.token" = "github-team-a"
+
+[[clients]]
+name = "ws-12"
+source = "10.250.0.4/30"
+profile = "team-a"

@@ -1,0 +1,13 @@
+# The Anthropic API with an API key.
+[rulesets.anthropic]
+description = "Anthropic API and its API key"
+
+[rulesets.anthropic.slots.api_key]
+placeholder = "sk-ant-api03-{id}"
+hints = { env = ["ANTHROPIC_API_KEY"] }
+
+[[rulesets.anthropic.inject]]
+slot = "api_key"
+hosts = ["api.anthropic.com"]
+header = "x-api-key"
+refresh_on_status = [401]

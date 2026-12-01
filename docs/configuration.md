@@ -1,0 +1,266 @@
+# Configuration
+
+kanata reads two kinds of configuration.
+
+- **Settings** (`kanata.toml`): proxy-wide settings read at startup — listeners, interception,
+  DNS, the CA, the state directory. The admin API never changes them; restart to apply changes.
+- **The configuration** (resources): secret sources, secrets, rulesets, profiles and clients.
+  It changes while the proxy runs, through the admin API (`managed` mode) or a file (`static`
+  mode). Files are TOML, the API speaks JSON, and both follow the same schema
+  ([docs/schema/config.schema.json](schema/config.schema.json), also `kanata schema`).
+
+Unknown keys and unknown `api_version`s are refused everywhere, so an older proxy never reads a
+newer configuration loosely.
+
+## Settings
+
+```toml
+state_dir = "/var/lib/kanata"          # the store (SQLite) and the generated CA
+mode = "managed"                        # or "static"
+config_file = "/etc/kanata/config.toml" # static: the source of truth; managed: seeds an empty store
+default_profile = "guest"               # optional, for sources matching no client
+internal_host = "proxy.internal"
+internal_host_aliases = ["ca.chloe.internal"]
+
+[listen]
+http = ["0.0.0.0:8080"]        # clients' port 80
+https = ["0.0.0.0:8443"]       # clients' port 443
+transparent = ["0.0.0.0:8000"] # any port (needs interception)
+interception = "redirect"      # "redirect", "tproxy" or "none"
+
+[admin]
+socket = "/run/kanata/admin.sock"  # mode 600
+metrics = "127.0.0.1:9090"         # /healthz, /readyz, /metrics
+
+[dns]
+mode = "fake-ip"            # "fake-ip", "resolve" or "off"
+listen = ["10.250.0.1:53"]
+range = "198.18.0.0/15"     # fake-ip addresses for IPv4
+# range6 = "fd00:198::/64"  # AAAA is answered only with an IPv6 range
+ttl = 60
+max_per_client = 4096
+rate_per_client = 100.0     # queries per second
+# upstream = "1.1.1.1:53"   # resolve
+# answer = "10.250.0.1"     # resolve: the address for names the client cannot reach
+
+[ca]
+# cert = "/etc/kanata/ca.pem"  # generated in state_dir when omitted
+# key = "/etc/kanata/ca.key"
+# publish = ["/etc/kanata/old-ca.pem"]  # also served by /ca.pem while moving to a new CA
+
+[upstream]
+# proxy = "http://proxy.corp:3128"     # names are still resolved and checked by kanata
+# ca = ["/etc/ssl/corp-ca.pem"]        # extra CAs trusted for upstream TLS
+# connect_to = ["example.com:443=127.0.0.1:8443"]  # development and tests
+
+[private]
+# Internal ranges reachable by `allow_private` rules even though they are loopback, link-local
+# or the proxy's own addresses (private ranges need only `allow_private`).
+allow = []
+
+[secrets]
+file_refs = ["/etc/kanata/secrets/"]   # what `file` sources may read
+env_refs = ["KANATA_SECRET_"]          # what `env` sources may read
+
+[log]
+file = "/var/log/kanata/requests.jsonl"  # standard output when omitted; reopened on SIGHUP
+audit = "/var/log/kanata/audit.jsonl"
+memory = 1000                            # recent records per client for GET /v1/logs
+
+[limits]
+body_scan = 1048576        # bodies up to this size are inspected
+handshake_timeout = "10s"
+connect_timeout = "10s"
+
+# Requests to these internal names are forwarded with the client's name in x-proxy-client.
+[[forward]]
+host = "ask.chloe.internal"
+to = "unix:/run/chloe/ask.sock"
+```
+
+`SIGHUP` reopens the log files and, in `static` mode, reloads the configuration file (which is
+also reloaded when it changes). A file that does not validate is reported and the running
+configuration is kept; at startup it stops the proxy.
+
+## Resources
+
+Resource names use lower-case letters, digits, `-` and `_`, up to 63 characters.
+
+### Secret sources
+
+```toml
+[secret_sources.prod-ssm]
+type = "aws-ssm"           # aws-ssm, aws-secretsmanager, 1password-connect, grpc, file, env
+region = "ap-northeast-1"
+assume_role = "arn:aws:iam::123456789012:role/kanata-read"   # optional
+cache_ttl = "5m"           # default 5m; "0s" disables the cache
+max_stale = "10m"          # use an expired value this long when fetching fails (default: never)
+timeout = "5s"             # default 2s for grpc, 5s otherwise
+allow_refs = ["/agents/"]  # refs secrets of this source may use
+```
+
+| Type | `ref` | Other keys |
+| --- | --- | --- |
+| `aws-ssm` | parameter name, optionally `:<version>` or `:<label>` | `region`, `assume_role` |
+| `aws-secretsmanager` | name or ARN, optionally `#<stage>`; a secret's `field` picks a JSON key | `region`, `assume_role` |
+| `1password-connect` | `op://<vault>/<item>/[<section>/]<field>` | `url`, `token_env` or `token_file`, `ca` |
+| `grpc` | passed to the broker | `endpoint` (`unix:<path>` or `https://host:port`), `ca`, `cert`, `key` |
+| `file` | path (limited by `secrets.file_refs`) | |
+| `env` | variable name (limited by `secrets.env_refs`) | |
+
+Values are kept in memory only and never written to disk or logs. Not-found and denied answers
+are cached for 10 seconds. Values with an expiry (from brokers) are cached until a minute before
+it and refreshed in the background.
+
+### Secrets
+
+```toml
+[secrets.anthropic-team-a]
+source = "prod-ssm"
+ref = "/agents/team-a/anthropic_api_key"
+# field = "token"   # aws-secretsmanager: a key of a JSON secret
+```
+
+A secret is a reference; it never holds the value.
+
+### Rulesets
+
+A ruleset bundles traffic rules, inject rules and slots. Any part may be omitted.
+
+```toml
+[rulesets.github]
+description = "GitHub over HTTPS with a token"
+
+[rulesets.github.slots.token]
+placeholder = "ghp_{id}"                 # {id} becomes random characters
+hints = { env = ["GH_TOKEN"] }           # returned to callers as is
+
+[[rulesets.github.rules]]
+name = "no-delete"
+hosts = ["api.github.com"]
+methods = ["DELETE"]
+action = "deny"
+
+[[rulesets.github.inject]]
+slot = "token"
+hosts = ["api.github.com"]
+header = "authorization"                 # "Bearer <placeholder>" works: the placeholder is replaced
+```
+
+#### Traffic rules (`rules`)
+
+| Key | Meaning |
+| --- | --- |
+| `name` | Optional; the id is `<ruleset>/rules/<name or index>` |
+| `hosts` | Required. `example.com` or `*.example.com` (subdomains only, never the apex) |
+| `ports` | Default 80 and 443 |
+| `methods`, `paths` | Optional. Paths are globs: `*` within a segment, `**` for any segments; matched after normalization, case-insensitively |
+| `action` | `allow`, `deny`, `passthrough` (relay TLS without decrypting), `tunnel` (relay any TCP by name; needs `fake-ip`) |
+| `allow_private` | Allow private addresses (and ranges in `private.allow`) |
+| `on_unscannable` | `allow` (default) or `block`: bodies that cannot be inspected (compressed or too large) from clients holding placeholders |
+
+Rules are evaluated in order; the first match decides; nothing matching is blocked.
+`passthrough` and `tunnel` rules cannot have methods or paths and must not overlap other rules.
+
+#### Inject rules (`inject`)
+
+| Key | Meaning |
+| --- | --- |
+| `slot` | Required. A slot of the same ruleset |
+| `hosts`, `ports`, `methods`, `paths` | Where to inject. Ports default to 443 (TLS only) |
+| `query` | Conditions on query values (`{ service = "git-upload-pack" }`, `*` allowed) |
+| `in` | `header` (default), `query` or `body` |
+| `header` | For `in = "header"` |
+| `param` | For `in = "query"` or `"body"` (form or top-level JSON key) |
+| `format` | `replace` (default) or `basic-password` (the password of Basic credentials) |
+| `username` | With `basic-password`: the user name to send |
+| `mode` | `replace` (default) or `set` (add the header whatever the client sent) |
+| `keys` | Named keys taken out of the request to choose the secret (below) |
+| `allow` | `false` stops the derived allow rule |
+| `plaintext` | `true` also injects over plain HTTP |
+| `allow_private` | Copied to the derived rule |
+| `refresh_on_status` | Drop the cached value when the upstream answers these statuses (at most every 30s) |
+
+Every inject rule whose slot has a secret produces a **derived allow rule** with the same hosts,
+ports, methods and paths, placed after the ruleset's own rules (id `<inject id>/allow`). Identical
+derived rules are merged. Validation warns when a derived rule is hidden by an earlier rule
+(`derived-rule-shadowed`) or allows more than an earlier ruleset narrowed (`derived-rule-widens`).
+
+A placeholder is only replaced on the destinations of its slot's inject rules; a request carrying
+it to another host (in headers, the URL or the body) is blocked with
+`placeholder-to-unbound-host`.
+
+#### Keyed assignments
+
+The same header may need different values per request (one kintone token per app). The inject
+rule takes named keys out of the request, and the profile chooses the secret by them:
+
+```toml
+[[rulesets.kintone.inject]]
+slot = "token"
+hosts = ["*.cybozu.com"]
+header = "x-cybozu-api-token"
+paths = ["/k/v1/**"]
+keys = { app = ["query.app", "body_json.app"] }
+
+[profiles.team-a.secrets]
+"kintone.token" = [
+    { when = { app = "12" }, secret = "kintone-app-12" },
+    { when = { app = "34" }, secret = "kintone-app-34" },
+    { secret = "kintone-default" },   # no conditions: the default
+]
+```
+
+Sources are tried in order: `query.<name>`, `header.<name>`, `host`, and `body_json.<name>`
+(a top-level key of a JSON body, read only when needed; duplicate keys make it missing). Entries
+are tried in order and the first whose `when` matches wins; when none matches, nothing is
+injected. With a `grpc` source, the keys are passed to the broker.
+
+### Profiles
+
+```toml
+[profiles.team-a]
+rulesets = ["guard", "anthropic", "github"]   # evaluated in this order
+secrets = { "anthropic.api_key" = "anthropic-team-a", "github.token" = "gh-team-a" }
+mode = "enforce"                               # or "monitor"
+hint = "ask for access to {host} in #infra"    # added to not-allowed responses
+```
+
+Inject rules whose slot has no secret are disabled, and their placeholders are not issued.
+`monitor` lets requests the rules would block through (logged as `monitored`) and injects
+nothing; it relaxes only the traffic rules.
+
+### Clients
+
+```toml
+[[clients]]
+name = "ws-12"
+source = "10.250.0.4/30"
+profile = "team-a"
+rulesets = ["ws-12-extra"]                     # appended after the profile's
+secrets = { "github.token" = "gh-ws-12" }      # replaces the profile's assignment of that slot
+expires_at = "2026-12-31T00:00:00Z"
+```
+
+The longest matching source wins; two clients cannot have the same range. Sources matching no
+client are refused unless `default_profile` is set (each address is then its own client).
+
+An expired client keeps its range and every request from it is refused (`client-expired`); its
+placeholders and fake-ip addresses are dropped. Removing a client or changing its source drops
+its placeholders and closes its connections.
+
+## Validation
+
+Errors stop a change. Warnings have stable codes; kanata never refuses a change for a warning.
+
+| Warning | Meaning |
+| --- | --- |
+| `rule-shadowed` | A rule never matches because an earlier rule covers it |
+| `derived-rule-shadowed` | A derived rule never matches: its injection never happens |
+| `derived-rule-widens` | A derived rule allows more than an earlier ruleset's narrowed allow |
+| `unused-ruleset` | No profile or client uses the ruleset |
+| `unassigned-slot` | An inject rule's slot has no secret |
+| `wildcard-inject` | An inject rule uses a wildcard host |
+| `assignment-shadowed` | An assignment entry never matches |
+| `nested-client-delete` | A removed client's addresses fall to an outer client |
+| `secret-unreadable`, `source-unavailable` | A reference cannot be read now (applied anyway) |
