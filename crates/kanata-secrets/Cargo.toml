@@ -10,3 +10,13 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+async-trait = "0.1.92"
+kanata-policy.workspace = true
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["sync", "rt", "macros", "time", "fs"] }
+tracing = "0.1.44"
+zeroize = "1.9.2"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "test-util"] }

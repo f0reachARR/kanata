@@ -1,0 +1,798 @@
+//! The layer around providers: caching, expiry, coalescing, deadlines, limits and status.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, SystemTime};
+
+use tokio::sync::OnceCell;
+use tokio::time::Instant;
+
+use crate::{Answer, FetchError, Provider, ResolveRequest, Value};
+
+/// Per-source settings.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourceSettings {
+    /// How long values are cached. Zero disables caching.
+    pub ttl: Duration,
+    /// How long after going stale a value may still be used when fetching fails.
+    pub max_stale: Option<Duration>,
+    /// The deadline of one fetch.
+    pub timeout: Duration,
+}
+
+impl Default for SourceSettings {
+    fn default() -> Self {
+        Self {
+            ttl: Duration::from_secs(300),
+            max_stale: None,
+            timeout: Duration::from_secs(5),
+        }
+    }
+}
+
+/// Limits shared by all sources.
+#[derive(Debug, Clone)]
+pub struct Limits {
+    /// How long "not found", "denied" and "no value" are cached.
+    pub negative_ttl: Duration,
+    /// The minimum interval between drops triggered by upstream statuses.
+    pub refresh_interval: Duration,
+    /// Values with an expiry are cached until this long before it.
+    pub expiry_margin: Duration,
+    /// For per-request sources: cached answers per client.
+    pub entries_per_client: usize,
+    /// For per-request sources: fetches per second per client (and the burst).
+    pub rate_per_client: f64,
+    pub burst_per_client: f64,
+    /// For per-request sources: concurrent fetches per client.
+    pub concurrency_per_client: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            negative_ttl: Duration::from_secs(10),
+            refresh_interval: Duration::from_secs(30),
+            expiry_margin: Duration::from_secs(60),
+            entries_per_client: 256,
+            rate_per_client: 20.0,
+            burst_per_client: 40.0,
+            concurrency_per_client: 8,
+        }
+    }
+}
+
+/// The state of a secret, for `GET /v1/secrets`. Never includes the value.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SecretStatus {
+    pub last_success: Option<SystemTime>,
+    pub last_error: Option<String>,
+    pub last_error_at: Option<SystemTime>,
+    pub cached_until: Option<SystemTime>,
+    pub fetches: u64,
+    pub cache_hits: u64,
+}
+
+/// What a fetch gave.
+#[derive(Debug, Clone)]
+pub enum Outcome {
+    Value(Arc<Value>),
+    NoValue(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct Fetched {
+    pub outcome: Outcome,
+    pub from_cache: bool,
+}
+
+struct Source {
+    provider: Arc<dyn Provider>,
+    settings: SourceSettings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum CacheKey {
+    /// Built-in sources: the value depends on the reference only.
+    Secret {
+        source: String,
+        reference: String,
+        field: Option<String>,
+    },
+    /// Per-request sources: the value depends on the whole request.
+    Request {
+        source: String,
+        request: ResolveRequest,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum Cached {
+    Value(Arc<Value>),
+    NoValue(String),
+    Error(FetchError),
+}
+
+struct Entry {
+    cached: Cached,
+    secret: String,
+    client: Option<String>,
+    stored: Instant,
+    /// Served without fetching until then.
+    fresh_until: Instant,
+    /// Fetched again in the background after this.
+    refresh_after: Instant,
+    /// Never served after this (the value's own expiry).
+    hard_until: Option<Instant>,
+}
+
+struct Bucket {
+    tokens: f64,
+    at: Instant,
+    running: usize,
+}
+
+/// One fetch shared by concurrent callers.
+type Flight = OnceCell<Result<Cached, FetchError>>;
+
+struct Inner {
+    sources: RwLock<HashMap<String, Arc<Source>>>,
+    cache: Mutex<HashMap<CacheKey, Entry>>,
+    inflight: Mutex<HashMap<CacheKey, Arc<Flight>>>,
+    status: Mutex<HashMap<String, SecretStatus>>,
+    last_refresh: Mutex<HashMap<String, Instant>>,
+    buckets: Mutex<HashMap<String, Bucket>>,
+    limits: Limits,
+}
+
+/// The secret value cache in front of all sources.
+#[derive(Clone)]
+pub struct Secrets {
+    inner: Arc<Inner>,
+}
+
+impl Default for Secrets {
+    fn default() -> Self {
+        Self::new(Limits::default())
+    }
+}
+
+fn to_instant(t: SystemTime) -> Instant {
+    let now_sys = SystemTime::now();
+    let now = Instant::now();
+    match t.duration_since(now_sys) {
+        Ok(ahead) => now + ahead,
+        Err(e) => now.checked_sub(e.duration()).unwrap_or(now),
+    }
+}
+
+fn to_system(t: Instant) -> SystemTime {
+    let now = Instant::now();
+    if t >= now {
+        SystemTime::now() + (t - now)
+    } else {
+        SystemTime::now() - (now - t)
+    }
+}
+
+impl Secrets {
+    pub fn new(limits: Limits) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                sources: RwLock::default(),
+                cache: Mutex::default(),
+                inflight: Mutex::default(),
+                status: Mutex::default(),
+                last_refresh: Mutex::default(),
+                buckets: Mutex::default(),
+                limits,
+            }),
+        }
+    }
+
+    /// Adds or replaces a source. Cached values of a replaced source are dropped.
+    pub fn set_source(&self, name: &str, provider: Arc<dyn Provider>, settings: SourceSettings) {
+        self.inner
+            .sources
+            .write()
+            .expect("lock")
+            .insert(name.to_string(), Arc::new(Source { provider, settings }));
+        self.drop_source(name);
+    }
+
+    pub fn remove_source(&self, name: &str) {
+        self.inner.sources.write().expect("lock").remove(name);
+        self.drop_source(name);
+    }
+
+    pub fn source_names(&self) -> Vec<String> {
+        self.inner
+            .sources
+            .read()
+            .expect("lock")
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    fn drop_source(&self, name: &str) {
+        self.inner
+            .cache
+            .lock()
+            .expect("lock")
+            .retain(|k, _| match k {
+                CacheKey::Secret { source, .. } | CacheKey::Request { source, .. } => {
+                    source != name
+                }
+            });
+    }
+
+    /// Fetches a value through the cache.
+    pub async fn get(&self, source: &str, request: &ResolveRequest) -> Result<Fetched, FetchError> {
+        self.inner.clone().get(source, request).await
+    }
+
+    /// Drops the cached values of a secret (`POST /v1/secrets/{name}/refresh`).
+    pub fn refresh(&self, secret: &str) {
+        self.inner
+            .cache
+            .lock()
+            .expect("lock")
+            .retain(|_, e| e.secret != secret);
+        self.inner
+            .last_refresh
+            .lock()
+            .expect("lock")
+            .insert(secret.to_string(), Instant::now());
+    }
+
+    /// Drops the cached values of a secret because the upstream rejected it, at most once per
+    /// [`Limits::refresh_interval`]. Returns whether it was dropped.
+    pub fn refresh_on_status(&self, secret: &str) -> bool {
+        let now = Instant::now();
+        {
+            let mut last = self.inner.last_refresh.lock().expect("lock");
+            if let Some(at) = last.get(secret)
+                && now.duration_since(*at) < self.inner.limits.refresh_interval
+            {
+                return false;
+            }
+            last.insert(secret.to_string(), now);
+        }
+        self.inner
+            .cache
+            .lock()
+            .expect("lock")
+            .retain(|_, e| e.secret != secret);
+        true
+    }
+
+    /// Drops what was cached for a client (its definition changed or it was removed).
+    pub fn drop_client(&self, client: &str) {
+        self.inner
+            .cache
+            .lock()
+            .expect("lock")
+            .retain(|_, e| e.client.as_deref() != Some(client));
+        self.inner.buckets.lock().expect("lock").remove(client);
+    }
+
+    pub fn status(&self) -> HashMap<String, SecretStatus> {
+        self.inner.status.lock().expect("lock").clone()
+    }
+
+    /// Whether each source is reachable, if the provider can tell.
+    pub async fn health(&self) -> HashMap<String, Option<bool>> {
+        let sources: Vec<(String, Arc<Source>)> = self
+            .inner
+            .sources
+            .read()
+            .expect("lock")
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let mut out = HashMap::new();
+        for (name, source) in sources {
+            out.insert(name, source.provider.healthy().await);
+        }
+        out
+    }
+}
+
+impl Inner {
+    async fn get(
+        self: Arc<Self>,
+        source_name: &str,
+        request: &ResolveRequest,
+    ) -> Result<Fetched, FetchError> {
+        let source = self
+            .sources
+            .read()
+            .expect("lock")
+            .get(source_name)
+            .cloned()
+            .ok_or_else(|| FetchError::UnknownSource(source_name.to_string()))?;
+        let per_request = source.provider.per_request();
+        let key = if per_request {
+            CacheKey::Request {
+                source: source_name.to_string(),
+                request: request.clone(),
+            }
+        } else {
+            CacheKey::Secret {
+                source: source_name.to_string(),
+                reference: request.reference.clone(),
+                field: request.field.clone(),
+            }
+        };
+
+        let now = Instant::now();
+        let mut stale: Option<Cached> = None;
+        {
+            let cache = self.cache.lock().expect("lock");
+            if let Some(entry) = cache.get(&key) {
+                let usable = entry.hard_until.is_none_or(|h| now < h);
+                if usable && now < entry.fresh_until {
+                    let background =
+                        now >= entry.refresh_after && matches!(entry.cached, Cached::Value(_));
+                    let cached = entry.cached.clone();
+                    drop(cache);
+                    self.count(&request.secret, true);
+                    if background {
+                        self.clone()
+                            .spawn_refresh(source.clone(), key.clone(), request.clone());
+                    }
+                    return finish(cached, true);
+                }
+                if usable
+                    && let (Cached::Value(_), Some(max_stale)) =
+                        (&entry.cached, source.settings.max_stale)
+                    && now < entry.fresh_until + max_stale
+                {
+                    stale = Some(entry.cached.clone());
+                }
+            }
+        }
+
+        if per_request {
+            self.admit(&request.client)?;
+        }
+        let result = self.fetch_coalesced(&source, &key, request).await;
+        if per_request {
+            self.release(&request.client);
+        }
+        match result {
+            Ok(cached) => finish(cached, false),
+            Err(error) => match stale {
+                Some(cached) => {
+                    tracing::warn!(secret = %request.secret, "using a stale value: {error}");
+                    finish(cached, true)
+                }
+                None => Err(error),
+            },
+        }
+    }
+
+    fn spawn_refresh(self: Arc<Self>, source: Arc<Source>, key: CacheKey, request: ResolveRequest) {
+        if self.inflight.lock().expect("lock").contains_key(&key) {
+            return;
+        }
+        tokio::spawn(async move {
+            let _ = self.fetch_coalesced(&source, &key, &request).await;
+        });
+    }
+
+    /// Fetches once for all concurrent callers of the same key, and stores the answer.
+    async fn fetch_coalesced(
+        &self,
+        source: &Source,
+        key: &CacheKey,
+        request: &ResolveRequest,
+    ) -> Result<Cached, FetchError> {
+        let cell = self
+            .inflight
+            .lock()
+            .expect("lock")
+            .entry(key.clone())
+            .or_default()
+            .clone();
+        let result = cell
+            .get_or_init(|| self.fetch_and_store(source, key, request))
+            .await
+            .clone();
+        let mut inflight = self.inflight.lock().expect("lock");
+        if inflight.get(key).is_some_and(|c| Arc::ptr_eq(c, &cell)) {
+            inflight.remove(key);
+        }
+        result
+    }
+
+    async fn fetch_and_store(
+        &self,
+        source: &Source,
+        key: &CacheKey,
+        request: &ResolveRequest,
+    ) -> Result<Cached, FetchError> {
+        let settings = &source.settings;
+        let answer = tokio::time::timeout(settings.timeout, source.provider.resolve(request))
+            .await
+            .unwrap_or(Err(FetchError::Timeout));
+        let now = Instant::now();
+        let limits = &self.limits;
+        let (cached, ttl, hard_until) = match answer {
+            Ok((Answer::Value(value), hint)) => {
+                let mut ttl = settings.ttl;
+                if let Some(h) = hint.ttl {
+                    ttl = ttl.min(h);
+                }
+                if hint.no_store {
+                    ttl = Duration::ZERO;
+                }
+                let hard_until = match value.expires_at {
+                    Some(exp) if exp <= SystemTime::now() => {
+                        self.record_error(&request.secret, "the value has already expired");
+                        return Err(FetchError::Failed("the value has already expired".into()));
+                    }
+                    Some(exp) => {
+                        let hard = to_instant(exp);
+                        let until_margin = hard
+                            .checked_sub(limits.expiry_margin)
+                            .map_or(Duration::ZERO, |t| t.saturating_duration_since(now));
+                        ttl = ttl.min(until_margin);
+                        Some(hard)
+                    }
+                    None => None,
+                };
+                (Cached::Value(Arc::new(value)), ttl, hard_until)
+            }
+            Ok((Answer::NoValue(reason), hint)) => {
+                let mut ttl = limits
+                    .negative_ttl
+                    .min(settings.ttl.max(Duration::from_secs(1)));
+                if let Some(h) = hint.ttl {
+                    ttl = ttl.min(h);
+                }
+                if hint.no_store {
+                    ttl = Duration::ZERO;
+                }
+                (Cached::NoValue(reason), ttl, None)
+            }
+            Err(error @ (FetchError::NotFound | FetchError::Denied)) => {
+                self.record_error(&request.secret, &error.to_string());
+                (Cached::Error(error), limits.negative_ttl, None)
+            }
+            Err(error) => {
+                self.record_error(&request.secret, &error.to_string());
+                return Err(error);
+            }
+        };
+        {
+            let mut status = self.status.lock().expect("lock");
+            let s = status.entry(request.secret.clone()).or_default();
+            s.fetches += 1;
+            if !matches!(cached, Cached::Error(_)) {
+                s.last_success = Some(SystemTime::now());
+                s.cached_until = (!ttl.is_zero()).then(|| to_system(now + ttl));
+            }
+        }
+        if !ttl.is_zero() {
+            let client = matches!(key, CacheKey::Request { .. }).then(|| request.client.clone());
+            let mut cache = self.cache.lock().expect("lock");
+            if let Some(client) = &client {
+                // Keep a client from growing the cache by varying keys.
+                let mine: Vec<(CacheKey, Instant)> = cache
+                    .iter()
+                    .filter(|(_, e)| e.client.as_ref() == Some(client))
+                    .map(|(k, e)| (k.clone(), e.stored))
+                    .collect();
+                if mine.len() >= limits.entries_per_client
+                    && let Some((oldest, _)) = mine.into_iter().min_by_key(|(_, t)| *t)
+                {
+                    cache.remove(&oldest);
+                }
+            }
+            cache.retain(|_, e| e.fresh_until + Duration::from_secs(3600) > now);
+            cache.insert(
+                key.clone(),
+                Entry {
+                    cached: cached.clone(),
+                    secret: request.secret.clone(),
+                    client,
+                    stored: now,
+                    fresh_until: now + ttl,
+                    // Fetch again in the background in the last fifth of the lifetime.
+                    refresh_after: now + ttl.mul_f64(0.8),
+                    hard_until,
+                },
+            );
+        }
+        Ok(cached)
+    }
+
+    fn record_error(&self, secret: &str, error: &str) {
+        let mut status = self.status.lock().expect("lock");
+        let s = status.entry(secret.to_string()).or_default();
+        s.fetches += 1;
+        s.last_error = Some(error.to_string());
+        s.last_error_at = Some(SystemTime::now());
+    }
+
+    fn count(&self, secret: &str, hit: bool) {
+        if hit {
+            self.status
+                .lock()
+                .expect("lock")
+                .entry(secret.to_string())
+                .or_default()
+                .cache_hits += 1;
+        }
+    }
+
+    /// Token bucket and concurrency limit per client for per-request sources.
+    fn admit(&self, client: &str) -> Result<(), FetchError> {
+        let limits = &self.limits;
+        let now = Instant::now();
+        let mut buckets = self.buckets.lock().expect("lock");
+        let bucket = buckets.entry(client.to_string()).or_insert(Bucket {
+            tokens: limits.burst_per_client,
+            at: now,
+            running: 0,
+        });
+        let elapsed = now.duration_since(bucket.at).as_secs_f64();
+        bucket.tokens =
+            (bucket.tokens + elapsed * limits.rate_per_client).min(limits.burst_per_client);
+        bucket.at = now;
+        if bucket.tokens < 1.0 || bucket.running >= limits.concurrency_per_client {
+            return Err(FetchError::RateLimited);
+        }
+        bucket.tokens -= 1.0;
+        bucket.running += 1;
+        Ok(())
+    }
+
+    fn release(&self, client: &str) {
+        if let Some(b) = self.buckets.lock().expect("lock").get_mut(client) {
+            b.running = b.running.saturating_sub(1);
+        }
+    }
+}
+
+fn finish(cached: Cached, from_cache: bool) -> Result<Fetched, FetchError> {
+    match cached {
+        Cached::Value(v) => Ok(Fetched {
+            outcome: Outcome::Value(v),
+            from_cache,
+        }),
+        Cached::NoValue(reason) => Ok(Fetched {
+            outcome: Outcome::NoValue(reason),
+            from_cache,
+        }),
+        Cached::Error(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+
+    use super::*;
+    use crate::CacheHint;
+
+    /// Counts calls and answers according to the reference.
+    struct Fake {
+        calls: AtomicUsize,
+        per_request: bool,
+        fail: Mutex<bool>,
+        delay: Duration,
+    }
+
+    impl Fake {
+        fn new(per_request: bool) -> Arc<Self> {
+            Arc::new(Self {
+                calls: AtomicUsize::new(0),
+                per_request,
+                fail: Mutex::new(false),
+                delay: Duration::ZERO,
+            })
+        }
+    }
+
+    #[async_trait]
+    impl Provider for Fake {
+        async fn resolve(
+            &self,
+            request: &ResolveRequest,
+        ) -> Result<(Answer, CacheHint), FetchError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+            if *self.fail.lock().unwrap() {
+                return Err(FetchError::Failed("down".into()));
+            }
+            match request.reference.as_str() {
+                "missing" => Err(FetchError::NotFound),
+                "none" => Ok((Answer::NoValue("nothing".into()), CacheHint::default())),
+                "short" => {
+                    let mut v = Value::single(format!("v{n}").into_bytes());
+                    v.expires_at = Some(SystemTime::now() + Duration::from_secs(90));
+                    Ok((Answer::Value(v), CacheHint::default()))
+                }
+                "expired" => {
+                    let mut v = Value::single(b"old".to_vec());
+                    v.expires_at = Some(SystemTime::now() - Duration::from_secs(1));
+                    Ok((Answer::Value(v), CacheHint::default()))
+                }
+                _ => Ok((
+                    Answer::Value(Value::single(format!("v{n}").into_bytes())),
+                    CacheHint::default(),
+                )),
+            }
+        }
+
+        fn per_request(&self) -> bool {
+            self.per_request
+        }
+    }
+
+    fn req(reference: &str) -> ResolveRequest {
+        ResolveRequest {
+            secret: format!("s-{reference}"),
+            reference: reference.into(),
+            field: None,
+            client: "c".into(),
+            profile: "p".into(),
+            ruleset: "r".into(),
+            slot: "x".into(),
+            keys: Default::default(),
+        }
+    }
+
+    fn value(f: &Fetched) -> String {
+        match &f.outcome {
+            Outcome::Value(v) => String::from_utf8(v.primary().unwrap().to_vec()).unwrap(),
+            Outcome::NoValue(r) => format!("none:{r}"),
+        }
+    }
+
+    fn secrets(fake: &Arc<Fake>, settings: SourceSettings) -> Secrets {
+        let s = Secrets::default();
+        s.set_source("src", fake.clone(), settings);
+        s
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn caches_for_the_ttl() {
+        let fake = Fake::new(false);
+        let s = secrets(&fake, SourceSettings::default());
+        let a = s.get("src", &req("k")).await.unwrap();
+        assert!(!a.from_cache);
+        let b = s.get("src", &req("k")).await.unwrap();
+        assert!(b.from_cache);
+        assert_eq!(value(&b), "v0");
+        tokio::time::advance(Duration::from_secs(301)).await;
+        assert_eq!(value(&s.get("src", &req("k")).await.unwrap()), "v1");
+        s.refresh("s-k");
+        assert_eq!(value(&s.get("src", &req("k")).await.unwrap()), "v2");
+        assert_eq!(s.status()["s-k"].fetches, 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn zero_ttl_disables_the_cache() {
+        let fake = Fake::new(false);
+        let s = secrets(
+            &fake,
+            SourceSettings {
+                ttl: Duration::ZERO,
+                ..Default::default()
+            },
+        );
+        s.get("src", &req("k")).await.unwrap();
+        s.get("src", &req("k")).await.unwrap();
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn caches_negative_answers_briefly() {
+        let fake = Fake::new(false);
+        let s = secrets(&fake, SourceSettings::default());
+        assert_eq!(
+            s.get("src", &req("missing")).await.unwrap_err(),
+            FetchError::NotFound
+        );
+        assert_eq!(
+            s.get("src", &req("missing")).await.unwrap_err(),
+            FetchError::NotFound
+        );
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            value(&s.get("src", &req("none")).await.unwrap()),
+            "none:nothing"
+        );
+        tokio::time::advance(Duration::from_secs(11)).await;
+        s.get("src", &req("missing")).await.unwrap_err();
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn coalesces_concurrent_fetches() {
+        let fake = Arc::new(Fake {
+            delay: Duration::from_millis(100),
+            ..Arc::into_inner(Fake::new(false)).unwrap()
+        });
+        let s = secrets(&fake, SourceSettings::default());
+        let r = req("k");
+        let (a, b) = tokio::join!(s.get("src", &r), s.get("src", &r));
+        assert_eq!(value(&a.unwrap()), "v0");
+        assert_eq!(value(&b.unwrap()), "v0");
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn uses_stale_values_within_max_stale() {
+        let fake = Fake::new(false);
+        let s = secrets(
+            &fake,
+            SourceSettings {
+                max_stale: Some(Duration::from_secs(60)),
+                ..Default::default()
+            },
+        );
+        s.get("src", &req("k")).await.unwrap();
+        *fake.fail.lock().unwrap() = true;
+        tokio::time::advance(Duration::from_secs(330)).await;
+        let stale = s.get("src", &req("k")).await.unwrap();
+        assert_eq!(value(&stale), "v0");
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(s.get("src", &req("k")).await.is_err());
+        assert!(s.status()["s-k"].last_error.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn respects_value_expiry() {
+        let fake = Fake::new(false);
+        let s = secrets(&fake, SourceSettings::default());
+        s.get("src", &req("short")).await.unwrap();
+        // Cached until 60 seconds before the expiry (90 seconds away).
+        tokio::time::advance(Duration::from_secs(20)).await;
+        assert!(s.get("src", &req("short")).await.unwrap().from_cache);
+        tokio::time::advance(Duration::from_secs(15)).await;
+        assert!(!s.get("src", &req("short")).await.unwrap().from_cache);
+        assert!(s.get("src", &req("expired")).await.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn per_request_sources_are_keyed_and_limited() {
+        let fake = Fake::new(true);
+        let s = Secrets::new(Limits {
+            burst_per_client: 2.0,
+            rate_per_client: 0.0,
+            ..Default::default()
+        });
+        s.set_source("src", fake.clone(), SourceSettings::default());
+        let mut a = req("k");
+        a.keys.insert("app".into(), "12".into());
+        let mut b = req("k");
+        b.keys.insert("app".into(), "34".into());
+        assert_eq!(value(&s.get("src", &a).await.unwrap()), "v0");
+        assert_eq!(value(&s.get("src", &b).await.unwrap()), "v1");
+        assert!(s.get("src", &a).await.unwrap().from_cache);
+        let mut c = req("k");
+        c.keys.insert("app".into(), "56".into());
+        assert_eq!(s.get("src", &c).await.unwrap_err(), FetchError::RateLimited);
+        s.drop_client("c");
+        assert!(!s.get("src", &a).await.is_ok_and(|f| f.from_cache));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn status_drops_are_rate_limited() {
+        let fake = Fake::new(false);
+        let s = secrets(&fake, SourceSettings::default());
+        assert!(s.refresh_on_status("s-k"));
+        assert!(!s.refresh_on_status("s-k"));
+        tokio::time::advance(Duration::from_secs(31)).await;
+        assert!(s.refresh_on_status("s-k"));
+    }
+}

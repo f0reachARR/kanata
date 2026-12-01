@@ -1,14 +1,136 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
+//! Fetching secret values from external stores.
+//!
+//! Every source implements one interface ([`Provider`]): it takes a [`ResolveRequest`] and
+//! returns a value (named fields and an optional expiry), "no value", or a failure. Caching,
+//! expiry, coalescing concurrent fetches, deadlines and status are done once, outside the
+//! providers, by [`Secrets`]. Values live only in memory and are wiped when dropped.
+
+mod builtin;
+mod cache;
+mod configure;
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::time::{Duration, SystemTime};
+
+use async_trait::async_trait;
+use zeroize::Zeroizing;
+
+pub use builtin::{EnvProvider, FileProvider};
+pub use cache::{Fetched, Limits, Outcome, SecretStatus, Secrets, SourceSettings};
+pub use configure::{BuildContext, Configurator, build, settings};
+
+/// Bytes of a secret value. It cannot be cloned or printed, and is wiped when dropped.
+pub struct SecretBytes(Zeroizing<Vec<u8>>);
+
+impl SecretBytes {
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+
+    pub fn expose(&self) -> &[u8] {
+        &self.0
+    }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+impl fmt::Debug for SecretBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretBytes(..)")
+    }
+}
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
+/// A value: named fields (`value` for slots without fields) and when it expires.
+#[derive(Debug)]
+pub struct Value {
+    pub fields: BTreeMap<String, SecretBytes>,
+    pub expires_at: Option<SystemTime>,
+}
+
+impl Value {
+    /// A value with the single field `value`.
+    pub fn single(bytes: Vec<u8>) -> Self {
+        Self {
+            fields: BTreeMap::from([("value".to_string(), SecretBytes::new(bytes))]),
+            expires_at: None,
+        }
+    }
+
+    /// The value of a slot without fields: the `value` field, or the only field.
+    pub fn primary(&self) -> Option<&[u8]> {
+        self.fields
+            .get("value")
+            .or_else(|| {
+                (self.fields.len() == 1)
+                    .then(|| self.fields.values().next())
+                    .flatten()
+            })
+            .map(SecretBytes::expose)
+    }
+}
+
+/// What a provider is asked. Mirrors the `ResolveRequest` message of the gRPC interface.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ResolveRequest {
+    /// The secret's name.
+    pub secret: String,
+    /// The secret's `ref`.
+    pub reference: String,
+    /// For `aws-secretsmanager`: the key in a JSON secret.
+    pub field: Option<String>,
+    pub client: String,
+    pub profile: String,
+    pub ruleset: String,
+    pub slot: String,
+    /// Keys taken out of the request (missing ones are left out).
+    pub keys: BTreeMap<String, String>,
+}
+
+/// How the answer may be cached (from the provider).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CacheHint {
+    /// Cache for at most this long.
+    pub ttl: Option<Duration>,
+    /// Do not cache.
+    pub no_store: bool,
+}
+
+/// A provider's answer.
+#[derive(Debug)]
+pub enum Answer {
+    Value(Value),
+    /// The source has no value: inject nothing (the placeholder goes upstream).
+    NoValue(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum FetchError {
+    #[error("not found")]
+    NotFound,
+    #[error("access denied")]
+    Denied,
+    #[error("timed out")]
+    Timeout,
+    #[error("rate limited")]
+    RateLimited,
+    #[error("unknown secret source {0:?}")]
+    UnknownSource(String),
+    #[error("{0}")]
+    Failed(String),
+}
+
+/// A source of secret values.
+#[async_trait]
+pub trait Provider: Send + Sync + 'static {
+    async fn resolve(&self, request: &ResolveRequest) -> Result<(Answer, CacheHint), FetchError>;
+
+    /// Whether answers depend on the whole request (client, keys...) rather than on the secret
+    /// alone. Such answers are cached per request.
+    fn per_request(&self) -> bool {
+        false
+    }
+
+    /// Whether the source is reachable (`None` when the provider cannot tell).
+    async fn healthy(&self) -> Option<bool> {
+        None
     }
 }
