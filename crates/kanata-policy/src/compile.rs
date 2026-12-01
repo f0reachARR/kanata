@@ -812,6 +812,16 @@ fn validate_ruleset(
         if let Some(rule_name) = &rule.name {
             if !valid_name(rule_name) {
                 report.error(invalid_name(&res, rule_name).rule(&id));
+            } else if rule_name.bytes().all(|b| b.is_ascii_digit()) {
+                // Unnamed rules are identified by their index.
+                report.error(
+                    Issue::new(
+                        "invalid-name",
+                        format!("rule name {rule_name:?} cannot be only digits (unnamed rules use their index)"),
+                    )
+                    .resource(&res)
+                    .rule(&id),
+                );
             }
             if !seen_names.insert(("rules", rule_name.clone())) {
                 report.error(
@@ -879,6 +889,16 @@ fn validate_ruleset(
         if let Some(rule_name) = &rule.name {
             if !valid_name(rule_name) {
                 report.error(invalid_name(&res, rule_name).rule(&id));
+            } else if rule_name.bytes().all(|b| b.is_ascii_digit()) {
+                // Unnamed rules are identified by their index.
+                report.error(
+                    Issue::new(
+                        "invalid-name",
+                        format!("rule name {rule_name:?} cannot be only digits (unnamed rules use their index)"),
+                    )
+                    .resource(&res)
+                    .rule(&id),
+                );
             }
             if !seen_names.insert(("inject", rule_name.clone())) {
                 report.error(
@@ -1775,6 +1795,25 @@ token_env = "KANATA_OP_TOKEN"
         assert!(connect_url_ok("http://[::1]:8080"));
         assert!(!connect_url_ok("http://localhost@evil.example"));
         assert!(!connect_url_ok("ftp://localhost"));
+    }
+
+    #[test]
+    fn numeric_rule_names_are_refused() {
+        let (_, report) = compile_toml(
+            r#"
+api_version = "v1"
+[rulesets.a]
+[[rulesets.a.rules]]
+hosts = ["x.com"]
+action = "allow"
+[[rulesets.a.rules]]
+name = "0"
+hosts = ["y.com"]
+action = "deny"
+"#,
+        );
+        assert_eq!(codes(&report.errors), ["invalid-name"]);
+        assert_eq!(report.errors[0].rule.as_deref(), Some("a/rules/0"));
     }
 
     #[test]
