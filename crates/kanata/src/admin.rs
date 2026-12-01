@@ -45,6 +45,8 @@ const CAPABILITIES: &[&str] = &[
     "api-v1",
     "rules.ports",
     "rules.tunnel",
+    "dns.fake-ip",
+    "dns.resolve",
     "rules.passthrough",
     "rules.on_unscannable",
     "inject.header",

@@ -1,28 +1,90 @@
-//! `fake-ip`: per-client assignments of addresses from a reserved range to names.
+//! The built-in DNS.
+//!
+//! - `fake-ip` (default): every name gets an address from a reserved range, per client, and the
+//!   upstream is never asked. A connection to such an address tells the proxy which name the
+//!   client meant, so names can be allowed for any TCP, and queries never leave the proxy.
+//! - `resolve`: names the client's rules can reach are resolved upstream; other names get the
+//!   proxy's address (`dns.answer`) or an empty answer.
+//!
+//! Queries from sources that match no client are not answered.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::hash::{BuildHasher as _, RandomState};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use hickory_proto::op::{Message, MessageType, ResponseCode};
+use hickory_proto::rr::rdata::{A, AAAA};
+use hickory_proto::rr::{RData, Record, RecordType};
 use ipnet::IpNet;
+use kanata_policy::compile::canonical_ip;
+use kanata_policy::config::Action;
+use kanata_policy::{DnsMode, Effective};
 use kanata_store::Store;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, UdpSocket};
+
+use crate::log::{DnsRecord, Event};
+use crate::state::{App, now_unix};
+
+/// Names of IPv6 assignments carry this suffix in the store (one address per name and family).
+const V6_SUFFIX: &str = "#6";
 
 /// The `fake-ip` assignments, with an in-memory copy of the store.
 pub struct FakeIp {
     pub range: IpNet,
     pub range6: Option<IpNet>,
+    max_per_client: usize,
     store: Arc<dyn Store>,
     /// (client, address) → name.
-    cache: Mutex<HashMap<(String, IpAddr), String>>,
+    by_addr: Mutex<HashMap<(String, IpAddr), String>>,
+    /// (client, stored name) → address.
+    by_name: Mutex<HashMap<(String, String), IpAddr>>,
+    /// Last uses not yet written to the store.
+    touched: Mutex<HashMap<(String, IpAddr), i64>>,
+    /// Keyed hashing, so that the order of assignments does not tell other clients anything.
+    hasher: RandomState,
+}
+
+/// The `n`-th usable address of a range (skipping the first and the last).
+fn nth_address(range: &IpNet, n: u64) -> IpAddr {
+    match range {
+        IpNet::V4(r) => {
+            let size = 1u64 << (32 - r.prefix_len());
+            let usable = size.saturating_sub(2).max(1);
+            let base = u32::from(r.network()) as u64;
+            IpAddr::V4(Ipv4Addr::from((base + 1 + n % usable) as u32))
+        }
+        IpNet::V6(r) => {
+            let bits = 128 - r.prefix_len() as u32;
+            let usable = if bits >= 64 {
+                u64::MAX
+            } else {
+                (1u64 << bits).saturating_sub(2).max(1)
+            };
+            let base = u128::from(r.network());
+            IpAddr::V6(Ipv6Addr::from(base + 1 + (n % usable) as u128))
+        }
+    }
 }
 
 impl FakeIp {
-    pub fn new(range: IpNet, range6: Option<IpNet>, store: Arc<dyn Store>) -> Self {
+    pub fn new(
+        range: IpNet,
+        range6: Option<IpNet>,
+        max_per_client: usize,
+        store: Arc<dyn Store>,
+    ) -> Self {
         Self {
             range,
             range6,
+            max_per_client,
             store,
-            cache: Mutex::default(),
+            by_addr: Mutex::default(),
+            by_name: Mutex::default(),
+            touched: Mutex::default(),
+            hasher: RandomState::new(),
         }
     }
 
@@ -30,28 +92,416 @@ impl FakeIp {
         self.range.contains(&ip) || self.range6.is_some_and(|r| r.contains(&ip))
     }
 
+    fn touch(&self, client: &str, ip: IpAddr) {
+        self.touched
+            .lock()
+            .expect("lock")
+            .insert((client.to_string(), ip), now_unix());
+    }
+
+    fn remember(&self, client: &str, stored: &str, ip: IpAddr) {
+        let name = stored.strip_suffix(V6_SUFFIX).unwrap_or(stored).to_string();
+        self.by_addr
+            .lock()
+            .expect("lock")
+            .insert((client.to_string(), ip), name);
+        self.by_name
+            .lock()
+            .expect("lock")
+            .insert((client.to_string(), stored.to_string()), ip);
+    }
+
+    /// The address of `name` for a client, assigning one if needed.
+    pub async fn assign(&self, client: &str, name: &str, v6: bool) -> anyhow::Result<IpAddr> {
+        let range = if v6 {
+            self.range6
+                .ok_or_else(|| anyhow::anyhow!("no IPv6 range"))?
+        } else {
+            self.range
+        };
+        let stored = if v6 {
+            format!("{name}{V6_SUFFIX}")
+        } else {
+            name.to_string()
+        };
+        if let Some(ip) = self
+            .by_name
+            .lock()
+            .expect("lock")
+            .get(&(client.to_string(), stored.clone()))
+            .copied()
+        {
+            self.touch(client, ip);
+            return Ok(ip);
+        }
+        let now = now_unix();
+        // Reuse the least recently used address when the client has too many.
+        let existing = self.store.fake_ips(client).await?;
+        if let Some(ip) = existing.iter().find(|f| f.name == stored).map(|f| f.addr) {
+            self.remember(client, &stored, ip);
+            return Ok(ip);
+        }
+        let family: Vec<_> = existing.iter().filter(|f| f.addr.is_ipv6() == v6).collect();
+        if family.len() >= self.max_per_client
+            && let Some(oldest) = family.iter().min_by_key(|f| f.last_used)
+            && self
+                .store
+                .fake_ip_reassign(client, oldest.addr, &oldest.name, &stored, now)
+                .await?
+        {
+            self.by_name
+                .lock()
+                .expect("lock")
+                .remove(&(client.to_string(), oldest.name.clone()));
+            self.remember(client, &stored, oldest.addr);
+            return Ok(oldest.addr);
+        }
+        for attempt in 0..64u64 {
+            let n = self.hasher.hash_one((client, &stored, attempt));
+            let candidate = nth_address(&range, n);
+            match self
+                .store
+                .fake_ip_get_or_assign(client, &stored, candidate, now)
+                .await
+            {
+                Ok(ip) => {
+                    self.remember(client, &stored, ip);
+                    return Ok(ip);
+                }
+                Err(kanata_store::Error::Duplicate) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        anyhow::bail!("no free address for {name}")
+    }
+
     /// The name a client's address was assigned to.
     pub async fn lookup(&self, client: &str, ip: IpAddr) -> Option<String> {
-        if let Some(name) = self
-            .cache
+        let cached = self
+            .by_addr
             .lock()
             .expect("lock")
             .get(&(client.to_string(), ip))
-        {
-            return Some(name.clone());
-        }
-        let name = self.store.fake_ip_lookup(client, ip).await.ok().flatten()?;
-        self.cache
-            .lock()
-            .expect("lock")
-            .insert((client.to_string(), ip), name.clone());
+            .cloned();
+        let name = match cached {
+            Some(n) => n,
+            None => {
+                let stored = self.store.fake_ip_lookup(client, ip).await.ok().flatten()?;
+                self.remember(client, &stored, ip);
+                stored
+                    .strip_suffix(V6_SUFFIX)
+                    .unwrap_or(&stored)
+                    .to_string()
+            }
+        };
+        self.touch(client, ip);
         Some(name)
     }
 
     pub fn forget(&self, client: &str) {
-        self.cache
+        self.by_addr
             .lock()
             .expect("lock")
             .retain(|(c, _), _| c != client);
+        self.by_name
+            .lock()
+            .expect("lock")
+            .retain(|(c, _), _| c != client);
+        self.touched
+            .lock()
+            .expect("lock")
+            .retain(|(c, _), _| c != client);
+    }
+
+    /// Writes the last uses to the store, in batches.
+    pub async fn flush_loop(self: Arc<Self>) {
+        let mut tick = tokio::time::interval(Duration::from_secs(30));
+        loop {
+            tick.tick().await;
+            let batch: Vec<(String, IpAddr, i64)> = self
+                .touched
+                .lock()
+                .expect("lock")
+                .drain()
+                .map(|((c, ip), t)| (c, ip, t))
+                .collect();
+            if !batch.is_empty()
+                && let Err(e) = self.store.fake_ip_touch(&batch).await
+            {
+                tracing::warn!("cannot record fake-ip uses: {e}");
+            }
+        }
+    }
+}
+
+/// Query rate limits per client.
+#[derive(Default)]
+pub struct RateLimiter {
+    buckets: Mutex<HashMap<String, (f64, Instant)>>,
+}
+
+impl RateLimiter {
+    fn allow(&self, client: &str, rate: f64) -> bool {
+        let now = Instant::now();
+        let burst = rate * 2.0;
+        let mut buckets = self.buckets.lock().expect("lock");
+        if buckets.len() > 100_000 {
+            buckets.clear();
+        }
+        let (tokens, at) = buckets.entry(client.to_string()).or_insert((burst, now));
+        *tokens = (*tokens + now.duration_since(*at).as_secs_f64() * rate).min(burst);
+        *at = now;
+        if *tokens < 1.0 {
+            return false;
+        }
+        *tokens -= 1.0;
+        true
+    }
+}
+
+/// Whether the client's rules can reach `name` (for `resolve`).
+fn reachable(effective: &Effective, name: &str) -> bool {
+    effective
+        .rules
+        .iter()
+        .any(|r| r.action != Action::Deny && kanata_policy::host::host_matches(name, &r.hosts))
+}
+
+/// Answers one query. `None` means no answer at all.
+pub async fn answer(
+    app: &App,
+    limiter: &RateLimiter,
+    source: IpAddr,
+    query: &[u8],
+) -> Option<Vec<u8>> {
+    let request = Message::from_vec(query).ok()?;
+    if request.metadata.message_type != MessageType::Query {
+        return None;
+    }
+    let source = canonical_ip(source);
+    let snapshot = app.snapshot();
+    let matched = snapshot.client_for(source, now_unix());
+    let (client, effective) = match (matched.name(), matched.effective()) {
+        (Some(c), Some(e)) => (c.to_string(), e.clone()),
+        _ => {
+            app.metrics.dns("refused");
+            app.logger.log(Event::Dns(Box::new(DnsRecord {
+                client: matched.name().map(str::to_string),
+                source: source.to_string(),
+                name: request
+                    .queries
+                    .first()
+                    .map(|q| q.name().to_ascii())
+                    .unwrap_or_default(),
+                qtype: request
+                    .queries
+                    .first()
+                    .map(|q| q.query_type().to_string())
+                    .unwrap_or_default(),
+                decision: "refused".into(),
+                answer: None,
+            })));
+            return None;
+        }
+    };
+    let mut response = Message::response(request.metadata.id, request.metadata.op_code);
+    response.metadata.recursion_desired = request.metadata.recursion_desired;
+    response.metadata.recursion_available = true;
+    response.queries = request.queries.clone();
+    if !limiter.allow(&client, app.settings.dns.rate_per_client) {
+        app.metrics.dns("rate-limited");
+        response.metadata.response_code = ResponseCode::Refused;
+        return response.to_vec().ok();
+    }
+    let Some(question) = request.queries.first() else {
+        response.metadata.response_code = ResponseCode::FormErr;
+        return response.to_vec().ok();
+    };
+    let name = question
+        .name()
+        .to_ascii()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let qtype = question.query_type();
+    let ttl = app.settings.dns.ttl;
+    let mut record = DnsRecord {
+        client: Some(client.clone()),
+        source: source.to_string(),
+        name: name.clone(),
+        qtype: qtype.to_string(),
+        decision: "empty".into(),
+        answer: None,
+    };
+    let mut add = |ip: IpAddr, record: &mut DnsRecord| {
+        let rdata = match ip {
+            IpAddr::V4(v4) => RData::A(A(v4)),
+            IpAddr::V6(v6) => RData::AAAA(AAAA(v6)),
+        };
+        response
+            .answers
+            .push(Record::from_rdata(question.name().clone(), ttl, rdata));
+        record.decision = "answered".into();
+        record.answer = Some(ip.to_string());
+    };
+    match app.settings.dns.mode {
+        DnsMode::FakeIp => {
+            let fake = app.fake_ip.as_ref()?;
+            let v6 = match qtype {
+                RecordType::A => Some(false),
+                RecordType::AAAA if fake.range6.is_some() => Some(true),
+                _ => None,
+            };
+            if let Some(v6) = v6 {
+                match fake.assign(&client, &name, v6).await {
+                    Ok(ip) => add(ip, &mut record),
+                    Err(e) => {
+                        tracing::warn!(%client, %name, "cannot assign a fake address: {e:#}");
+                        response.metadata.response_code = ResponseCode::ServFail;
+                    }
+                }
+            }
+        }
+        DnsMode::Resolve => {
+            let internal = app.settings.is_internal_host(&name)
+                || app.settings.forward.iter().any(|f| f.host == name);
+            if !internal
+                && reachable(&effective, &name)
+                && matches!(qtype, RecordType::A | RecordType::AAAA | RecordType::CNAME)
+                && let Some(upstream) = app.settings.dns.upstream
+            {
+                app.metrics.dns("forwarded");
+                record.decision = "forwarded".into();
+                app.logger.log(Event::Dns(Box::new(record)));
+                return forward(upstream, query).await;
+            }
+            if let Some(proxy) = app.settings.dns.answer
+                && matches!(
+                    (qtype, proxy),
+                    (RecordType::A, IpAddr::V4(_)) | (RecordType::AAAA, IpAddr::V6(_))
+                )
+            {
+                add(proxy, &mut record);
+            }
+        }
+        DnsMode::Off => return None,
+    }
+    app.metrics.dns(&record.decision);
+    app.logger.log(Event::Dns(Box::new(record)));
+    response.to_vec().ok()
+}
+
+/// Asks the upstream resolver and returns its answer as is.
+async fn forward(upstream: SocketAddr, query: &[u8]) -> Option<Vec<u8>> {
+    let bind: SocketAddr = if upstream.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    }
+    .parse()
+    .ok()?;
+    let socket = UdpSocket::bind(bind).await.ok()?;
+    socket.send_to(query, upstream).await.ok()?;
+    let mut buf = vec![0u8; 4096];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(3), socket.recv_from(&mut buf))
+        .await
+        .ok()?
+        .ok()?;
+    buf.truncate(n);
+    Some(buf)
+}
+
+pub async fn serve_udp(app: Arc<App>, socket: UdpSocket) {
+    let socket = Arc::new(socket);
+    let limiter = Arc::new(RateLimiter::default());
+    let mut buf = vec![0u8; 4096];
+    loop {
+        let (n, peer) = match socket.recv_from(&mut buf).await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("DNS receive failed: {e}");
+                continue;
+            }
+        };
+        let query = buf[..n].to_vec();
+        let (app, socket, limiter) = (app.clone(), socket.clone(), limiter.clone());
+        tokio::spawn(async move {
+            if let Some(mut reply) = answer(&app, &limiter, peer.ip(), &query).await {
+                // Keep UDP answers within the classic size; set TC when larger.
+                if reply.len() > 512
+                    && let Ok(mut m) = Message::from_vec(&reply)
+                {
+                    m.answers.clear();
+                    m.metadata.truncation = true;
+                    reply = m.to_vec().unwrap_or(reply);
+                }
+                let _ = socket.send_to(&reply, peer).await;
+            }
+        });
+    }
+}
+
+pub async fn serve_tcp(app: Arc<App>, listener: TcpListener) {
+    let limiter = Arc::new(RateLimiter::default());
+    loop {
+        let Ok((mut stream, peer)) = listener.accept().await else {
+            continue;
+        };
+        let (app, limiter) = (app.clone(), limiter.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok(len) = stream.read_u16().await else {
+                    return;
+                };
+                let mut query = vec![0u8; len as usize];
+                if stream.read_exact(&mut query).await.is_err() {
+                    return;
+                }
+                let Some(reply) = answer(&app, &limiter, peer.ip(), &query).await else {
+                    return;
+                };
+                if stream.write_u16(reply.len() as u16).await.is_err()
+                    || stream.write_all(&reply).await.is_err()
+                {
+                    return;
+                }
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picks_addresses_inside_the_range() {
+        let range: IpNet = "198.18.0.0/15".parse().unwrap();
+        for n in [0, 1, 131_070, 131_071, u64::MAX] {
+            let ip = nth_address(&range, n);
+            assert!(range.contains(&ip), "{ip}");
+            assert_ne!(ip, IpAddr::from([198, 18, 0, 0]));
+            assert_ne!(ip, IpAddr::from([198, 19, 255, 255]));
+        }
+        let v6: IpNet = "fd00:198::/64".parse().unwrap();
+        assert!(v6.contains(&nth_address(&v6, 12345)));
+    }
+
+    #[tokio::test]
+    async fn assigns_per_client_and_reclaims() {
+        let store: Arc<dyn Store> = Arc::new(kanata_store::SqliteStore::memory().unwrap());
+        let fake = FakeIp::new("198.18.0.0/30".parse().unwrap(), None, 2, store);
+        let a = fake.assign("c1", "a.com", false).await.unwrap();
+        assert_eq!(fake.assign("c1", "a.com", false).await.unwrap(), a);
+        let b = fake.assign("c1", "b.com", false).await.unwrap();
+        assert_ne!(a, b);
+        assert_eq!(fake.lookup("c1", a).await.as_deref(), Some("a.com"));
+        // Another client has its own assignments over the whole range.
+        let other = fake.assign("c2", "z.com", false).await.unwrap();
+        assert!(fake.range.contains(&other));
+        assert_ne!(fake.lookup("c2", a).await.as_deref(), Some("a.com"));
+        // Over the limit, the least recently used address is reused.
+        let c = fake.assign("c1", "c.com", false).await.unwrap();
+        assert!(c == a || c == b);
+        assert_eq!(fake.lookup("c1", c).await.as_deref(), Some("c.com"));
     }
 }

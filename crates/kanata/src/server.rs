@@ -18,6 +18,7 @@ pub struct Running {
     pub https: Vec<SocketAddr>,
     pub transparent: Vec<SocketAddr>,
     pub metrics: Option<SocketAddr>,
+    pub dns: Vec<SocketAddr>,
 }
 
 /// Opens the store, loads the configuration, binds the listeners and starts serving.
@@ -39,6 +40,7 @@ pub async fn start(settings: Settings) -> Result<Running> {
         Arc::new(dns::FakeIp::new(
             settings.dns.range,
             settings.dns.range6,
+            settings.dns.max_per_client,
             store.clone(),
         ))
     });
@@ -79,6 +81,25 @@ pub async fn start(settings: Settings) -> Result<Running> {
         tracing::info!(%addr, "serving health checks and metrics");
         tokio::spawn(health::serve(app.clone(), listener));
     }
+    let mut dns_addrs = Vec::new();
+    if app.settings.dns.mode != kanata_policy::DnsMode::Off {
+        if let Some(fake) = &app.fake_ip {
+            tokio::spawn(fake.clone().flush_loop());
+        }
+        for addr in &app.settings.dns.listen {
+            let udp = tokio::net::UdpSocket::bind(addr)
+                .await
+                .with_context(|| format!("bind DNS {addr}"))?;
+            let local = udp.local_addr()?;
+            let tcp = tokio::net::TcpListener::bind(local)
+                .await
+                .with_context(|| format!("bind DNS {local}/tcp"))?;
+            tracing::info!(addr = %local, mode = ?app.settings.dns.mode, "serving DNS");
+            dns_addrs.push(local);
+            tokio::spawn(dns::serve_udp(app.clone(), udp));
+            tokio::spawn(dns::serve_tcp(app.clone(), tcp));
+        }
+    }
     admin::serve(app.clone(), &app.settings.admin.socket).await?;
     app.set_ready();
     let [http, https, transparent] = bound;
@@ -88,5 +109,6 @@ pub async fn start(settings: Settings) -> Result<Running> {
         https,
         transparent,
         metrics,
+        dns: dns_addrs,
     })
 }

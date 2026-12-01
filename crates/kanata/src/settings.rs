@@ -160,6 +160,9 @@ pub struct Dns {
     /// For `resolve`: the upstream resolver.
     #[serde(default)]
     pub upstream: Option<SocketAddr>,
+    /// For `resolve`: the address given for names the client cannot reach (the proxy's).
+    #[serde(default)]
+    pub answer: Option<std::net::IpAddr>,
 }
 
 fn default_fake_range() -> IpNet {
@@ -189,6 +192,7 @@ impl Default for Dns {
             max_per_client: default_max_per_client(),
             rate_per_client: default_dns_rate(),
             upstream: None,
+            answer: None,
         }
     }
 }
@@ -335,8 +339,11 @@ impl Settings {
                 anyhow::bail!("forward.to must be unix:<path> or http://<host>:<port>");
             }
         }
-        if self.dns.mode == DnsMode::FakeIp && self.dns.listen.is_empty() {
-            anyhow::bail!("dns.mode = \"fake-ip\" needs dns.listen");
+        if self.dns.mode != DnsMode::Off && self.dns.listen.is_empty() {
+            anyhow::bail!("dns.mode = \"fake-ip\" or \"resolve\" needs dns.listen");
+        }
+        if self.dns.mode == DnsMode::Resolve && self.dns.upstream.is_none() {
+            anyhow::bail!("dns.mode = \"resolve\" needs dns.upstream");
         }
         Ok(())
     }
