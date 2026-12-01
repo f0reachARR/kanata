@@ -87,6 +87,12 @@ slot = "key"
 hosts = ["fixed.example.com"]
 header = "x-key"
 mode = "set"
+[rulesets.fixed.slots.other]
+placeholder = "other-{id}"
+[[rulesets.fixed.inject]]
+slot = "other"
+hosts = ["fixed.example.com"]
+header = "x-other"
 
 [profiles.p]
 rulesets = ["guard", "anthropic", "github", "kintone", "maps", "fixed"]
@@ -95,6 +101,7 @@ rulesets = ["guard", "anthropic", "github", "kintone", "maps", "fixed"]
 "github.token" = "gh"
 "maps.key" = "maps"
 "fixed.key" = "fixed"
+"fixed.other" = "maps"
 "kintone.token" = [
   { when = { app = "12" }, secret = "k12" },
   { when = { app = "34" }, secret = "k34" },
@@ -132,6 +139,7 @@ fn placeholders() -> Vec<Placeholder> {
         ("kintone.token", "kintone-CCCCCCCCCCCCCCCC"),
         ("maps.key", "maps-DDDDDDDDDDDDDDDD"),
         ("fixed.key", "fixed-EEEEEEEEEEEEEEEE"),
+        ("fixed.other", "other-FFFFFFFFFFFFFFFF"),
     ]
     .into_iter()
     .map(|(slot, value)| Placeholder {
@@ -418,6 +426,19 @@ fn sets_headers_without_placeholders() {
     req.inject(&e);
     assert_eq!(req.header_value("x-key"), "real-fixed");
     assert_eq!(req.headers.iter().filter(|(n, _)| n == "x-key").count(), 1);
+}
+
+/// A set header written before a replaced one does not shift it.
+#[test]
+fn set_and_replace_on_the_same_request() {
+    let e = effective("c");
+    let mut req = Req::https("fixed.example.com", "/")
+        .header("x-key", "anything")
+        .header("x-other", "Bearer other-FFFFFFFFFFFFFFFF");
+    let plan = req.inject(&e);
+    assert_eq!(plan.items.len(), 2);
+    assert_eq!(req.header_value("x-key"), "real-fixed");
+    assert_eq!(req.header_value("x-other"), "Bearer real-maps");
 }
 
 #[test]

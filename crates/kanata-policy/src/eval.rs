@@ -772,7 +772,12 @@ pub fn apply(
         mut body,
     } = parts;
     let mut reflections = Vec::new();
-    for (item, value) in plan.items.iter().zip(values) {
+    // Headers set regardless of the client are written last: they remove and append headers,
+    // which would shift the positions the other items point at.
+    let mut order: Vec<usize> = (0..plan.items.len().min(values.len())).collect();
+    order.sort_by_key(|&i| matches!(plan.items[i].target, Target::SetHeader { .. }));
+    for i in order {
+        let (item, value) = (&plan.items[i], &values[i]);
         let Some(value) = value else { continue };
         let inject = effective.inject(item);
         let header_safe = !value.iter().any(|b| matches!(b, b'\r' | b'\n' | 0));
