@@ -59,6 +59,8 @@ const CAPABILITIES: &[&str] = &[
     "clients.expires_at",
     "sources.env",
     "sources.file",
+    "sources.aws-ssm",
+    "sources.aws-secretsmanager",
     "dry-run",
     "validate",
     "evaluate",

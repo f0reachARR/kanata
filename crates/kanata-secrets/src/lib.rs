@@ -5,6 +5,7 @@
 //! expiry, coalescing concurrent fetches, deadlines and status are done once, outside the
 //! providers, by [`Secrets`]. Values live only in memory and are wiped when dropped.
 
+pub mod aws;
 mod builtin;
 mod cache;
 mod configure;
