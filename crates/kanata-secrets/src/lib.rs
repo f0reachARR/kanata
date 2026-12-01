@@ -9,6 +9,7 @@ pub mod aws;
 mod builtin;
 mod cache;
 mod configure;
+pub mod grpc;
 
 use std::collections::BTreeMap;
 use std::fmt;
