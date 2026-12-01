@@ -62,9 +62,16 @@ pub async fn read_limited(
     let mut chunks: Vec<Bytes> = Vec::new();
     let mut total = 0;
     let mut trailers = None;
+    // Only bodies of unknown length can be streams; a body with a length is read to its end.
+    let streaming = body.size_hint().exact().is_none();
     loop {
-        let Ok(next) = tokio::time::timeout(idle, body.frame()).await else {
-            return Ok(ReadBody::TooLarge(chunks, body));
+        let next = if streaming {
+            match tokio::time::timeout(idle, body.frame()).await {
+                Ok(next) => next,
+                Err(_) => return Ok(ReadBody::TooLarge(chunks, body)),
+            }
+        } else {
+            body.frame().await
         };
         let Some(frame) = next else { break };
         match frame?.into_data() {

@@ -297,8 +297,8 @@ pub struct Limits {
     /// Bodies up to this size are read and inspected.
     #[serde(default = "default_body_limit")]
     pub body_scan: usize,
-    /// A request body read for inspection that pauses this long is forwarded uninspected (a
-    /// streaming request).
+    /// A request body of unknown length read for inspection that pauses this long is forwarded
+    /// uninspected (a streaming request).
     #[serde(default = "default_body_idle")]
     pub body_idle: DurationStr,
     /// How long a connection may wait for (or take to send) a request head; this also closes

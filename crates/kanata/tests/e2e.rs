@@ -648,3 +648,30 @@ async fn slow_uploads_are_not_upstream_timeouts() {
     conn.read_to_string(&mut out).await.unwrap();
     assert!(out.starts_with("HTTP/1.1 200"), "{out}");
 }
+
+/// A body with a length that pauses is still read whole and inspected.
+#[tokio::test]
+async fn inspects_bodies_with_a_length_that_pause() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let env = start().await;
+    let ph = env.placeholder("api.key").await;
+    let body = format!("{{\"key\":\"{ph}\"}}");
+    let mut conn = tokio::net::TcpStream::connect(env.http()).await.unwrap();
+    conn.write_all(
+        format!(
+            "POST /x HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let (a, b) = body.split_at(5);
+    conn.write_all(a.as_bytes()).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    conn.write_all(b.as_bytes()).await.unwrap();
+    let mut out = String::new();
+    conn.read_to_string(&mut out).await.unwrap();
+    // 127.0.0.1 is not where the placeholder is injected.
+    assert!(out.contains("placeholder-to-unbound-host"), "{out}");
+}
