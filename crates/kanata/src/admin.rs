@@ -135,13 +135,22 @@ pub async fn serve(app: Arc<App>, path: &Path) -> anyhow::Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     let _ = std::fs::remove_file(path);
-    // Created with mode 600 from the start (no window with looser permissions).
-    let previous = nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o177));
-    let listener = UnixListener::bind(path);
-    nix::sys::stat::umask(previous);
-    let listener = listener?;
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    // The socket is created inside a private directory, made mode 600, and only then moved into
+    // place, so that it is never reachable with looser permissions.
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let private = parent.join(format!(".kanata-admin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&private);
+    std::fs::DirBuilder::new().mode(0o700).create(&private)?;
+    let staged = private.join("admin.sock");
+    let listener = UnixListener::bind(&staged);
+    let result = listener.and_then(|l| {
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::rename(&staged, path)?;
+        Ok(l)
+    });
+    let _ = std::fs::remove_dir_all(&private);
+    let listener = result?;
     tracing::info!(socket = %path.display(), "serving the admin API");
     let router = routes().with_state(app);
     tokio::spawn(async move {

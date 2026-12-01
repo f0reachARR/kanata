@@ -348,7 +348,8 @@ impl App {
         };
         // Warn about references that cannot be read now (the change is applied anyway).
         if !dry_run {
-            self.check_sources(&config, &mut report).await;
+            self.check_sources(&current.config, &config, &mut report)
+                .await;
         }
         let affected = affected_clients(&current, &snapshot);
         if dry_run {
@@ -406,21 +407,67 @@ impl App {
             tokio::time::timeout(Duration::from_secs(10), rx.wait_for(|g| *g >= generation)).await;
     }
 
-    /// Tries to read every secret reference once and adds a warning for those that fail.
-    async fn check_sources(&self, config: &Config, report: &mut Report) {
-        let probe = Secrets::default();
-        let errors = Configurator::default()
-            .apply(&probe, &config.secret_sources, &self.build_ctx)
-            .await;
-        for (name, error) in errors {
-            report.warn(
-                kanata_policy::Issue::new("source-unavailable", error)
-                    .resource(format!("secret_sources.{name}")),
-            );
+    /// Tries to read the secret references that are new or changed and adds a warning for those
+    /// that fail. Probes run concurrently under a short deadline: a source that is down must not
+    /// hold up the change (it is applied anyway).
+    async fn check_sources(&self, old: &Config, config: &Config, report: &mut Report) {
+        const DEADLINE: Duration = Duration::from_secs(2);
+        let changed: Vec<(&String, &kanata_policy::config::Secret)> = config
+            .secrets
+            .iter()
+            .filter(|(name, secret)| {
+                old.secrets.get(*name) != Some(secret)
+                    || old.secret_sources.get(&secret.source)
+                        != config.secret_sources.get(&secret.source)
+            })
+            // Brokers answer per client; they are not probed.
+            .filter(|(_, secret)| {
+                config
+                    .secret_sources
+                    .get(&secret.source)
+                    .is_some_and(|s| s.kind != kanata_policy::config::SourceType::Grpc)
+            })
+            .collect();
+        if changed.is_empty() {
+            return;
         }
-        for (name, secret) in &config.secrets {
+        let sources: std::collections::BTreeMap<String, kanata_policy::config::SecretSource> =
+            changed
+                .iter()
+                .filter_map(|(_, s)| {
+                    Some((
+                        s.source.clone(),
+                        config.secret_sources.get(&s.source)?.clone(),
+                    ))
+                })
+                .collect();
+        let probe = Secrets::default();
+        let configurator = Configurator::default();
+        match tokio::time::timeout(
+            DEADLINE,
+            configurator.apply(&probe, &sources, &self.build_ctx),
+        )
+        .await
+        {
+            Ok(errors) => {
+                for (name, error) in errors {
+                    report.warn(
+                        kanata_policy::Issue::new("source-unavailable", error)
+                            .resource(format!("secret_sources.{name}")),
+                    );
+                }
+            }
+            Err(_) => {
+                report.warn(kanata_policy::Issue::new(
+                    "source-unavailable",
+                    "the secret sources could not be set up in time to check the references",
+                ));
+                return;
+            }
+        }
+        let probes = changed.iter().map(|(name, secret)| {
             let request = kanata_secrets::ResolveRequest {
-                secret: name.clone(),
+                secret: (*name).clone(),
                 reference: secret.reference.clone(),
                 field: secret.field.clone(),
                 client: String::new(),
@@ -429,23 +476,26 @@ impl App {
                 slot: String::new(),
                 keys: Default::default(),
             };
-            // Per-request sources answer per client; only built-in sources are probed.
-            let per_request = config
-                .secret_sources
-                .get(&secret.source)
-                .is_some_and(|s| s.kind == kanata_policy::config::SourceType::Grpc);
-            if per_request {
-                continue;
+            let probe = &probe;
+            async move {
+                let result =
+                    tokio::time::timeout(DEADLINE, probe.get(&secret.source, &request)).await;
+                (*name, result)
             }
-            if let Err(error) = probe.get(&secret.source, &request).await {
-                report.warn(
-                    kanata_policy::Issue::new(
-                        "secret-unreadable",
-                        format!("secret {name:?} cannot be read now: {error}"),
-                    )
-                    .resource(format!("secrets.{name}")),
-                );
-            }
+        });
+        for (name, result) in futures_util::future::join_all(probes).await {
+            let error = match result {
+                Ok(Ok(_)) => continue,
+                Ok(Err(error)) => error.to_string(),
+                Err(_) => "no answer in time".to_string(),
+            };
+            report.warn(
+                kanata_policy::Issue::new(
+                    "secret-unreadable",
+                    format!("secret {name:?} cannot be read now: {error}"),
+                )
+                .resource(format!("secrets.{name}")),
+            );
         }
     }
 

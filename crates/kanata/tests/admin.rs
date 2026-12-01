@@ -33,6 +33,10 @@ struct Env {
 }
 
 async fn start(mode: &str) -> Env {
+    start_with(mode, "").await
+}
+
+async fn start_with(mode: &str, extra: &str) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let upstream = common::start_upstream(dir.path()).await;
     let config = dir.path().join("config.toml");
@@ -56,7 +60,9 @@ connect_to = ["localhost:80={plain}"]
 [log]
 file = "{dir}/requests.jsonl"
 audit = "{dir}/audit.jsonl"
+{extra}
 "#,
+        extra = extra.replace("{dir}", &dir.path().display().to_string()),
         dir = dir.path().display(),
         config = config.display(),
         socket = socket.display(),
@@ -281,4 +287,61 @@ async fn expired_clients_are_refused() {
     assert_eq!(reply.body["reason"], "client-expired");
     let reply = common::send(http, None, "proxy.internal", "GET", "/v1/whoami", &[], "").await;
     assert_eq!(reply.status, 403);
+}
+
+/// A source that does not answer does not hold up a change: it is applied with a warning.
+#[tokio::test]
+async fn slow_sources_do_not_block_changes() {
+    let env = start_with("managed", "[secrets]\nfile_refs = [\"{dir}/\"]").await;
+    let fifo = env._dir.path().join("stuck");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let admin = &env.admin;
+    let reply = admin
+        .request(
+            "PUT",
+            "/v1/secret_sources/files",
+            &[],
+            Some(json!({ "type": "file" })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let started = std::time::Instant::now();
+    let reply = admin
+        .request(
+            "PUT",
+            "/v1/secrets/stuck",
+            &[],
+            Some(json!({ "source": "files", "ref": fifo.display().to_string() })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    let warnings = reply.body["report"]["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| w["code"] == "secret-unreadable"),
+        "{warnings:?}"
+    );
+    // Unchanged secrets are not probed again.
+    let started = std::time::Instant::now();
+    let reply = admin
+        .request(
+            "PUT",
+            "/v1/profiles/q",
+            &[],
+            Some(json!({ "rulesets": [] })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    // Let the blocked read finish so that the runtime can shut down.
+    std::fs::write(&fifo, "x\n").unwrap();
 }
