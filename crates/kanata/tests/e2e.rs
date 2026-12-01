@@ -494,3 +494,24 @@ async fn keeps_te_trailers_and_request_trailers() {
     assert_eq!(json["body"], "hello");
     assert_eq!(json["trailers"]["x-check"], "done", "{json}");
 }
+
+/// A streaming request body that pauses is forwarded without waiting for its end.
+#[tokio::test]
+async fn forwards_streaming_bodies_that_pause() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let env = start().await;
+    let mut conn = tokio::net::TcpStream::connect(env.http()).await.unwrap();
+    // The client holds placeholders, so the body would be read for inspection.
+    conn.write_all(
+        b"POST /early HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+    )
+    .await
+    .unwrap();
+    let mut buf = vec![0u8; 4096];
+    let n = tokio::time::timeout(std::time::Duration::from_secs(5), conn.read(&mut buf))
+        .await
+        .expect("the request waited for the end of the body")
+        .unwrap();
+    let out = String::from_utf8_lossy(&buf[..n]);
+    assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+}

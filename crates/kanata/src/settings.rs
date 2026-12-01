@@ -281,6 +281,10 @@ pub struct Limits {
     /// Bodies up to this size are read and inspected.
     #[serde(default = "default_body_limit")]
     pub body_scan: usize,
+    /// A request body read for inspection that pauses this long is forwarded uninspected (a
+    /// streaming request).
+    #[serde(default = "default_body_idle")]
+    pub body_idle: DurationStr,
     /// How long the first bytes of a connection may take.
     #[serde(default = "default_handshake")]
     pub handshake_timeout: DurationStr,
@@ -291,6 +295,10 @@ pub struct Limits {
 
 fn default_body_limit() -> usize {
     1 << 20
+}
+
+fn default_body_idle() -> DurationStr {
+    DurationStr(std::time::Duration::from_millis(500))
 }
 
 fn default_handshake() -> DurationStr {
@@ -305,6 +313,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             body_scan: default_body_limit(),
+            body_idle: default_body_idle(),
             handshake_timeout: default_handshake(),
             connect_timeout: default_connect(),
         }

@@ -24,6 +24,10 @@ pub struct Upstream {
 async fn echo(
     mut req: Request<Incoming>,
 ) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
+    // Answers before reading the body (like a streaming server).
+    if req.uri().path() == "/early" {
+        return Ok(Response::new(Full::new(Bytes::from_static(b"\"early\""))));
+    }
     // An upgrade echoes raw bytes back.
     if let Some(proto) = req.headers().get("upgrade").cloned() {
         let upgrade = hyper::upgrade::on(&mut req);

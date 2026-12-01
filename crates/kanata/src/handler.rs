@@ -165,7 +165,13 @@ pub async fn handle(ctx: Arc<ConnCtx>, mut req: Request<Incoming>) -> Response<B
     let downstream_upgrade = upgrade.then(|| hyper::upgrade::on(&mut req));
     let (parts, incoming) = req.into_parts();
     let (read, passthrough) = if effective.needs_body() {
-        match body::read_limited(incoming, app.settings.limits.body_scan).await {
+        match body::read_limited(
+            incoming,
+            app.settings.limits.body_scan,
+            app.settings.limits.body_idle.0,
+        )
+        .await
+        {
             Ok(r) => (Some(r), None),
             Err(error) => {
                 record.error = Some(format!("read the request body: {error}"));

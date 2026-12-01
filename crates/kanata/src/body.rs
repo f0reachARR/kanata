@@ -37,12 +37,20 @@ pub enum ReadBody {
     Empty,
     /// The whole body and its trailers.
     Complete(Bytes, Option<http::HeaderMap>),
-    /// Larger than the limit: what was read, and the rest.
+    /// Larger than the limit, or still streaming: what was read, and the rest.
     TooLarge(Vec<Bytes>, Incoming),
 }
 
 /// Reads a body up to `limit` bytes (including bodies of unknown size).
-pub async fn read_limited(mut body: Incoming, limit: usize) -> Result<ReadBody, hyper::Error> {
+///
+/// A body that stops arriving for `idle` while not finished (a streaming request, where the
+/// client waits for the response before sending more) is not inspected either: what was read and
+/// the rest are forwarded as is.
+pub async fn read_limited(
+    mut body: Incoming,
+    limit: usize,
+    idle: std::time::Duration,
+) -> Result<ReadBody, hyper::Error> {
     if body.is_end_stream() {
         return Ok(ReadBody::Empty);
     }
@@ -54,7 +62,11 @@ pub async fn read_limited(mut body: Incoming, limit: usize) -> Result<ReadBody, 
     let mut chunks: Vec<Bytes> = Vec::new();
     let mut total = 0;
     let mut trailers = None;
-    while let Some(frame) = body.frame().await {
+    loop {
+        let Ok(next) = tokio::time::timeout(idle, body.frame()).await else {
+            return Ok(ReadBody::TooLarge(chunks, body));
+        };
+        let Some(frame) = next else { break };
         match frame?.into_data() {
             Ok(data) => {
                 total += data.len();
