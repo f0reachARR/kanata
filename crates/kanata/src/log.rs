@@ -32,6 +32,12 @@ pub enum Event {
     Dns(Box<DnsRecord>),
 }
 
+impl Record {
+    pub fn client(&self) -> Option<&str> {
+        self.event.client()
+    }
+}
+
 impl Event {
     fn client(&self) -> Option<&str> {
         match self {

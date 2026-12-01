@@ -1,6 +1,6 @@
 //! kanata: a transparent egress proxy with allowlists and secret injection.
 
-use kanata::{server, source};
+use kanata::{cli, server, source};
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -14,6 +14,14 @@ use kanata::settings::Settings;
     about = "A transparent egress proxy with allowlists and secret injection"
 )]
 struct Cli {
+    /// The admin API socket.
+    #[arg(
+        long,
+        global = true,
+        env = "KANATA_SOCKET",
+        default_value = "/run/kanata/admin.sock"
+    )]
+    socket: PathBuf,
     #[command(subcommand)]
     command: Command,
 }
@@ -31,6 +39,78 @@ enum Command {
         )]
         settings: PathBuf,
     },
+    /// Validate a configuration file (through the running proxy, or --offline).
+    Validate {
+        file: PathBuf,
+        /// Validate locally without a running proxy.
+        #[arg(long)]
+        offline: bool,
+        /// The settings file used by --offline for proxy-wide settings.
+        #[arg(long)]
+        settings: Option<PathBuf>,
+    },
+    /// Show what differs between the running configuration and a file, and its effect.
+    Diff { file: PathBuf },
+    /// Apply a configuration file (managed mode).
+    Apply {
+        file: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Evaluate a request without sending it: `kanata eval --client ws-1 https://api.github.com/user`.
+    Eval {
+        url: String,
+        #[arg(long)]
+        client: Option<String>,
+        #[arg(long)]
+        source: Option<String>,
+        #[arg(short = 'X', long, default_value = "GET")]
+        method: String,
+        /// `name` or `name: value` (values may contain placeholders).
+        #[arg(short = 'H', long = "header")]
+        headers: Vec<String>,
+        #[arg(long)]
+        body: Option<String>,
+        /// Evaluate against this configuration file instead of the running one.
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Show the rules in effect for a client, in evaluation order.
+    Effective { client: String },
+    /// Show recent requests.
+    Logs {
+        #[arg(long)]
+        client: Option<String>,
+        #[arg(long)]
+        decision: Option<String>,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        #[arg(short, long)]
+        follow: bool,
+    },
+    /// Show the state of secrets, or drop a cached value.
+    Secrets {
+        #[command(subcommand)]
+        action: Option<SecretsAction>,
+    },
+    /// List placeholders.
+    Placeholders {
+        #[arg(long)]
+        client: Option<String>,
+    },
+    /// Show the configuration history.
+    History {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Apply a past configuration again as a new generation.
+    Rollback { generation: u64 },
+}
+
+#[derive(Subcommand)]
+enum SecretsAction {
+    /// Drop the cached value of a secret.
+    Refresh { name: String },
 }
 
 fn main() -> Result<()> {
@@ -42,9 +122,90 @@ fn main() -> Result<()> {
         )
         .init();
     let runtime = tokio::runtime::Runtime::new()?;
-    match cli.command {
-        Command::Run { settings } => runtime.block_on(run(settings)),
+    let client = cli::AdminClient::new(cli.socket.clone());
+    let ok = runtime.block_on(async {
+        match cli.command {
+            Command::Run { settings } => run(settings).await.map(|_| true),
+            Command::Validate {
+                file,
+                offline: true,
+                settings,
+            } => cli::validate_offline(&file, settings.as_deref()),
+            Command::Validate { file, .. } => cli::validate(&client, &file).await,
+            Command::Diff { file } => cli::diff(&client, &file).await,
+            Command::Apply { file, dry_run } => cli::apply(&client, &file, dry_run).await,
+            Command::Eval {
+                url,
+                client: c,
+                source,
+                method,
+                headers,
+                body,
+                config,
+            } => cli::eval(
+                &client,
+                (c, source),
+                &method,
+                &url,
+                &headers,
+                body,
+                config.as_deref(),
+            )
+            .await
+            .map(|_| true),
+            Command::Effective { client: c } => {
+                cli::show(&client, &format!("/v1/clients/{c}/effective"))
+                    .await
+                    .map(|_| true)
+            }
+            Command::Logs {
+                client: c,
+                decision,
+                limit,
+                follow,
+            } => {
+                let q = cli::query(&[
+                    ("client", c),
+                    ("decision", decision),
+                    ("limit", Some(limit.to_string())),
+                    ("follow", follow.then(|| "true".to_string())),
+                ]);
+                client.stream(&format!("/v1/logs{q}")).await.map(|_| true)
+            }
+            Command::Secrets { action: None } => {
+                cli::show(&client, "/v1/secrets").await.map(|_| true)
+            }
+            Command::Secrets {
+                action: Some(SecretsAction::Refresh { name }),
+            } => cli::post(
+                &client,
+                &format!("/v1/secrets/{name}/refresh"),
+                serde_json::json!({}),
+            )
+            .await
+            .map(|_| true),
+            Command::Placeholders { client: c } => cli::show(
+                &client,
+                &format!("/v1/placeholders{}", cli::query(&[("client", c)])),
+            )
+            .await
+            .map(|_| true),
+            Command::History { limit } => cli::show(&client, &format!("/v1/history?limit={limit}"))
+                .await
+                .map(|_| true),
+            Command::Rollback { generation } => cli::post(
+                &client,
+                "/v1/rollback",
+                serde_json::json!({ "generation": generation }),
+            )
+            .await
+            .map(|_| true),
+        }
+    })?;
+    if !ok {
+        std::process::exit(1);
     }
+    Ok(())
 }
 
 async fn run(path: PathBuf) -> Result<()> {

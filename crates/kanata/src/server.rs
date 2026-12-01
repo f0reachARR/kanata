@@ -9,7 +9,7 @@ use kanata_store::SqliteStore;
 use crate::proxy::ListenerKind;
 use crate::settings::{ConfigMode, Settings};
 use crate::state::App;
-use crate::{ca, dns, health, log, proxy, source, upstream};
+use crate::{admin, ca, dns, health, log, proxy, source, upstream};
 
 /// A started proxy and the addresses it listens on.
 pub struct Running {
@@ -79,6 +79,7 @@ pub async fn start(settings: Settings) -> Result<Running> {
         tracing::info!(%addr, "serving health checks and metrics");
         tokio::spawn(health::serve(app.clone(), listener));
     }
+    admin::serve(app.clone(), &app.settings.admin.socket).await?;
     app.set_ready();
     let [http, https, transparent] = bound;
     Ok(Running {
