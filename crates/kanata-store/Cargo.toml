@@ -10,3 +10,11 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+async-trait = "0.1.92"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["sync", "rt", "macros", "time"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
