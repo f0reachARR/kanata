@@ -288,17 +288,45 @@ impl App {
     /// Closes connections of clients that expired, periodically.
     pub async fn expire_clients(self: Arc<Self>) {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
+        // Expired clients already purged, with the expiry they were purged for.
+        let mut purged: HashMap<String, i64> = HashMap::new();
         loop {
             tick.tick().await;
             let snapshot = self.snapshot();
             let now = now_unix();
-            if snapshot
+            let expired: Vec<(String, i64)> = snapshot
                 .clients
                 .iter()
-                .any(|c| c.expires_at.is_some_and(|t| t <= now))
-            {
-                self.conns.reevaluate(&snapshot, now);
+                .filter_map(|c| {
+                    c.expires_at
+                        .filter(|t| *t <= now)
+                        .map(|t| (c.name.clone(), t))
+                })
+                .collect();
+            if expired.is_empty() {
+                purged.clear();
+                continue;
             }
+            self.conns.reevaluate(&snapshot, now);
+            // An expired client keeps its range but loses its placeholders and fake-ip addresses.
+            for (name, at) in &expired {
+                if purged.get(name) == Some(at) {
+                    continue;
+                }
+                match self.store.purge_client(name).await {
+                    Ok(()) => {
+                        tracing::info!(client = %name, "the client expired");
+                        self.placeholders.forget(name);
+                        self.secrets.drop_client(name);
+                        if let Some(f) = &self.fake_ip {
+                            f.forget(name);
+                        }
+                        purged.insert(name.clone(), *at);
+                    }
+                    Err(e) => tracing::warn!(client = %name, "cannot purge an expired client: {e}"),
+                }
+            }
+            purged.retain(|n, _| expired.iter().any(|(e, _)| e == n));
         }
     }
 

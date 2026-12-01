@@ -255,3 +255,30 @@ async fn static_mode_refuses_changes() {
         .unwrap();
     assert_eq!(reply.status, 200);
 }
+
+#[tokio::test]
+async fn expired_clients_are_refused() {
+    let env = start("managed").await;
+    let http = env.running.http[0];
+    let expires =
+        kanata::log::rfc3339(std::time::SystemTime::now() + std::time::Duration::from_secs(2));
+    let reply = env
+        .admin
+        .request(
+            "PUT",
+            "/v1/clients/me",
+            &[],
+            Some(json!({ "source": "127.0.0.1/32", "profile": "p", "expires_at": expires })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let reply = common::send(http, None, "localhost", "GET", "/", &[], "").await;
+    assert_eq!(reply.status, 200);
+    tokio::time::sleep(std::time::Duration::from_millis(3200)).await;
+    // The client stays with its range, and everything from it is refused.
+    let reply = common::send(http, None, "localhost", "GET", "/", &[], "").await;
+    assert_eq!(reply.body["reason"], "client-expired");
+    let reply = common::send(http, None, "proxy.internal", "GET", "/v1/whoami", &[], "").await;
+    assert_eq!(reply.status, 403);
+}
