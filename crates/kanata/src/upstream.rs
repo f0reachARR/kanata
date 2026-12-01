@@ -59,18 +59,63 @@ pub struct AddressPolicy {
     fake: Vec<IpNet>,
 }
 
+/// The IPv4 address an IPv6 address stands for, when it embeds one.
 fn embedded_v4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
     if let Some(v4) = v6.to_ipv4_mapped() {
         return Some(v4);
     }
-    // NAT64 well-known prefix 64:ff9b::/96.
     let s = v6.segments();
-    if s[0] == 0x64 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0] {
-        let o = v6.octets();
-        return Some(Ipv4Addr::new(o[12], o[13], o[14], o[15]));
+    let o = v6.octets();
+    let last = Ipv4Addr::new(o[12], o[13], o[14], o[15]);
+    // NAT64: the well-known prefix 64:ff9b::/96 and local-use 64:ff9b:1::/48 (as a /96).
+    if s[0] == 0x64 && s[1] == 0xff9b && (s[2..6] == [0, 0, 0, 0] || s[2] == 1) {
+        return Some(last);
+    }
+    // 6to4: 2002:AABB:CCDD::/48 carries AA.BB.CC.DD.
+    if s[0] == 0x2002 {
+        return Some(Ipv4Addr::new(o[2], o[3], o[4], o[5]));
+    }
+    // IPv4-compatible (deprecated) ::a.b.c.d.
+    if s[..6] == [0, 0, 0, 0, 0, 0] && !v6.is_loopback() && !v6.is_unspecified() {
+        return Some(last);
     }
     None
 }
+
+/// Internal ranges, checked in order (the first match decides).
+static RANGES: std::sync::LazyLock<Vec<(IpNet, AddressClass)>> = std::sync::LazyLock::new(|| {
+    use AddressClass::{Private, Special};
+    [
+        // Metadata endpoints inside otherwise private ranges.
+        ("100.100.100.200/32", Special),
+        ("fd00:ec2::/32", Special),
+        ("0.0.0.0/8", Special),
+        ("127.0.0.0/8", Special),
+        ("169.254.0.0/16", Special),
+        ("192.0.0.0/24", Special),
+        ("192.0.2.0/24", Special),
+        ("198.18.0.0/15", Special),
+        ("198.51.100.0/24", Special),
+        ("203.0.113.0/24", Special),
+        ("224.0.0.0/3", Special),
+        ("10.0.0.0/8", Private),
+        ("172.16.0.0/12", Private),
+        ("192.168.0.0/16", Private),
+        ("100.64.0.0/10", Private),
+        ("::/128", Special),
+        ("::1/128", Special),
+        ("100::/64", Special),
+        ("2001::/32", Special),
+        ("2001:db8::/32", Special),
+        ("fe80::/10", Special),
+        ("fec0::/10", Special),
+        ("ff00::/8", Special),
+        ("fc00::/7", Private),
+    ]
+    .into_iter()
+    .map(|(net, class)| (net.parse().expect("range"), class))
+    .collect()
+});
 
 impl AddressPolicy {
     pub fn new(settings: &Settings) -> Self {
@@ -94,39 +139,10 @@ impl AddressPolicy {
         if self.own.contains(&ip) {
             return AddressClass::Special;
         }
-        match ip {
-            IpAddr::V4(v4) => {
-                let o = v4.octets();
-                if v4.is_loopback()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
-                    || o[0] == 0
-                    || v4.is_multicast()
-                    || v4.is_broadcast()
-                    || o[0] >= 240
-                {
-                    AddressClass::Special
-                } else if v4.is_private() || (o[0] == 100 && (o[1] & 0xc0) == 64) {
-                    AddressClass::Private
-                } else {
-                    AddressClass::Public
-                }
-            }
-            IpAddr::V6(v6) => {
-                let s = v6.segments();
-                if v6.is_loopback()
-                    || v6.is_unspecified()
-                    || v6.is_multicast()
-                    || (s[0] & 0xffc0) == 0xfe80
-                {
-                    AddressClass::Special
-                } else if (s[0] & 0xfe00) == 0xfc00 {
-                    AddressClass::Private
-                } else {
-                    AddressClass::Public
-                }
-            }
-        }
+        RANGES
+            .iter()
+            .find(|(net, _)| net.contains(&ip))
+            .map_or(AddressClass::Public, |(_, class)| *class)
     }
 
     /// Whether the address may be connected to.
@@ -580,6 +596,24 @@ mod tests {
         );
         assert_eq!(p.classify(ip("64:ff9b::a9fe:a9fe")), AddressClass::Special);
         assert_eq!(p.classify(ip("64:ff9b::808:808")), AddressClass::Public);
+        // Metadata endpoints are never merely private.
+        assert_eq!(p.classify(ip("fd00:ec2::254")), AddressClass::Special);
+        assert_eq!(p.classify(ip("100.100.100.200")), AddressClass::Special);
+        assert_eq!(p.classify(ip("fd12::1")), AddressClass::Private);
+        // Other ways of embedding IPv4.
+        assert_eq!(
+            p.classify(ip("64:ff9b:1::a9fe:a9fe")),
+            AddressClass::Special
+        );
+        assert_eq!(p.classify(ip("2002:a9fe:a9fe::1")), AddressClass::Special);
+        assert_eq!(p.classify(ip("2002:0a00:0001::1")), AddressClass::Private);
+        assert_eq!(p.classify(ip("2002:0808:0808::1")), AddressClass::Public);
+        assert_eq!(p.classify(ip("::a9fe:a9fe")), AddressClass::Special);
+        assert_eq!(p.classify(ip("2001:0:4136:e378::1")), AddressClass::Special);
+        // Reserved IPv4 ranges.
+        assert_eq!(p.classify(ip("192.0.0.170")), AddressClass::Special);
+        assert_eq!(p.classify(ip("203.0.113.9")), AddressClass::Special);
+        assert_eq!(p.classify(ip("2606:4700::1111")), AddressClass::Public);
     }
 
     #[test]
