@@ -398,3 +398,53 @@ async fn relays_upgrades_until_the_rules_change() {
     .expect("the connection was not closed");
     assert!(matches!(closed, Ok(0) | Err(_)));
 }
+
+/// Bodies over the inspection limit from a client holding placeholders are streamed whole, with
+/// and without a known length.
+#[tokio::test]
+async fn streams_bodies_over_the_limit() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let env = start().await;
+    let body = "a".repeat(2 * 1024 * 1024 + 123);
+    for chunked in [false, true] {
+        let mut conn = tokio::net::TcpStream::connect(env.http()).await.unwrap();
+        let mut request =
+            String::from("POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
+        if chunked {
+            request.push_str("Transfer-Encoding: chunked\r\n\r\n");
+            for part in body.as_bytes().chunks(300_000) {
+                request.push_str(&format!(
+                    "{:x}\r\n{}\r\n",
+                    part.len(),
+                    std::str::from_utf8(part).unwrap()
+                ));
+            }
+            request.push_str("0\r\n\r\n");
+        } else {
+            request.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+        }
+        let writer = tokio::spawn(async move {
+            conn.write_all(request.as_bytes()).await.unwrap();
+            let mut out = Vec::new();
+            conn.read_to_end(&mut out).await.unwrap();
+            out
+        });
+        let out = writer.await.unwrap();
+        let text = String::from_utf8_lossy(&out);
+        assert!(
+            text.starts_with("HTTP/1.1 200"),
+            "chunked={chunked}: {}",
+            &text[..text.len().min(300)]
+        );
+        let json_start = text.find("\r\n\r\n").unwrap() + 4;
+        let reply: serde_json::Value =
+            serde_json::from_str(&text[json_start..]).unwrap_or_default();
+        assert_eq!(
+            reply["body"].as_str().map(str::len),
+            Some(body.len()),
+            "chunked={chunked}"
+        );
+    }
+    let log = std::fs::read_to_string(env.dir.path().join("requests.jsonl")).unwrap();
+    assert!(log.contains("\"path\":\"/upload\""));
+}
