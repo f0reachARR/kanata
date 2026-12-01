@@ -354,13 +354,18 @@ impl Inner {
             }
         }
 
-        if per_request {
+        // Released when the fetch ends or the caller goes away (the request was cancelled).
+        let admission = if per_request {
             self.admit(&request.client)?;
-        }
+            Some(Admission {
+                inner: &self,
+                client: &request.client,
+            })
+        } else {
+            None
+        };
         let result = self.fetch_coalesced(&source, &key, request).await;
-        if per_request {
-            self.release(&request.client);
-        }
+        drop(admission);
         match result {
             Ok(cached) => finish(cached, false),
             Err(error) => match stale {
@@ -551,9 +556,22 @@ impl Inner {
     }
 
     fn release(&self, client: &str) {
+        // Called by `Admission` on drop.
         if let Some(b) = self.buckets.lock().expect("lock").get_mut(client) {
             b.running = b.running.saturating_sub(1);
         }
+    }
+}
+
+/// A slot of a client's concurrent fetches, given back when dropped.
+struct Admission<'a> {
+    inner: &'a Inner,
+    client: &'a str,
+}
+
+impl Drop for Admission<'_> {
+    fn drop(&mut self) {
+        self.inner.release(self.client);
     }
 }
 
@@ -784,6 +802,29 @@ mod tests {
         assert_eq!(s.get("src", &c).await.unwrap_err(), FetchError::RateLimited);
         s.drop_client("c");
         assert!(!s.get("src", &a).await.is_ok_and(|f| f.from_cache));
+    }
+
+    /// Fetches that are cancelled give their slot back.
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_fetches_release_the_limit() {
+        let fake = Arc::new(Fake {
+            delay: Duration::from_secs(60),
+            ..Arc::into_inner(Fake::new(true)).unwrap()
+        });
+        let s = Secrets::new(Limits {
+            concurrency_per_client: 2,
+            ..Default::default()
+        });
+        s.set_source("src", fake.clone(), SourceSettings::default());
+        for i in 0..5 {
+            let mut r = req("k");
+            r.keys.insert("i".into(), i.to_string());
+            // Dropped before the provider answers.
+            let _ = tokio::time::timeout(Duration::from_millis(10), s.get("src", &r)).await;
+        }
+        let fast = Fake::new(true);
+        s.set_source("src", fast, SourceSettings::default());
+        assert!(s.get("src", &req("k")).await.is_ok());
     }
 
     #[tokio::test(start_paused = true)]
