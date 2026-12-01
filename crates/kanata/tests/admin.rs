@@ -425,3 +425,58 @@ async fn recreated_clients_get_new_placeholders() {
     app.wait_applied(g2).await;
     assert_ne!(placeholder().await, first);
 }
+
+/// When the stored configuration cannot be used, requests on open connections are refused too.
+#[tokio::test]
+async fn unusable_configuration_stops_open_connections() {
+    use tokio::io::AsyncWriteExt as _;
+    let env = start("managed").await;
+    let mut conn = tokio::net::TcpStream::connect(env.running.http[0])
+        .await
+        .unwrap();
+    let request = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    conn.write_all(request).await.unwrap();
+    let first = read_once(&mut conn).await;
+    assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+
+    // A configuration the proxy cannot compile, written straight to the store.
+    let app = &env.running.app;
+    let current = app.store.current().await.unwrap().unwrap();
+    let broken = current
+        .config
+        .replace("\"profile\":\"p\"", "\"profile\":\"missing\"");
+    assert_ne!(broken, current.config);
+    let g = app
+        .store
+        .commit(
+            current.generation,
+            kanata_store::NewCommit {
+                config: broken,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    // The proxy does not apply it; wait until it has seen it.
+    for _ in 0..50 {
+        if !app.config_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(!app.config_ok(), "generation {g} was not seen");
+    conn.write_all(request).await.unwrap();
+    let second = read_once(&mut conn).await;
+    // Either refused on this connection, or the connection was closed.
+    assert!(
+        second.is_empty() || second.contains("store-unavailable"),
+        "{second}"
+    );
+}
+
+async fn read_once(conn: &mut tokio::net::TcpStream) -> String {
+    use tokio::io::AsyncReadExt as _;
+    let mut buf = vec![0u8; 8192];
+    let n = conn.read(&mut buf).await.unwrap_or(0);
+    String::from_utf8_lossy(&buf[..n]).to_string()
+}

@@ -146,6 +146,19 @@ impl App {
         self.config_ok.load(Ordering::Acquire)
     }
 
+    /// The configuration cannot be used: refuse everything and close open connections, which
+    /// were allowed by a configuration that may no longer hold.
+    fn fail_config(&self) {
+        self.config_ok.store(false, Ordering::Release);
+        let closed = self.conns.cancel_all();
+        if closed > 0 {
+            tracing::warn!(
+                connections = closed,
+                "closed connections: the configuration is not usable"
+            );
+        }
+    }
+
     pub fn set_ready(&self) {
         self.listening.store(true, Ordering::Release);
     }
@@ -179,7 +192,7 @@ impl App {
             }
             Err(error) => {
                 tracing::error!("cannot read the store: {error}");
-                self.config_ok.store(false, Ordering::Release);
+                self.fail_config();
             }
         }
     }
@@ -202,7 +215,7 @@ impl App {
                     generation = committed.generation,
                     "cannot read the stored configuration: {error}"
                 );
-                self.config_ok.store(false, Ordering::Release);
+                self.fail_config();
                 return;
             }
         };
@@ -213,7 +226,7 @@ impl App {
                 "the stored configuration is not valid with these settings: {:?}",
                 report.errors.iter().map(|e| &e.message).collect::<Vec<_>>()
             );
-            self.config_ok.store(false, Ordering::Release);
+            self.fail_config();
             return;
         };
         snapshot.generation = committed.generation;
@@ -663,6 +676,16 @@ impl Registry {
             id,
             cancel,
         }
+    }
+
+    /// Cancels every connection. Returns how many.
+    pub fn cancel_all(&self) -> usize {
+        let conns = self.conns.lock().expect("lock");
+        conns
+            .values()
+            .filter(|c| !c.cancel.is_cancelled())
+            .for_each(|c| c.cancel.cancel());
+        conns.len()
     }
 
     pub fn count(&self) -> usize {

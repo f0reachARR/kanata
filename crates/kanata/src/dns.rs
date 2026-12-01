@@ -352,6 +352,13 @@ pub async fn answer(
         return None;
     }
     let source = canonical_ip(source);
+    if !app.config_ok() {
+        app.metrics.dns("store-unavailable");
+        let mut response = Message::response(request.metadata.id, request.metadata.op_code);
+        response.queries = request.queries.clone();
+        response.metadata.response_code = ResponseCode::ServFail;
+        return response.to_vec().ok();
+    }
     let snapshot = app.snapshot();
     let matched = snapshot.client_for(source, now_unix());
     let (client, effective) = match (matched.name(), matched.effective()) {

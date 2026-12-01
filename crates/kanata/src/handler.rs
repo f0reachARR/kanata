@@ -86,6 +86,16 @@ pub async fn handle(ctx: Arc<ConnCtx>, mut req: Request<Incoming>) -> Response<B
     if app.settings.is_internal_host(&host) {
         return crate::internal::handle(&ctx, req, record, started).await;
     }
+    // Checked for every request: a kept-alive connection may outlive a usable configuration.
+    if !app.config_ok() {
+        return refuse(
+            &ctx,
+            record,
+            Blocked::new(BlockReason::StoreUnavailable),
+            None,
+            started,
+        );
+    }
 
     if let Some(blocked) = &ctx.blocked {
         return refuse(&ctx, record, blocked.clone(), None, started);
