@@ -85,7 +85,9 @@ pub fn pattern_covers(outer: &[String], inner: &[String]) -> bool {
         }
         (Some((o, orest)), Some((i, irest))) => {
             i != "**"
-                && (o == i || (o.contains('*') && !i.contains('*') && segment_matches(o, i)) || o == "*")
+                && (o == i
+                    || (o.contains('*') && !i.contains('*') && segment_matches(o, i))
+                    || o == "*")
                 && pattern_covers(orest, irest)
         }
         _ => false,
@@ -141,8 +143,7 @@ pub fn query_matches<K: AsRef<str>, V: AsRef<str>>(
 ) -> bool {
     conditions.iter().all(|(key, pattern)| {
         let mut values = pairs.iter().filter(|(k, _)| k == key.as_ref()).peekable();
-        values.peek().is_some()
-            && values.all(|(_, value)| segment_matches(pattern.as_ref(), value))
+        values.peek().is_some() && values.all(|(_, value)| segment_matches(pattern.as_ref(), value))
     })
 }
 
@@ -235,8 +236,14 @@ mod tests {
         assert!(matches("/repos/Org/**", "/repos/org/repo/pulls/1"));
         assert!(matches("/repos/Org/**", "/repos/Org"));
         assert!(!matches("/repos/Org/**", "/repos/other/repo"));
-        assert!(matches("/*/*.git/git-receive-pack", "/o/r.git/git-receive-pack"));
-        assert!(!matches("/*/*.git/git-receive-pack", "/o/r/git-receive-pack"));
+        assert!(matches(
+            "/*/*.git/git-receive-pack",
+            "/o/r.git/git-receive-pack"
+        ));
+        assert!(!matches(
+            "/*/*.git/git-receive-pack",
+            "/o/r/git-receive-pack"
+        ));
         assert!(matches("/**/info/refs", "/a/b.git/info/refs?service=x"));
         assert!(matches("/a*b*c", "/aXXbYYc"));
         assert!(!matches("/a*b*c", "/aXXcYYb"));
@@ -285,12 +292,17 @@ mod tests {
         assert!(ok("/?service=git%2Dupload%2Dpack&v=2"));
         assert!(!ok("/?service=git-upload-pack"));
         assert!(!ok("/?service=Git-Upload-Pack&v=2"));
-        assert!(!ok("/?service=git-upload-pack&service=git-receive-pack&v=2"));
+        assert!(!ok(
+            "/?service=git-upload-pack&service=git-receive-pack&v=2"
+        ));
     }
 
     #[test]
     fn encodes_components() {
         assert_eq!(encode_component("a b/c"), "a%20b%2Fc");
-        assert_eq!(decode_component(&encode_component("x+y=z&")).unwrap(), "x+y=z&");
+        assert_eq!(
+            decode_component(&encode_component("x+y=z&")).unwrap(),
+            "x+y=z&"
+        );
     }
 }

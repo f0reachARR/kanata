@@ -442,15 +442,16 @@ pub fn parse_rfc3339(text: &str) -> Option<i64> {
     }
     let num = |r: std::ops::Range<usize>| -> Option<i64> {
         let s = text.get(r)?;
-        s.bytes().all(|c| c.is_ascii_digit()).then(|| s.parse().ok())?
+        s.bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| s.parse().ok())?
     };
     let (year, month, day) = (num(0..4)?, num(5..7)?, num(8..10)?);
     if b[13] != b':' || b[16] != b':' {
         return None;
     }
     let (hour, min, sec) = (num(11..13)?, num(14..16)?, num(17..19)?);
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60
-    {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
         return None;
     }
     let mut rest = &text[19..];
@@ -664,8 +665,14 @@ api_version = "v1"
 
     #[test]
     fn durations() {
-        assert_eq!(DurationStr::parse("5m").unwrap().0, Duration::from_secs(300));
-        assert_eq!(DurationStr::parse("1h30m").unwrap().0, Duration::from_secs(5400));
+        assert_eq!(
+            DurationStr::parse("5m").unwrap().0,
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            DurationStr::parse("1h30m").unwrap().0,
+            Duration::from_secs(5400)
+        );
         assert_eq!(DurationStr::parse("0s").unwrap().0, Duration::ZERO);
         assert_eq!(DurationStr::parse("250ms").unwrap().to_string(), "250ms");
         assert_eq!(DurationStr::parse("120s").unwrap().to_string(), "2m");
