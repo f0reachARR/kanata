@@ -69,6 +69,16 @@ fn nth_address(range: &IpNet, n: u64) -> IpAddr {
     }
 }
 
+/// How many addresses of a range are given out (all but the first and the last).
+fn usable(range: &IpNet) -> u64 {
+    let bits = (range.max_prefix_len() - range.prefix_len()) as u32;
+    if bits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits).saturating_sub(2).max(1)
+    }
+}
+
 impl FakeIp {
     pub fn new(
         range: IpNet,
@@ -135,44 +145,107 @@ impl FakeIp {
             return Ok(ip);
         }
         let now = now_unix();
-        // Reuse the least recently used address when the client has too many.
         let existing = self.store.fake_ips(client).await?;
         if let Some(ip) = existing.iter().find(|f| f.name == stored).map(|f| f.addr) {
             self.remember(client, &stored, ip);
             return Ok(ip);
         }
-        let family: Vec<_> = existing.iter().filter(|f| f.addr.is_ipv6() == v6).collect();
-        if family.len() >= self.max_per_client
-            && let Some(oldest) = family.iter().min_by_key(|f| f.last_used)
-            && self
-                .store
-                .fake_ip_reassign(client, oldest.addr, &oldest.name, &stored, now)
-                .await?
+        let family: Vec<&kanata_store::FakeIp> =
+            existing.iter().filter(|f| f.addr.is_ipv6() == v6).collect();
+        // The range may hold fewer addresses than the per-client limit.
+        let limit = (self.max_per_client as u64).min(usable(&range)) as usize;
+        if family.len() >= limit
+            && let Some(ip) = self.reclaim(client, &family, &stored, now).await?
         {
-            self.by_name
-                .lock()
-                .expect("lock")
-                .remove(&(client.to_string(), oldest.name.clone()));
-            self.remember(client, &stored, oldest.addr);
-            return Ok(oldest.addr);
+            return Ok(ip);
         }
         for attempt in 0..64u64 {
             let n = self.hasher.hash_one((client, &stored, attempt));
-            let candidate = nth_address(&range, n);
             match self
-                .store
-                .fake_ip_get_or_assign(client, &stored, candidate, now)
-                .await
+                .try_assign(client, &stored, nth_address(&range, n), now)
+                .await?
             {
-                Ok(ip) => {
-                    self.remember(client, &stored, ip);
-                    return Ok(ip);
-                }
-                Err(kanata_store::Error::Duplicate) => continue,
-                Err(e) => return Err(e.into()),
+                Some(ip) => return Ok(ip),
+                None => continue,
             }
         }
-        anyhow::bail!("no free address for {name}")
+        // A small range that is nearly full: look for a free address in order.
+        if usable(&range) <= 65_536 {
+            let used: std::collections::HashSet<IpAddr> = family.iter().map(|f| f.addr).collect();
+            for n in 0..usable(&range) {
+                let candidate = nth_address(&range, n);
+                if !used.contains(&candidate)
+                    && let Some(ip) = self.try_assign(client, &stored, candidate, now).await?
+                {
+                    return Ok(ip);
+                }
+            }
+        }
+        // Full: reuse the least recently used address.
+        match self.reclaim(client, &family, &stored, now).await? {
+            Some(ip) => Ok(ip),
+            None => anyhow::bail!("no free address for {name}"),
+        }
+    }
+
+    /// Assigns `candidate` unless the client already uses it for another name.
+    async fn try_assign(
+        &self,
+        client: &str,
+        stored: &str,
+        candidate: IpAddr,
+        now: i64,
+    ) -> anyhow::Result<Option<IpAddr>> {
+        match self
+            .store
+            .fake_ip_get_or_assign(client, stored, candidate, now)
+            .await
+        {
+            Ok(ip) => {
+                self.remember(client, stored, ip);
+                Ok(Some(ip))
+            }
+            Err(kanata_store::Error::Duplicate) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Moves the least recently used address of the client to `stored`. Uses not yet written to
+    /// the store count, so an address in use is not taken.
+    async fn reclaim(
+        &self,
+        client: &str,
+        family: &[&kanata_store::FakeIp],
+        stored: &str,
+        now: i64,
+    ) -> anyhow::Result<Option<IpAddr>> {
+        let last_used = |f: &kanata_store::FakeIp| {
+            let pending = self
+                .touched
+                .lock()
+                .expect("lock")
+                .get(&(client.to_string(), f.addr))
+                .copied()
+                .unwrap_or(0);
+            f.last_used.max(pending)
+        };
+        let Some(oldest) = family.iter().min_by_key(|f| last_used(f)) else {
+            return Ok(None);
+        };
+        if !self
+            .store
+            .fake_ip_reassign(client, oldest.addr, &oldest.name, stored, now)
+            .await?
+        {
+            return Ok(None);
+        }
+        self.by_name
+            .lock()
+            .expect("lock")
+            .remove(&(client.to_string(), oldest.name.clone()));
+        self.remember(client, stored, oldest.addr);
+        self.touch(client, oldest.addr);
+        Ok(Some(oldest.addr))
     }
 
     /// The name a client's address was assigned to.
@@ -484,6 +557,24 @@ mod tests {
         }
         let v6: IpNet = "fd00:198::/64".parse().unwrap();
         assert!(v6.contains(&nth_address(&v6, 12345)));
+    }
+
+    /// A range smaller than the limit is reused once full, least recently used first, counting
+    /// uses not yet written to the store.
+    #[tokio::test]
+    async fn reuses_small_ranges() {
+        let store: Arc<dyn Store> = Arc::new(kanata_store::SqliteStore::memory().unwrap());
+        // Two usable addresses, limit 4096.
+        let fake = FakeIp::new("198.18.0.0/30".parse().unwrap(), None, 4096, store);
+        let a = fake.assign("c1", "a.com", false).await.unwrap();
+        let b = fake.assign("c1", "b.com", false).await.unwrap();
+        assert_ne!(a, b);
+        // a.com was just used (only in memory): b.com's address is the one reused.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        assert_eq!(fake.lookup("c1", a).await.as_deref(), Some("a.com"));
+        let c = fake.assign("c1", "c.com", false).await.unwrap();
+        assert_eq!(c, b);
+        assert_eq!(fake.lookup("c1", a).await.as_deref(), Some("a.com"));
     }
 
     #[tokio::test]
