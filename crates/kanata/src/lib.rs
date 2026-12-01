@@ -10,6 +10,7 @@ pub mod health;
 pub mod internal;
 pub mod log;
 pub mod metrics;
+pub mod nft;
 pub mod proxy;
 pub mod server;
 pub mod settings;

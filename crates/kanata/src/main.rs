@@ -105,6 +105,28 @@ enum Command {
     },
     /// Apply a past configuration again as a new generation.
     Rollback { generation: u64 },
+    /// Print the nftables rules that send clients' traffic to the proxy.
+    NftRules {
+        #[arg(
+            long,
+            short,
+            env = "KANATA_SETTINGS",
+            default_value = "/etc/kanata/kanata.toml"
+        )]
+        settings: PathBuf,
+        /// Client source ranges (default: the clients of the configuration file).
+        #[arg(long)]
+        source: Vec<ipnet::IpNet>,
+        /// Interfaces clients arrive on.
+        #[arg(long)]
+        interface: Vec<String>,
+        /// Print the routing commands TPROXY needs instead.
+        #[arg(long)]
+        routes: bool,
+        /// Check that the generated rules are loaded (needs nft and CAP_NET_ADMIN).
+        #[arg(long)]
+        check: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -193,6 +215,13 @@ fn main() -> Result<()> {
             Command::History { limit } => cli::show(&client, &format!("/v1/history?limit={limit}"))
                 .await
                 .map(|_| true),
+            Command::NftRules {
+                settings,
+                source,
+                interface,
+                routes,
+                check,
+            } => nft_rules(&settings, source, interface, routes, check),
             Command::Rollback { generation } => cli::post(
                 &client,
                 "/v1/rollback",
@@ -206,6 +235,49 @@ fn main() -> Result<()> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+fn nft_rules(
+    path: &std::path::Path,
+    mut sources: Vec<ipnet::IpNet>,
+    interfaces: Vec<String>,
+    routes: bool,
+    check: bool,
+) -> Result<bool> {
+    let settings = Settings::load(path)?;
+    if routes {
+        print!("{}", kanata::nft::routes(&settings));
+        return Ok(true);
+    }
+    if sources.is_empty()
+        && let Some(file) = &settings.config_file
+    {
+        sources = cli::read_config(file)?
+            .clients
+            .iter()
+            .map(|c| c.source.trunc())
+            .collect();
+    }
+    let script = kanata::nft::generate(&kanata::nft::Input {
+        settings: &settings,
+        sources,
+        interfaces,
+    })?;
+    if !check {
+        print!("{script}");
+        return Ok(true);
+    }
+    let problems = kanata::nft::check(&script)?;
+    for p in &problems {
+        eprintln!("problem: {p}");
+    }
+    if problems.is_empty() {
+        eprintln!(
+            "the rules are loaded; also check from a client: curl http://{}/v1/whoami",
+            settings.internal_host
+        );
+    }
+    Ok(problems.is_empty())
 }
 
 async fn run(path: PathBuf) -> Result<()> {
