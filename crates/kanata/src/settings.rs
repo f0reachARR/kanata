@@ -301,11 +301,14 @@ pub struct Limits {
     /// streaming request).
     #[serde(default = "default_body_idle")]
     pub body_idle: DurationStr,
+    /// How long a connection may wait for (or take to send) a request head; this also closes
+    /// idle kept-alive connections.
+    #[serde(default = "default_idle")]
+    pub idle_timeout: DurationStr,
     /// How long the upstream may take to answer with a response head.
     #[serde(default = "default_upstream")]
     pub upstream_timeout: DurationStr,
-    /// How long the first bytes of a connection, the TLS handshake and each request head may
-    /// take.
+    /// How long the first bytes of a connection and the TLS handshake may take.
     #[serde(default = "default_handshake")]
     pub handshake_timeout: DurationStr,
     /// Connecting to an upstream.
@@ -315,6 +318,10 @@ pub struct Limits {
 
 fn default_body_limit() -> usize {
     1 << 20
+}
+
+fn default_idle() -> DurationStr {
+    DurationStr(std::time::Duration::from_secs(300))
 }
 
 fn default_upstream() -> DurationStr {
@@ -339,6 +346,7 @@ impl Default for Limits {
             body_scan: default_body_limit(),
             body_idle: default_body_idle(),
             upstream_timeout: default_upstream(),
+            idle_timeout: default_idle(),
             handshake_timeout: default_handshake(),
             connect_timeout: default_connect(),
         }

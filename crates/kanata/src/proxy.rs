@@ -294,11 +294,12 @@ async fn handle(
         })
     };
     let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
-    // A request head must arrive in time (also on kept-alive connections).
+    // A request head must arrive in time. hyper starts this deadline as soon as a kept-alive
+    // connection waits for its next request, so it also closes idle connections.
     builder
         .http1()
         .timer(hyper_util::rt::TokioTimer::new())
-        .header_read_timeout(timeout);
+        .header_read_timeout(app.settings.limits.idle_timeout.0);
     builder
         .http2()
         .timer(hyper_util::rt::TokioTimer::new())

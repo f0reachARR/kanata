@@ -76,7 +76,8 @@ memory = 1000                            # recent records per client for GET /v1
 [limits]
 body_scan = 1048576        # bodies up to this size are inspected
 body_idle = "500ms"        # a body pausing this long is forwarded uninspected (streaming)
-handshake_timeout = "10s"  # first bytes, TLS handshake, each request head
+handshake_timeout = "10s"  # first bytes and the TLS handshake
+idle_timeout = "5m"        # waiting for (or reading) a request head; closes idle connections
 upstream_timeout = "120s"  # until the upstream answers with a response head
 connect_timeout = "10s"
 

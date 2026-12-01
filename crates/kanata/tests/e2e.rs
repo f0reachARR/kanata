@@ -137,6 +137,7 @@ ca = ["{cert}"]
 connect_to = ["localhost:443={tls}", "localhost:80={plain}", "127.0.0.1:80={plain}"]
 [limits]
 handshake_timeout = "1s"
+idle_timeout = "4s"
 upstream_timeout = "1s"
 [log]
 file = "{dir}/requests.jsonl"
@@ -524,13 +525,13 @@ async fn forwards_streaming_bodies_that_pause() {
 async fn times_out_slow_peers() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let env = start().await;
-    // A request head that never ends.
+    // A request head that never ends (idle_timeout is 4s here).
     let mut conn = tokio::net::TcpStream::connect(env.http()).await.unwrap();
     conn.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n")
         .await
         .unwrap();
     let mut buf = vec![0u8; 1024];
-    let n = tokio::time::timeout(std::time::Duration::from_secs(5), conn.read(&mut buf))
+    let n = tokio::time::timeout(std::time::Duration::from_secs(8), conn.read(&mut buf))
         .await
         .expect("the connection stayed open")
         .unwrap_or(0);
@@ -605,4 +606,25 @@ audit = "{dir}/audit.jsonl"
         reply.body
     );
     assert_eq!(reply.body["headers"]["host"], "ask.internal");
+}
+
+/// A kept-alive connection that waits between requests is not cut by the request-head deadline.
+#[tokio::test]
+async fn keeps_idle_connections_open_between_requests() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let env = start().await;
+    let mut conn = tokio::net::TcpStream::connect(env.http()).await.unwrap();
+    let request = b"GET /a HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    let mut buf = vec![0u8; 8192];
+    conn.write_all(request).await.unwrap();
+    let n = conn.read(&mut buf).await.unwrap();
+    assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200"));
+    // Longer than limits.handshake_timeout (1s here), shorter than idle_timeout (4s).
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    conn.write_all(request).await.unwrap();
+    let n = conn.read(&mut buf).await.unwrap_or(0);
+    assert!(
+        String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200"),
+        "closed while idle"
+    );
 }
