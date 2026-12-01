@@ -345,3 +345,83 @@ async fn slow_sources_do_not_block_changes() {
     // Let the blocked read finish so that the runtime can shut down.
     std::fs::write(&fifo, "x\n").unwrap();
 }
+
+/// A client removed and added again is a new client, even when both changes are applied
+/// together: its placeholders are issued again.
+#[tokio::test]
+async fn recreated_clients_get_new_placeholders() {
+    let env = start_with("managed", "[secrets]\nenv_refs = [\"KANATA_\"]").await;
+    let admin = &env.admin;
+    for (path, body) in [
+        ("/v1/secret_sources/env", json!({ "type": "env" })),
+        (
+            "/v1/secrets/k",
+            json!({ "source": "env", "ref": "KANATA_RECREATE" }),
+        ),
+        (
+            "/v1/rulesets/key",
+            json!({
+                "slots": { "k": { "placeholder": "k-{id}" } },
+                "inject": [{ "slot": "k", "hosts": ["localhost"], "header": "x-k" }],
+            }),
+        ),
+        (
+            "/v1/profiles/p",
+            json!({ "rulesets": ["guard", "key"], "secrets": { "key.k": "k" } }),
+        ),
+    ] {
+        let reply = admin.request("PUT", path, &[], Some(body)).await.unwrap();
+        assert_eq!(reply.status, 200, "{path}: {}", reply.body);
+    }
+    let http = env.running.http[0];
+    let placeholder = || async {
+        let reply = common::send(
+            http,
+            None,
+            "proxy.internal",
+            "GET",
+            "/v1/placeholders",
+            &[],
+            "",
+        )
+        .await;
+        reply.body["placeholders"][0]["placeholder"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let first = placeholder().await;
+
+    // Two commits straight to the store, so that the proxy may see them at once.
+    let app = &env.running.app;
+    let current = app.store.current().await.unwrap().unwrap();
+    let with: kanata_policy::Config =
+        kanata_policy::Config::from_json(current.config.as_bytes()).unwrap();
+    let mut without = with.clone();
+    without.clients.clear();
+    let g1 = app
+        .store
+        .commit(
+            current.generation,
+            kanata_store::NewCommit {
+                config: serde_json::to_string(&without).unwrap(),
+                purge_clients: vec!["me".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let g2 = app
+        .store
+        .commit(
+            g1,
+            kanata_store::NewCommit {
+                config: serde_json::to_string(&with).unwrap(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    app.wait_applied(g2).await;
+    assert_ne!(placeholder().await, first);
+}

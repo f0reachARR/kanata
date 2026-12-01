@@ -171,19 +171,30 @@ impl App {
 
     /// Compiles and switches to the store's current configuration.
     async fn apply_current(&self) {
-        let committed = match self.store.current().await {
-            Ok(Some(c)) => c,
+        match self.store.current().await {
+            Ok(Some(c)) => self.apply_committed(c).await,
             Ok(None) => {
                 // Nothing committed yet: an empty configuration blocks everything.
                 self.switch(Snapshot::empty()).await;
-                return;
             }
             Err(error) => {
                 tracing::error!("cannot read the store: {error}");
                 self.config_ok.store(false, Ordering::Release);
-                return;
             }
-        };
+        }
+    }
+
+    /// Switches to one generation. Generations are applied one by one, in order: a client removed
+    /// in one and added again in the next must lose its connections and placeholders in between.
+    async fn apply_generation(&self, generation: u64) {
+        match self.store.version(generation).await {
+            Ok(Some(c)) => self.apply_committed(c).await,
+            // No longer kept (or unreadable): the latest one.
+            _ => self.apply_current().await,
+        }
+    }
+
+    async fn apply_committed(&self, committed: kanata_store::Committed) {
         let config = match Config::from_json(committed.config.as_bytes()) {
             Ok(c) => c,
             Err(error) => {
@@ -262,19 +273,15 @@ impl App {
             let after = self.seen.load(Ordering::Acquire);
             match self.store.watch(after).await {
                 Ok(events) => {
-                    let mut config_changed = false;
                     for (seq, event) in events {
                         match event {
-                            Event::Config => config_changed = true,
+                            Event::Config => self.apply_generation(seq).await,
                             Event::RefreshSecret(name) => {
                                 tracing::info!(secret = %name, "dropping the cached value");
                                 self.secrets.refresh(&name);
                             }
                         }
                         self.seen.fetch_max(seq, Ordering::AcqRel);
-                    }
-                    if config_changed {
-                        self.apply_current().await;
                     }
                 }
                 Err(error) => {
@@ -684,21 +691,38 @@ impl Registry {
             if c.cancel.is_cancelled() {
                 continue;
             }
-            let m = snapshot.client_for(c.source, now);
-            let allowed = match (&m, &c.client) {
-                (ClientMatch::Client(_) | ClientMatch::Default { .. }, Some(name))
-                    if m.name() == Some(name) =>
-                {
-                    still_allowed(m.effective().expect("effective"), &c.kind)
-                }
-                _ => false,
-            };
-            if !allowed {
+            if !entry_allowed(c, snapshot, now) {
                 c.cancel.cancel();
                 cut += 1;
             }
         }
         cut
+    }
+
+    /// Checks one connection against the current snapshot, cancelling it when it is no longer
+    /// allowed. Connections registered after a decision call this, so that a configuration
+    /// applied in between is not missed. Returns whether it is still allowed.
+    pub fn recheck(&self, guard: &ConnGuard<'_>, snapshot: &Snapshot, now: i64) -> bool {
+        let conns = self.conns.lock().expect("lock");
+        let allowed = conns
+            .get(&guard.id)
+            .is_some_and(|c| !c.cancel.is_cancelled() && entry_allowed(c, snapshot, now));
+        if !allowed {
+            guard.cancel.cancel();
+        }
+        allowed
+    }
+}
+
+fn entry_allowed(c: &ConnEntry, snapshot: &Snapshot, now: i64) -> bool {
+    let m = snapshot.client_for(c.source, now);
+    match (&m, &c.client) {
+        (ClientMatch::Client(_) | ClientMatch::Default { .. }, Some(name))
+            if m.name() == Some(name) =>
+        {
+            still_allowed(m.effective().expect("effective"), &c.kind)
+        }
+        _ => false,
     }
 }
 

@@ -379,11 +379,41 @@ async fn relay(
         rule: Some(target.rule.clone()),
         ..Default::default()
     };
-    let upstream = match app
+    // Registered before connecting, and checked again against the current snapshot: a
+    // configuration applied since the decision (or while connecting) closes it.
+    let kind = if target.kind == "tunnel" {
+        ConnKind::Tunnel {
+            host: target.host.clone(),
+            port: target.port,
+        }
+    } else {
+        ConnKind::Passthrough {
+            host: target.host.clone(),
+            port: target.port,
+        }
+    };
+    let guard = app
+        .conns
+        .register(target.client.clone(), target.source, kind);
+    if !app.conns.recheck(&guard, &app.snapshot(), now_unix()) {
+        record.decision = "blocked".into();
+        record.error = Some("the configuration changed".into());
+        app.logger.connection(record);
+        return Ok(());
+    }
+    let connect = app
         .upstream
-        .connect_tcp(&target.host, target.port, target.allow_private)
-        .await
-    {
+        .connect_tcp(&target.host, target.port, target.allow_private);
+    let connected = tokio::select! {
+        r = connect => r,
+        _ = guard.cancel.cancelled() => {
+            record.decision = "blocked".into();
+            record.error = Some("closed by a configuration change".into());
+            app.logger.connection(record);
+            return Ok(());
+        }
+    };
+    let upstream = match connected {
         Ok(u) => u,
         Err(error) => {
             let reason = match error {
@@ -403,20 +433,6 @@ async fn relay(
     };
     app.metrics.request("allowed", None);
     app.logger.connection(record.clone());
-    let kind = if target.kind == "tunnel" {
-        ConnKind::Tunnel {
-            host: target.host.clone(),
-            port: target.port,
-        }
-    } else {
-        ConnKind::Passthrough {
-            host: target.host.clone(),
-            port: target.port,
-        }
-    };
-    let guard = app
-        .conns
-        .register(target.client.clone(), target.source, kind);
     let mut upstream = upstream;
     let mut sent = 0u64;
     let result = async {

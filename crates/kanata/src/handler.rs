@@ -403,10 +403,20 @@ pub async fn handle(ctx: Arc<ConnCtx>, mut req: Request<Incoming>) -> Response<B
             path: record.path.clone(),
         };
         tokio::spawn(async move {
-            let (Ok(down), Ok(up)) = (downstream.await, upstream_upgrade.await) else {
+            // Registered first and checked again: a configuration applied since the decision
+            // closes it.
+            let guard = app2.conns.register(record.client.clone(), source, kind);
+            if !app2.conns.recheck(&guard, &app2.snapshot(), now_unix()) {
+                return;
+            }
+            let both = async { (downstream.await, upstream_upgrade.await) };
+            let upgraded = tokio::select! {
+                r = both => r,
+                _ = guard.cancel.cancelled() => return,
+            };
+            let (Ok(down), Ok(up)) = upgraded else {
                 return;
             };
-            let guard = app2.conns.register(record.client.clone(), source, kind);
             let mut down = hyper_util::rt::TokioIo::new(down);
             let mut up = hyper_util::rt::TokioIo::new(up);
             let result = tokio::select! {
