@@ -305,7 +305,8 @@ pub struct Limits {
     /// idle kept-alive connections.
     #[serde(default = "default_idle")]
     pub idle_timeout: DurationStr,
-    /// How long the upstream may take to answer with a response head.
+    /// How long the upstream may take to answer with a response head once the request body has
+    /// been sent.
     #[serde(default = "default_upstream")]
     pub upstream_timeout: DurationStr,
     /// How long the first bytes of a connection and the TLS handshake may take.
@@ -325,7 +326,7 @@ fn default_idle() -> DurationStr {
 }
 
 fn default_upstream() -> DurationStr {
-    DurationStr(std::time::Duration::from_secs(120))
+    DurationStr(std::time::Duration::from_secs(300))
 }
 
 fn default_body_idle() -> DurationStr {

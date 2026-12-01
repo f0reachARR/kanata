@@ -92,6 +92,49 @@ pub async fn read_limited(
     Ok(ReadBody::Complete(Bytes::from(all), trailers))
 }
 
+/// Sends on `tx` once the body has been read to its end (or dropped).
+pub fn notify_on_end(inner: Body, tx: tokio::sync::oneshot::Sender<()>) -> Body {
+    struct Notify {
+        inner: Body,
+        tx: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+    impl hyper::body::Body for Notify {
+        type Data = Bytes;
+        type Error = BoxError;
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+            let polled = Pin::new(&mut self.inner).poll_frame(cx);
+            if (matches!(polled, Poll::Ready(None) | Poll::Ready(Some(Err(_))))
+                || self.inner.is_end_stream())
+                && let Some(tx) = self.tx.take()
+            {
+                let _ = tx.send(());
+            }
+            polled
+        }
+        fn is_end_stream(&self) -> bool {
+            self.inner.is_end_stream()
+        }
+        fn size_hint(&self) -> SizeHint {
+            self.inner.size_hint()
+        }
+    }
+    impl Drop for Notify {
+        fn drop(&mut self) {
+            if let Some(tx) = self.tx.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+    Notify {
+        inner,
+        tx: Some(tx),
+    }
+    .boxed()
+}
+
 /// A complete body with its trailers, if any.
 pub fn with_trailers(bytes: Bytes, trailers: Option<http::HeaderMap>) -> Body {
     match trailers {

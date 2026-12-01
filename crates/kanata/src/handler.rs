@@ -322,6 +322,10 @@ pub async fn handle(ctx: Arc<ConnCtx>, mut req: Request<Incoming>) -> Response<B
         (None, None, Some(incoming)) => body::incoming(incoming),
         (None, None, None) => body::empty(),
     };
+    // The upstream's deadline starts once the request body has been sent: a long upload is not
+    // the upstream being slow.
+    let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
+    let upstream_body = body::notify_on_end(upstream_body, sent_tx);
     let upstream_req = match builder.body(upstream_body) {
         Ok(r) => r,
         Err(error) => {
@@ -330,20 +334,26 @@ pub async fn handle(ctx: Arc<ConnCtx>, mut req: Request<Incoming>) -> Response<B
         }
     };
     let upstream_started = Instant::now();
-    let response = tokio::time::timeout(
-        app.settings.limits.upstream_timeout.0,
-        ctx.pool.send(
-            &app.upstream,
-            &host,
-            ctx.port,
-            ctx.tls,
-            verdict.allow_private(),
-            upgrade,
-            upstream_req,
-        ),
-    )
-    .await
-    .unwrap_or(Err(UpstreamError::Timeout));
+    let send = ctx.pool.send(
+        &app.upstream,
+        &host,
+        ctx.port,
+        ctx.tls,
+        verdict.allow_private(),
+        upgrade,
+        upstream_req,
+    );
+    let limit = app.settings.limits.upstream_timeout.0;
+    let response = tokio::select! {
+        r = send => r,
+        _ = async {
+            // A body that never ends (a stream) never starts the deadline.
+            if sent_rx.await.is_err() {
+                std::future::pending::<()>().await;
+            }
+            tokio::time::sleep(limit).await;
+        } => Err(UpstreamError::Timeout),
+    };
     let mut response = match response {
         Ok(r) => r,
         Err(UpstreamError::Timeout) => {

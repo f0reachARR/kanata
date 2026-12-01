@@ -628,3 +628,23 @@ async fn keeps_idle_connections_open_between_requests() {
         "closed while idle"
     );
 }
+
+/// The upstream's deadline starts after the request body: a slow upload is not cut off.
+#[tokio::test]
+async fn slow_uploads_are_not_upstream_timeouts() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let env = start().await;
+    let mut conn = tokio::net::TcpStream::connect(env.http()).await.unwrap();
+    // upstream_timeout is 1s here; the body takes about 2.5s.
+    conn.write_all(b"POST /up HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    for _ in 0..5 {
+        conn.write_all(b"1\r\na\r\n").await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    conn.write_all(b"0\r\n\r\n").await.unwrap();
+    let mut out = String::new();
+    conn.read_to_string(&mut out).await.unwrap();
+    assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+}
