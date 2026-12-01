@@ -18,6 +18,12 @@ If you change the configuration types, regenerate the schema; a test fails when 
 cargo run -p kanata -- schema > docs/schema/config.schema.json
 ```
 
+If you change the admin API, update `crates/kanata/src/openapi.rs` and regenerate:
+
+```sh
+cargo run -p kanata -- openapi > docs/openapi.json
+```
+
 ## Where things go
 
 - Decisions that do not need HTTP (validation, effective rules, evaluation, planning) belong in

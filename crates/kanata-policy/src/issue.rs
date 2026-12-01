@@ -1,10 +1,11 @@
 //! Errors and warnings found by validation.
 
+use schemars::JsonSchema;
 use serde::Serialize;
 
 /// One error or warning. Codes are stable so that callers can decide per code whether to show a
 /// warning, ask for confirmation, or refuse the change themselves.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct Issue {
     pub code: &'static str,
     pub message: String,
@@ -73,7 +74,7 @@ impl Issue {
 }
 
 /// The result of validation.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct Report {
     pub errors: Vec<Issue>,
     pub warnings: Vec<Issue>,

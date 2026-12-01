@@ -107,6 +107,8 @@ enum Command {
     Rollback { generation: u64 },
     /// Print the JSON Schema of the configuration.
     Schema,
+    /// Print the OpenAPI description of the admin API.
+    Openapi,
     /// Print the nftables rules that send clients' traffic to the proxy.
     NftRules {
         #[arg(
@@ -224,6 +226,13 @@ fn main() -> Result<()> {
             Command::History { limit } => cli::show(&client, &format!("/v1/history?limit={limit}"))
                 .await
                 .map(|_| true),
+            Command::Openapi => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&kanata::openapi::document())?
+                );
+                Ok(true)
+            }
             Command::Schema => {
                 println!(
                     "{}",

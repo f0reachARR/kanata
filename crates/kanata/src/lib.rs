@@ -11,6 +11,7 @@ pub mod internal;
 pub mod log;
 pub mod metrics;
 pub mod nft;
+pub mod openapi;
 pub mod proxy;
 pub mod server;
 pub mod settings;

@@ -8,6 +8,9 @@ caller in front of the API; kanata records the socket peer of every change in th
 curl --unix-socket /run/kanata/admin.sock http://kanata/v1/config
 ```
 
+The API is described in OpenAPI 3.1: [docs/openapi.json](openapi.json), `GET /v1/openapi.json`
+or `kanata openapi`.
+
 ## Versions
 
 Every response about the configuration carries `ETag: "<generation>"`. Changes accept
@@ -33,6 +36,7 @@ applying. In `static` mode changes are refused with 409 (dry runs still work).
 | `GET /v1/nodes` | The generation each proxy sharing the store applied |
 | `GET /v1/capabilities` | API versions and features |
 | `GET /v1/schema` | The JSON Schema of the configuration |
+| `GET /v1/openapi.json` | The OpenAPI description of this API |
 
 A successful change returns:
 

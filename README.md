@@ -111,7 +111,7 @@ Clients must trust the proxy's CA (`http://proxy.internal/ca.pem`).
 | `kanata secrets [refresh NAME]` | Show the state of secrets, or drop a cached value |
 | `kanata placeholders`, `history`, `rollback` | Placeholders, configuration history, rollback |
 | `kanata nft-rules` | Print the nftables rules (`--routes` for TPROXY, `--check`) |
-| `kanata schema` | Print the JSON Schema of the configuration |
+| `kanata schema`, `kanata openapi` | Print the JSON Schema of the configuration, the OpenAPI description of the admin API |
 
 ## Documentation
 

@@ -1,0 +1,1886 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "kanata admin API",
+    "version": "0.1.0",
+    "description": "Served on a Unix socket (mode 600) and optionally over mutual TLS. See docs/api.md."
+  },
+  "paths": {
+    "/v1/capabilities": {
+      "get": {
+        "summary": "API versions and features this proxy understands",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "`api_versions`, `features`, `mode`, `version`, ..."
+                }
+              }
+            },
+            "description": "Capabilities."
+          }
+        }
+      }
+    },
+    "/v1/config": {
+      "get": {
+        "summary": "The whole configuration",
+        "responses": {
+          "200": {
+            "description": "The configuration in effect.",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Config"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "summary": "Replace the whole configuration",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IfMatch"
+          },
+          {
+            "$ref": "#/components/parameters/DryRun"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Config"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Applied, or validated with `dry_run`.",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommitResult"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Static mode: change the configuration file instead."
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "If-Match does not match the current generation."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Report"
+                }
+              }
+            },
+            "description": "Validation found errors; nothing changed."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The store is not available."
+          }
+        }
+      }
+    },
+    "/v1/schema": {
+      "get": {
+        "summary": "The JSON Schema of the configuration",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "A JSON Schema"
+                }
+              }
+            },
+            "description": "JSON Schema (draft 2020-12)."
+          }
+        }
+      }
+    },
+    "/v1/openapi.json": {
+      "get": {
+        "summary": "This document",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "An OpenAPI document"
+                }
+              }
+            },
+            "description": "OpenAPI 3.1."
+          }
+        }
+      }
+    },
+    "/v1/{kind}": {
+      "parameters": [
+        {
+          "name": "kind",
+          "in": "path",
+          "required": true,
+          "description": "The resource kind.",
+          "schema": {
+            "type": "string",
+            "enum": [
+              "secret_sources",
+              "secrets",
+              "rulesets",
+              "profiles",
+              "clients"
+            ]
+          }
+        }
+      ],
+      "get": {
+        "summary": "All resources of a kind",
+        "description": "An object by name, or an array for `clients`.",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "The resources."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "No such kind."
+          }
+        }
+      }
+    },
+    "/v1/{kind}/{name}": {
+      "parameters": [
+        {
+          "name": "kind",
+          "in": "path",
+          "required": true,
+          "description": "The resource kind.",
+          "schema": {
+            "type": "string",
+            "enum": [
+              "secret_sources",
+              "secrets",
+              "rulesets",
+              "profiles",
+              "clients"
+            ]
+          }
+        },
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "description": "The resource name.",
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "get": {
+        "summary": "One resource",
+        "responses": {
+          "200": {
+            "description": "The resource (as in the configuration).",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "No such resource."
+          }
+        }
+      },
+      "put": {
+        "summary": "Create or replace one resource",
+        "description": "The body is the resource as in the configuration (for example `#/components/schemas/Ruleset`).",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IfMatch"
+          },
+          {
+            "$ref": "#/components/parameters/DryRun"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Applied, or validated with `dry_run`.",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommitResult"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Static mode: change the configuration file instead."
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "If-Match does not match the current generation."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Report"
+                }
+              }
+            },
+            "description": "Validation found errors; nothing changed."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The store is not available."
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete one resource",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IfMatch"
+          },
+          {
+            "$ref": "#/components/parameters/DryRun"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Applied, or validated with `dry_run`.",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommitResult"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Static mode: change the configuration file instead."
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "If-Match does not match the current generation."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Report"
+                }
+              }
+            },
+            "description": "Validation found errors; nothing changed."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The store is not available."
+          }
+        }
+      }
+    },
+    "/v1/validate": {
+      "post": {
+        "summary": "Validate a configuration or one change without applying it",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ValidateInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "`errors`, `warnings` and `affected_clients`"
+                }
+              }
+            },
+            "description": "No errors."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "`errors`, `warnings` and `affected_clients`"
+                }
+              }
+            },
+            "description": "Errors."
+          }
+        }
+      }
+    },
+    "/v1/evaluate": {
+      "post": {
+        "summary": "What would happen to a request (no secret is fetched)",
+        "description": "A request log line is accepted as is.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EvalInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "`decision`, `reason`, `rule`, `connection`, `candidates`, `plan`, ..."
+                }
+              }
+            },
+            "description": "The decision."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "No such client."
+          }
+        }
+      }
+    },
+    "/v1/clients/{name}/effective": {
+      "parameters": [
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "description": "The client (or `~<address>`).",
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "get": {
+        "summary": "The rules in effect for a client, in evaluation order",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "`client`, `generation`, `effective`"
+                }
+              }
+            },
+            "description": "Rules with their origin and `shadowed`."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "No such client."
+          }
+        }
+      }
+    },
+    "/v1/placeholders": {
+      "get": {
+        "summary": "Issued placeholders with the slots' hints",
+        "parameters": [
+          {
+            "name": "client",
+            "in": "query",
+            "required": false,
+            "description": "Only this client (issuing its missing placeholders).",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "`placeholders`"
+                }
+              }
+            },
+            "description": "Placeholders."
+          }
+        }
+      },
+      "post": {
+        "summary": "Register an already issued placeholder",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RegisterInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "`registered`"
+                }
+              }
+            },
+            "description": "Registered."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "No such slot."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Another value is registered, or the value is used."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The value does not fit the slot."
+          }
+        }
+      }
+    },
+    "/v1/secrets": {
+      "get": {
+        "summary": "The state of secrets and sources (never values)",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "`secrets` and `sources`"
+                }
+              }
+            },
+            "description": "States."
+          }
+        }
+      }
+    },
+    "/v1/secrets/{name}/refresh": {
+      "parameters": [
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "description": "The secret.",
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "post": {
+        "summary": "Drop the cached value on every proxy sharing the store",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "`refreshed`, `sequence`"
+                }
+              }
+            },
+            "description": "Requested."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "No such secret."
+          }
+        }
+      }
+    },
+    "/v1/logs": {
+      "get": {
+        "summary": "Recent request records",
+        "parameters": [
+          {
+            "name": "client",
+            "in": "query",
+            "required": false,
+            "description": "Only this client.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "decision",
+            "in": "query",
+            "required": false,
+            "description": "Only this decision (`allowed`, `blocked`, ...).",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "How many recent records.",
+            "schema": {
+              "type": "integer",
+              "default": 100
+            }
+          },
+          {
+            "name": "follow",
+            "in": "query",
+            "required": false,
+            "description": "Keep streaming new records.",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "JSON Lines.",
+            "content": {
+              "application/x-ndjson": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/history": {
+      "get": {
+        "summary": "Past generations",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "How many.",
+            "schema": {
+              "type": "integer",
+              "default": 20
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "`history`"
+                }
+              }
+            },
+            "description": "History."
+          }
+        }
+      }
+    },
+    "/v1/history/{generation}": {
+      "parameters": [
+        {
+          "name": "generation",
+          "in": "path",
+          "required": true,
+          "description": "A generation.",
+          "schema": {
+            "type": "integer"
+          }
+        }
+      ],
+      "get": {
+        "summary": "A past configuration, while kept",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Config"
+                }
+              }
+            },
+            "description": "The configuration."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not kept."
+          }
+        }
+      }
+    },
+    "/v1/rollback": {
+      "post": {
+        "summary": "Apply a past configuration as a new generation",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IfMatch"
+          },
+          {
+            "$ref": "#/components/parameters/DryRun"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RollbackInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Applied, or validated with `dry_run`.",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommitResult"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Static mode: change the configuration file instead."
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "If-Match does not match the current generation."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Report"
+                }
+              }
+            },
+            "description": "Validation found errors; nothing changed."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The store is not available."
+          }
+        }
+      }
+    },
+    "/v1/nodes": {
+      "get": {
+        "summary": "The generation each proxy sharing the store applied",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "`generation`, `nodes`"
+                }
+              }
+            },
+            "description": "Nodes."
+          }
+        }
+      }
+    },
+    "/healthz": {
+      "get": {
+        "summary": "Alive",
+        "responses": {
+          "200": {
+            "description": "Alive",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Not ready."
+          }
+        }
+      }
+    },
+    "/readyz": {
+      "get": {
+        "summary": "Ready: the configuration is usable and the listeners are up",
+        "responses": {
+          "200": {
+            "description": "Ready: the configuration is usable and the listeners are up",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Not ready."
+          }
+        }
+      }
+    },
+    "/metrics": {
+      "get": {
+        "summary": "Prometheus metrics",
+        "responses": {
+          "200": {
+            "description": "Prometheus metrics",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Not ready."
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Config": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "$ref": "#/components/schemas/ApiVersion"
+          },
+          "secret_sources": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/SecretSource"
+            }
+          },
+          "secrets": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Secret"
+            }
+          },
+          "rulesets": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Ruleset"
+            }
+          },
+          "profiles": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Profile"
+            }
+          },
+          "clients": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Client"
+            }
+          }
+        },
+        "required": [
+          "api_version"
+        ],
+        "description": "The whole configuration (the five kinds of named resources)."
+      },
+      "ApiVersion": {
+        "type": "string",
+        "const": "v1"
+      },
+      "SecretSource": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "type": {
+            "$ref": "#/components/schemas/SourceType"
+          },
+          "region": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`aws-ssm`, `aws-secretsmanager`."
+          },
+          "assume_role": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`aws-ssm`, `aws-secretsmanager`: a role ARN to assume."
+          },
+          "endpoint": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`grpc`: `unix:<path>` or `https://<host>:<port>`."
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`1password-connect`: the Connect server URL."
+          },
+          "token_env": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`1password-connect`: the environment variable of the proxy holding the Connect token."
+          },
+          "token_file": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`1password-connect`: a file holding the Connect token."
+          },
+          "ca": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`grpc` (mutual TLS), `1password-connect`: CA certificate file."
+          },
+          "cert": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`grpc`: client certificate and key files for mutual TLS."
+          },
+          "key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "timeout": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Duration"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Deadline of one fetch (default 2s for `grpc`, 5s otherwise)."
+          },
+          "cache_ttl": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Duration"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How long a value is cached in memory (default 5m). `0s` disables the cache."
+          },
+          "max_stale": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Duration"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How long an expired value may still be used when fetching fails (default: never)."
+          },
+          "allow_refs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Prefixes of `ref` that secrets of this source may use. Empty allows any."
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "description": "Where secret values come from. Which keys are required depends on `type`; that is checked by\nvalidation."
+      },
+      "SourceType": {
+        "type": "string",
+        "enum": [
+          "aws-ssm",
+          "aws-secretsmanager",
+          "1password-connect",
+          "grpc",
+          "file",
+          "env"
+        ]
+      },
+      "Duration": {
+        "type": "string",
+        "pattern": "^([0-9]+(ms|s|m|h|d))+$",
+        "examples": [
+          "30s",
+          "5m",
+          "1h30m"
+        ]
+      },
+      "Secret": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "source": {
+            "type": "string"
+          },
+          "ref": {
+            "type": "string"
+          },
+          "field": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For `aws-secretsmanager`: the key to take out of a JSON secret."
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "source",
+          "ref"
+        ],
+        "description": "A reference to one value (or a set of named fields) in a source. Holds no value."
+      },
+      "Ruleset": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "slots": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Slot"
+            }
+          },
+          "rules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Rule"
+            }
+          },
+          "inject": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InjectRule"
+            }
+          }
+        },
+        "description": "A reusable bundle of rules, inject rules and slots."
+      },
+      "Slot": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "placeholder": {
+            "type": "string",
+            "description": "The placeholder format. `{id}` is replaced with random characters."
+          },
+          "hints": {
+            "description": "Opaque hints returned to callers (environment variable names, file paths). The proxy does\nnot interpret them."
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "placeholder"
+        ],
+        "description": "A frame for a secret: what the placeholder looks like and hints for the client side."
+      },
+      "Rule": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "ports": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "uint16",
+              "minimum": 0,
+              "maximum": 65535
+            },
+            "description": "Empty means 80 and 443."
+          },
+          "methods": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "action": {
+            "$ref": "#/components/schemas/Action"
+          },
+          "allow_private": {
+            "type": "boolean"
+          },
+          "on_unscannable": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OnUnscannable"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "hosts",
+          "action"
+        ],
+        "description": "A traffic rule. Rules are evaluated in order and the first match decides."
+      },
+      "Action": {
+        "oneOf": [
+          {
+            "type": "string",
+            "enum": [
+              "allow",
+              "deny"
+            ]
+          },
+          {
+            "type": "string",
+            "const": "passthrough",
+            "description": "Relay TLS without decrypting it."
+          },
+          {
+            "type": "string",
+            "const": "tunnel",
+            "description": "Relay any TCP without looking at it (named by `fake-ip`)."
+          }
+        ]
+      },
+      "OnUnscannable": {
+        "type": "string",
+        "enum": [
+          "allow",
+          "block"
+        ]
+      },
+      "InjectRule": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "slot": {
+            "type": "string"
+          },
+          "hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "ports": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "uint16",
+              "minimum": 0,
+              "maximum": 65535
+            },
+            "description": "Empty means 443 (or 80 and 443 with `plaintext`)."
+          },
+          "methods": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "query": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Query conditions: key → value glob. All must hold."
+          },
+          "in": {
+            "$ref": "#/components/schemas/InjectIn",
+            "default": "header"
+          },
+          "header": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The header name (`in = \"header\"`)."
+          },
+          "param": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The query parameter or body key (`in = \"query\"` or `\"body\"`)."
+          },
+          "format": {
+            "$ref": "#/components/schemas/InjectFormat",
+            "default": "replace"
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "With `basic-password`, the user name to send along with the real password."
+          },
+          "mode": {
+            "$ref": "#/components/schemas/InjectMode",
+            "default": "replace"
+          },
+          "keys": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "description": "Named keys taken from the request to choose the secret (`query.<name>`, `body_json.<name>`,\n`header.<name>`, `host`)."
+          },
+          "allow": {
+            "type": "boolean",
+            "description": "`false` stops the derived allow rule from being created."
+          },
+          "plaintext": {
+            "type": "boolean",
+            "description": "Also inject over plain HTTP."
+          },
+          "allow_private": {
+            "type": "boolean"
+          },
+          "refresh_on_status": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "uint16",
+              "minimum": 0,
+              "maximum": 65535
+            },
+            "description": "Drop the cached value when the upstream answers one of these statuses."
+          }
+        },
+        "required": [
+          "slot",
+          "hosts"
+        ],
+        "description": "An inject rule: where a slot's placeholder is replaced by the real value."
+      },
+      "InjectIn": {
+        "type": "string",
+        "enum": [
+          "header",
+          "query",
+          "body"
+        ]
+      },
+      "InjectFormat": {
+        "oneOf": [
+          {
+            "type": "string",
+            "const": "replace",
+            "description": "Replace the placeholder anywhere in the value."
+          },
+          {
+            "type": "string",
+            "const": "basic-password",
+            "description": "The value is HTTP Basic credentials and the password is the placeholder."
+          }
+        ]
+      },
+      "InjectMode": {
+        "oneOf": [
+          {
+            "type": "string",
+            "const": "replace",
+            "description": "Replace the placeholder the client sent."
+          },
+          {
+            "type": "string",
+            "const": "set",
+            "description": "Set the header whatever the client sent (for clients that cannot hold a placeholder)."
+          }
+        ]
+      },
+      "Profile": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rulesets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "secrets": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Assignment"
+            },
+            "description": "`<ruleset>.<slot>` → assignment."
+          },
+          "mode": {
+            "$ref": "#/components/schemas/ProfileMode",
+            "default": "enforce"
+          },
+          "hint": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A message added to blocked responses (for example how to ask for access)."
+          }
+        },
+        "description": "A profile: rulesets in order and the secrets assigned to their slots."
+      },
+      "Assignment": {
+        "description": "A secret name, or entries `{ when, secret }` tried in order.",
+        "oneOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AssignmentEntry"
+            }
+          }
+        ]
+      },
+      "AssignmentEntry": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "when": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "secret": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "secret"
+        ]
+      },
+      "ProfileMode": {
+        "oneOf": [
+          {
+            "type": "string",
+            "enum": [
+              "enforce"
+            ]
+          },
+          {
+            "type": "string",
+            "const": "monitor",
+            "description": "Let requests the rules would block through and log them; no injection."
+          }
+        ]
+      },
+      "Client": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string",
+            "description": "An IP address or a CIDR range."
+          },
+          "profile": {
+            "type": "string"
+          },
+          "rulesets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Rulesets appended after the profile's."
+          },
+          "secrets": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Assignment"
+            },
+            "description": "Slot assignments that replace the profile's (per slot, as a whole)."
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "RFC 3339 time after which every request from this client is refused."
+          }
+        },
+        "required": [
+          "name",
+          "source",
+          "profile"
+        ],
+        "description": "A client: a source address range and what it uses."
+      },
+      "Timestamp": {
+        "type": "string",
+        "format": "date-time"
+      },
+      "Report": {
+        "type": "object",
+        "properties": {
+          "errors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Issue"
+            }
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Issue"
+            }
+          }
+        },
+        "required": [
+          "errors",
+          "warnings"
+        ],
+        "description": "The result of validation."
+      },
+      "Issue": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "resource": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The resource the issue is about (`rulesets.guard`, `clients.ws-12`, ...)."
+          },
+          "rule": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The rule the issue is about, by its stable id."
+          },
+          "related_rule": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The other rule involved (the one that hides or is widened)."
+          },
+          "clients": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Clients affected (empty when not specific to clients)."
+          },
+          "profiles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Profiles affected."
+          },
+          "details": {
+            "description": "Extra structured data (for `derived-rule-widens`, the methods and paths that widen)."
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "clients",
+          "profiles"
+        ],
+        "description": "One error or warning. Codes are stable so that callers can decide per code whether to show a\nwarning, ask for confirmation, or refuse the change themselves."
+      },
+      "CommitResult": {
+        "type": "object",
+        "properties": {
+          "generation": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "report": {
+            "$ref": "#/components/schemas/Report"
+          },
+          "affected_clients": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "dry_run": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "generation",
+          "report",
+          "affected_clients",
+          "dry_run"
+        ],
+        "description": "The result of a (possibly dry-run) change."
+      },
+      "ValidateInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "config": {
+            "default": null
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "resource": {
+            "description": "The new resource; `null` (or absent) with `kind` and `name` validates deleting it.",
+            "default": null
+          }
+        },
+        "description": "`POST /v1/validate`: a whole configuration, or one resource change against the current one."
+      },
+      "EvalInput": {
+        "type": "object",
+        "properties": {
+          "client": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "host": {
+            "type": "string",
+            "default": ""
+          },
+          "port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint16",
+            "minimum": 0,
+            "maximum": 65535,
+            "default": null
+          },
+          "tls": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "default": null
+          },
+          "sni": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "method": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "headers": {
+            "description": "Header names, or names and values (values may contain placeholders).",
+            "default": null
+          },
+          "body": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "config": {
+            "description": "Evaluate against this configuration instead of the current one.",
+            "default": null
+          }
+        },
+        "description": "`POST /v1/evaluate`: what would happen to a request. Accepts a request log line as is."
+      },
+      "RegisterInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "client": {
+            "type": "string"
+          },
+          "slot": {
+            "type": "string"
+          },
+          "field": {
+            "type": "string",
+            "default": ""
+          },
+          "placeholder": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "client",
+          "slot",
+          "placeholder"
+        ],
+        "description": "Registers an already issued placeholder (taking over from another system)."
+      },
+      "RollbackInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "generation": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "generation"
+        ]
+      },
+      "Error": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "error"
+        ]
+      }
+    },
+    "parameters": {
+      "IfMatch": {
+        "name": "If-Match",
+        "in": "header",
+        "required": false,
+        "description": "The generation the change is made against (`\"12\"`).",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "DryRun": {
+        "name": "dry_run",
+        "in": "query",
+        "required": false,
+        "description": "Validate and list the affected clients without applying.",
+        "schema": {
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
+    "headers": {
+      "ETag": {
+        "description": "The generation of the configuration (`\"12\"`).",
+        "schema": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

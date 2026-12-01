@@ -80,7 +80,7 @@ pub enum CommitError {
 }
 
 /// The result of a (possibly dry-run) change.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 pub struct CommitResult {
     pub generation: u64,
     pub report: Report,

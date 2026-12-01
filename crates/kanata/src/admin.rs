@@ -70,6 +70,7 @@ const CAPABILITIES: &[&str] = &[
     "evaluate",
     "effective",
     "history",
+    "openapi",
 ];
 
 /// Who called: the peer of the Unix socket.
@@ -103,6 +104,10 @@ pub fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/v1/capabilities", get(capabilities))
         .route("/v1/config", get(get_config).put(put_config))
+        .route(
+            "/v1/openapi.json",
+            get(|| async { Json(crate::openapi::document()) }),
+        )
         .route(
             "/v1/schema",
             get(|| async { Json(kanata_policy::config::schema()) }),
@@ -461,9 +466,9 @@ async fn delete_resource(
 }
 
 /// `POST /v1/validate`: a whole configuration, or one resource change against the current one.
-#[derive(Deserialize)]
+#[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct ValidateInput {
+pub struct ValidateInput {
     #[serde(default)]
     config: Option<Value>,
     #[serde(default)]
@@ -520,9 +525,9 @@ async fn validate(State(app): State<Arc<App>>, Json(input): Json<ValidateInput>)
 }
 
 /// `POST /v1/evaluate`: what would happen to a request. Accepts a request log line as is.
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, schemars::JsonSchema)]
 #[serde(default)]
-struct EvalInput {
+pub struct EvalInput {
     client: Option<String>,
     source: Option<String>,
     host: String,
@@ -786,9 +791,9 @@ async fn list_placeholders(State(app): State<Arc<App>>, Query(q): Query<ClientQu
 }
 
 /// Registers an already issued placeholder (taking over from another system).
-#[derive(Deserialize)]
+#[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct RegisterInput {
+pub struct RegisterInput {
     client: String,
     slot: String,
     #[serde(default)]
@@ -1066,9 +1071,9 @@ async fn history_version(
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct RollbackInput {
+pub struct RollbackInput {
     generation: u64,
 }
 

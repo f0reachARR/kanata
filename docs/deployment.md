@@ -133,6 +133,4 @@ API, the caller should check:
 - Signing (`sign`, AWS SigV4) and slots with fields, request context for brokers (`context`,
   `deny`): the extension part of the design.
 - Admin API over mutual TLS (only the Unix socket), PROXY protocol, per-profile CAs.
-- An OpenAPI description of the admin API (the configuration has a JSON Schema; the API is
-  described in docs/api.md).
 - Stores shared by several proxies (the interface allows it; only SQLite exists).
