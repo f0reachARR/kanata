@@ -407,12 +407,29 @@ impl Effective {
         let encoded = header(head.headers, "content-encoding").is_some();
 
         // Placeholders may only go to destinations of an inject rule of their slot.
-        let decoded_query: String = query
+        // Also look at decoded forms, so that encoding does not hide a placeholder: the URL
+        // percent-decoded, JSON strings unescaped, form values decoded. Compressed bodies and
+        // bodies over the limit cannot be looked at (see `on_unscannable`).
+        let mut decoded_query: String = query
             .as_deref()
             .unwrap_or_default()
             .iter()
             .map(|(k, v)| format!("{k}={v}&"))
             .collect();
+        if let Some(p) = path::decode_component(
+            head.path_and_query
+                .split(['?', '#'])
+                .next()
+                .unwrap_or_default(),
+        ) {
+            decoded_query.push_str(&p);
+        }
+        let decoded_body: String = match body {
+            Body::Complete(b) if !encoded => {
+                decoded_strings(b, header(head.headers, "content-type"))
+            }
+            _ => String::new(),
+        };
         for ph in placeholders {
             let needle = ph.value.as_bytes();
             let in_headers = head.headers.iter().any(|(_, v)| {
@@ -422,7 +439,8 @@ impl Effective {
             });
             let in_url =
                 head.path_and_query.contains(&ph.value) || decoded_query.contains(&ph.value);
-            let in_body = matches!(body, Body::Complete(b) if contains_bytes(b, needle));
+            let in_body = matches!(body, Body::Complete(b) if contains_bytes(b, needle))
+                || decoded_body.contains(&ph.value);
             if !(in_headers || in_url || in_body) {
                 continue;
             }
@@ -605,6 +623,41 @@ impl Effective {
     pub fn inject(&self, item: &PlanItem) -> &CompiledInject {
         &self.injects[item.inject_index]
     }
+}
+
+/// The decoded strings of a JSON or form body, joined (empty for other bodies).
+fn decoded_strings(body: &[u8], content_type: Option<&[u8]>) -> String {
+    fn walk(value: &serde_json::Value, out: &mut String) {
+        match value {
+            serde_json::Value::String(s) => {
+                out.push_str(s);
+                out.push('\n');
+            }
+            serde_json::Value::Array(items) => items.iter().for_each(|v| walk(v, out)),
+            serde_json::Value::Object(map) => map.iter().for_each(|(k, v)| {
+                out.push_str(k);
+                out.push('\n');
+                walk(v, out);
+            }),
+            _ => {}
+        }
+    }
+    let mut out = String::new();
+    if is_json_type(content_type) {
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) {
+            walk(&value, &mut out);
+        }
+    } else if is_form_type(content_type)
+        && let Ok(text) = std::str::from_utf8(body)
+    {
+        for (k, v) in path::query_pairs(&format!("?{text}")).unwrap_or_default() {
+            out.push_str(&k);
+            out.push('=');
+            out.push_str(&v);
+            out.push('\n');
+        }
+    }
+    out
 }
 
 /// Takes a key out of the request: the first source that yields a value.

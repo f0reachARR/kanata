@@ -373,6 +373,18 @@ fn blocks_placeholders_to_other_hosts() {
     assert_eq!(req.run(&e), Err(BlockReason::PlaceholderToUnboundHost));
     let req = Req::https("example.org", "/").json(r#"{"k":"sk-ant-AAAAAAAAAAAAAAAA"}"#);
     assert_eq!(req.run(&e), Err(BlockReason::PlaceholderToUnboundHost));
+    // Encoded placeholders are found too.
+    let req = Req::https("example.org", "/sk-ant-%41AAAAAAAAAAAAAAA");
+    assert_eq!(req.run(&e), Err(BlockReason::PlaceholderToUnboundHost));
+    let req = Req::https("example.org", "/").json(r#"{"k":["sk-ant-\u0041AAAAAAAAAAAAAAA"]}"#);
+    assert_eq!(req.run(&e), Err(BlockReason::PlaceholderToUnboundHost));
+    let mut req = Req::https("example.org", "/");
+    req.headers.push((
+        "content-type".into(),
+        b"application/x-www-form-urlencoded".to_vec(),
+    ));
+    req.body = Some(b"k=sk-ant-%41AAAAAAAAAAAAAAA".to_vec());
+    assert_eq!(req.run(&e), Err(BlockReason::PlaceholderToUnboundHost));
     // A basic credential that hides the placeholder in base64.
     let creds = BASE64.encode("x:ghp_BBBBBBBBBBBBBBBB");
     let req = Req::https("example.org", "/").header("authorization", &format!("Basic {creds}"));

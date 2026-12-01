@@ -120,6 +120,11 @@ API, the caller should check:
   permissions of the assigned credentials.
 - **Exfiltration through allowed destinations.** What can be sent to an allowed destination can
   leave through it.
+- **Where placeholders are sent.** A placeholder sent to a host where it is not injected is
+  refused (`placeholder-to-unbound-host`), also when percent-encoded, escaped in JSON or encoded
+  in a form. Compressed bodies, bodies over the inspection limit or still streaming, and
+  passthrough and tunnel connections are not looked at. This catches mistakes; it is not a
+  control, and it does not need to be: placeholders are worthless outside the proxy.
 - **Values in memory.** Values are wiped when dropped, but network buffers are not; this keeps
   values in memory briefly, it is not a guarantee.
 
