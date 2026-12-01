@@ -37,7 +37,11 @@ async fn start(mode: &str) -> Env {
 }
 
 async fn start_with(mode: &str, extra: &str) -> Env {
-    let dir = tempfile::tempdir().unwrap();
+    start_in(tempfile::tempdir().unwrap(), mode, "", extra).await
+}
+
+/// `admin_extra` goes into the `[admin]` table; `{dir}` is the temporary directory.
+async fn start_in(dir: tempfile::TempDir, mode: &str, admin_extra: &str, extra: &str) -> Env {
     let upstream = common::start_upstream(dir.path()).await;
     let config = dir.path().join("config.toml");
     std::fs::write(&config, CONFIG).unwrap();
@@ -53,6 +57,7 @@ https = []
 interception = "none"
 [admin]
 socket = "{socket}"
+{admin_extra}
 [private]
 allow = ["127.0.0.0/8"]
 [upstream]
@@ -63,6 +68,7 @@ audit = "{dir}/audit.jsonl"
 {extra}
 "#,
         extra = extra.replace("{dir}", &dir.path().display().to_string()),
+        admin_extra = admin_extra.replace("{dir}", &dir.path().display().to_string()),
         dir = dir.path().display(),
         config = config.display(),
         socket = socket.display(),
@@ -511,4 +517,115 @@ async fn read_once(conn: &mut tokio::net::TcpStream) -> String {
     let mut buf = vec![0u8; 8192];
     let n = conn.read(&mut buf).await.unwrap_or(0);
     String::from_utf8_lossy(&buf[..n]).to_string()
+}
+
+/// Writes a CA, a server certificate for 127.0.0.1 and a client certificate named `ops`.
+fn write_certificates(dir: &std::path::Path) {
+    use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca = CertificateParams::new(vec![]).unwrap();
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca.distinguished_name.push(DnType::CommonName, "admin CA");
+    let ca_cert = ca.self_signed(&ca_key).unwrap();
+    let issuer = Issuer::new(ca, ca_key);
+    std::fs::write(dir.join("ca.pem"), ca_cert.pem()).unwrap();
+    let server_key = KeyPair::generate().unwrap();
+    let server = CertificateParams::new(vec!["127.0.0.1".into(), "localhost".into()])
+        .unwrap()
+        .signed_by(&server_key, &issuer)
+        .unwrap();
+    std::fs::write(dir.join("server.pem"), server.pem()).unwrap();
+    std::fs::write(dir.join("server.key"), server_key.serialize_pem()).unwrap();
+    let client_key = KeyPair::generate().unwrap();
+    let mut client = CertificateParams::new(vec![]).unwrap();
+    client.distinguished_name.push(DnType::CommonName, "ops");
+    let client = client.signed_by(&client_key, &issuer).unwrap();
+    std::fs::write(dir.join("client.pem"), client.pem()).unwrap();
+    std::fs::write(dir.join("client.key"), client_key.serialize_pem()).unwrap();
+    // Not signed by the CA.
+    let other_key = KeyPair::generate().unwrap();
+    let mut other = CertificateParams::new(vec![]).unwrap();
+    other
+        .distinguished_name
+        .push(DnType::CommonName, "intruder");
+    let other = other.self_signed(&other_key).unwrap();
+    std::fs::write(dir.join("other.pem"), other.pem()).unwrap();
+    std::fs::write(dir.join("other.key"), other_key.serialize_pem()).unwrap();
+}
+
+/// The admin API over mutual TLS: callers need a certificate of the client CA, and changes are
+/// recorded with its name.
+#[tokio::test]
+async fn serves_the_admin_api_over_mutual_tls() {
+    let dir = tempfile::tempdir().unwrap();
+    write_certificates(dir.path());
+    let env = start_in(
+        dir,
+        "managed",
+        "listen = \"127.0.0.1:0\"\ntls_cert = \"{dir}/server.pem\"\ntls_key = \"{dir}/server.key\"\nclient_ca = \"{dir}/ca.pem\"",
+        "",
+    )
+    .await;
+    let d = env._dir.path();
+    let url = format!("https://{}", env.running.admin_tls.unwrap());
+    let ops = AdminClient::tls(
+        &url,
+        &d.join("ca.pem"),
+        &d.join("client.pem"),
+        &d.join("client.key"),
+    )
+    .unwrap();
+    let reply = ops.get("/v1/capabilities").await.unwrap();
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let reply = ops
+        .request(
+            "PUT",
+            "/v1/profiles/q",
+            &[],
+            Some(json!({ "rulesets": [] })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let history = ops.get("/v1/history?limit=1").await.unwrap();
+    assert_eq!(history.body["history"][0]["actor"], "cert:ops");
+
+    // A certificate of another CA is refused during the handshake.
+    let intruder = AdminClient::tls(
+        &url,
+        &d.join("ca.pem"),
+        &d.join("other.pem"),
+        &d.join("other.key"),
+    )
+    .unwrap();
+    assert!(intruder.get("/v1/capabilities").await.is_err());
+    // No certificate at all.
+    let tcp = tokio::net::TcpStream::connect(env.running.admin_tls.unwrap())
+        .await
+        .unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    use rustls::pki_types::pem::PemObject as _;
+    for c in rustls::pki_types::CertificateDer::pem_file_iter(d.join("ca.pem")).unwrap() {
+        roots.add(c.unwrap()).unwrap();
+    }
+    let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let result = async {
+        let mut tls = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
+            .connect("127.0.0.1".try_into().unwrap(), tcp)
+            .await?;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        tls.write_all(b"GET /v1/capabilities HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await?;
+        let mut buf = [0u8; 64];
+        let n = tls.read(&mut buf).await?;
+        Ok::<_, std::io::Error>(n)
+    }
+    .await;
+    assert!(matches!(result, Err(_) | Ok(0)), "{result:?}");
 }

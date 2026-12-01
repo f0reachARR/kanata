@@ -22,6 +22,16 @@ struct Cli {
         default_value = "/run/kanata/admin.sock"
     )]
     socket: PathBuf,
+    /// The admin API over mutual TLS (`https://host:port`) instead of the socket.
+    #[arg(long, global = true, env = "KANATA_ADMIN_URL")]
+    admin_url: Option<String>,
+    /// With --admin-url: the CA of the server certificate, and the client certificate and key.
+    #[arg(long, global = true, env = "KANATA_ADMIN_CA")]
+    admin_ca: Option<PathBuf>,
+    #[arg(long, global = true, env = "KANATA_ADMIN_CERT")]
+    admin_cert: Option<PathBuf>,
+    #[arg(long, global = true, env = "KANATA_ADMIN_KEY")]
+    admin_key: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -155,7 +165,18 @@ fn main() -> Result<()> {
         )
         .init();
     let runtime = tokio::runtime::Runtime::new()?;
-    let client = cli::AdminClient::new(cli.socket.clone());
+    let client = match (
+        &cli.admin_url,
+        &cli.admin_ca,
+        &cli.admin_cert,
+        &cli.admin_key,
+    ) {
+        (None, ..) => cli::AdminClient::new(cli.socket.clone()),
+        (Some(url), Some(ca), Some(cert), Some(key)) => cli::AdminClient::tls(url, ca, cert, key)?,
+        (Some(_), ..) => {
+            anyhow::bail!("--admin-url needs --admin-ca, --admin-cert and --admin-key")
+        }
+    };
     let ok = runtime.block_on(async {
         match cli.command {
             Command::Run { settings } => run(settings).await.map(|_| true),

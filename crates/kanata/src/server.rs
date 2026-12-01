@@ -19,6 +19,8 @@ pub struct Running {
     pub transparent: Vec<SocketAddr>,
     pub metrics: Option<SocketAddr>,
     pub dns: Vec<SocketAddr>,
+    /// The admin API over mutual TLS.
+    pub admin_tls: Option<SocketAddr>,
 }
 
 /// Opens the store, loads the configuration, binds the listeners and starts serving.
@@ -101,6 +103,10 @@ pub async fn start(settings: Settings) -> Result<Running> {
         }
     }
     admin::serve(app.clone(), &app.settings.admin.socket).await?;
+    let admin_tls = match app.settings.admin.listen {
+        Some(addr) => Some(admin::serve_tls(app.clone(), addr).await?),
+        None => None,
+    };
     app.set_ready();
     let [http, https, transparent] = bound;
     Ok(Running {
@@ -110,5 +116,6 @@ pub async fn start(settings: Settings) -> Result<Running> {
         transparent,
         metrics,
         dns: dns_addrs,
+        admin_tls,
     })
 }

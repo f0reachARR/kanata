@@ -1,8 +1,15 @@
 # Admin API
 
-The admin API listens on a Unix socket (`admin.socket`, mode 600). Clients of the proxy cannot
-reach it. Authentication and authorization of people (who may change which ruleset) belong to the
-caller in front of the API; kanata records the socket peer of every change in the audit log.
+The admin API listens on a Unix socket (`admin.socket`, mode 600) and, optionally, over TCP with
+mutual TLS (`admin.listen`): every caller must present a certificate signed by `admin.client_ca`.
+Clients of the proxy cannot reach either (the generated nftables rules drop them). Every caller
+may read and change everything for now; per-caller permissions are not implemented.
+
+```sh
+kanata --admin-url https://10.0.0.1:9443 --admin-ca ca.pem --admin-cert ops.pem --admin-key ops.key history
+``` Authentication and authorization of people (who may change which ruleset) belong to the
+caller in front of the API; kanata records the caller of every change in the audit log (`unix:uid=...` or
+`cert:<name>`).
 
 ```sh
 curl --unix-socket /run/kanata/admin.sock http://kanata/v1/config

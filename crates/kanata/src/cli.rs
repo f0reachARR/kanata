@@ -11,9 +11,19 @@ use hyper_util::rt::TokioIo;
 use kanata_policy::Config;
 use serde_json::{Value, json};
 
-/// Talks HTTP/1.1 to the admin API's Unix socket.
+/// Talks HTTP/1.1 to the admin API: over its Unix socket, or over TCP with mutual TLS.
 pub struct AdminClient {
-    socket: PathBuf,
+    transport: Transport,
+}
+
+enum Transport {
+    Unix(PathBuf),
+    Tls {
+        /// `host:port`.
+        addr: String,
+        name: rustls::pki_types::ServerName<'static>,
+        config: std::sync::Arc<rustls::ClientConfig>,
+    },
 }
 
 pub struct Reply {
@@ -24,7 +34,48 @@ pub struct Reply {
 
 impl AdminClient {
     pub fn new(socket: PathBuf) -> Self {
-        Self { socket }
+        Self {
+            transport: Transport::Unix(socket),
+        }
+    }
+
+    /// A client for `https://host:port` that trusts `ca` and presents `cert` and `key`.
+    pub fn tls(url: &str, ca: &Path, cert: &Path, key: &Path) -> Result<Self> {
+        use rustls::pki_types::pem::PemObject as _;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+        let addr = url
+            .strip_prefix("https://")
+            .context("the admin URL must be https://host:port")?
+            .trim_end_matches('/')
+            .to_string();
+        let host = match addr.rsplit_once(':') {
+            Some((h, _)) => h.trim_start_matches('[').trim_end_matches(']').to_string(),
+            None => bail!("the admin URL needs a port"),
+        };
+        let mut roots = rustls::RootCertStore::empty();
+        for c in
+            CertificateDer::pem_file_iter(ca).with_context(|| format!("read {}", ca.display()))?
+        {
+            roots.add(c?)?;
+        }
+        let chain = CertificateDer::pem_file_iter(cert)
+            .with_context(|| format!("read {}", cert.display()))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let key =
+            PrivateKeyDer::from_pem_file(key).with_context(|| format!("read {}", key.display()))?;
+        let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(chain, key)?;
+        Ok(Self {
+            transport: Transport::Tls {
+                addr,
+                name: ServerName::try_from(host)?,
+                config: std::sync::Arc::new(config),
+            },
+        })
     }
 
     async fn send(
@@ -34,17 +85,35 @@ impl AdminClient {
         headers: &[(&str, String)],
         body: Option<Value>,
     ) -> Result<hyper::Response<hyper::body::Incoming>> {
-        let stream = tokio::net::UnixStream::connect(&self.socket)
-            .await
-            .with_context(|| {
-                format!(
-                    "connect to {} (is kanata running? see --socket)",
-                    self.socket.display()
-                )
-            })?;
-        let (mut sender, conn) =
-            hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
-        tokio::spawn(conn);
+        let mut sender = match &self.transport {
+            Transport::Unix(socket) => {
+                let stream = tokio::net::UnixStream::connect(socket)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "connect to {} (is kanata running? see --socket)",
+                            socket.display()
+                        )
+                    })?;
+                let (sender, conn) =
+                    hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+                tokio::spawn(conn);
+                sender
+            }
+            Transport::Tls { addr, name, config } => {
+                let tcp = tokio::net::TcpStream::connect(addr)
+                    .await
+                    .with_context(|| format!("connect to {addr}"))?;
+                let tls = tokio_rustls::TlsConnector::from(config.clone())
+                    .connect(name.clone(), tcp)
+                    .await
+                    .with_context(|| format!("TLS with {addr}"))?;
+                let (sender, conn) =
+                    hyper::client::conn::http1::handshake(TokioIo::new(tls)).await?;
+                tokio::spawn(conn);
+                sender
+            }
+        };
         let mut builder = hyper::Request::builder()
             .method(method)
             .uri(path)

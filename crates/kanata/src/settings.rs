@@ -121,6 +121,18 @@ pub struct Admin {
     /// Health checks and metrics (`/healthz`, `/readyz`, `/metrics`) over plain HTTP.
     #[serde(default)]
     pub metrics: Option<SocketAddr>,
+    /// The admin API over TCP with mutual TLS (optional). Needs `tls_cert`, `tls_key` and
+    /// `client_ca`; every caller must present a certificate signed by `client_ca`.
+    #[serde(default)]
+    pub listen: Option<SocketAddr>,
+    /// The server certificate chain and key (PEM).
+    #[serde(default)]
+    pub tls_cert: Option<PathBuf>,
+    #[serde(default)]
+    pub tls_key: Option<PathBuf>,
+    /// The CA certificates that sign callers' certificates (PEM).
+    #[serde(default)]
+    pub client_ca: Option<PathBuf>,
 }
 
 fn default_admin_socket() -> PathBuf {
@@ -132,6 +144,10 @@ impl Default for Admin {
         Self {
             socket: default_admin_socket(),
             metrics: None,
+            listen: None,
+            tls_cert: None,
+            tls_key: None,
+            client_ca: None,
         }
     }
 }
@@ -356,6 +372,13 @@ impl Settings {
             if !(f.to.starts_with("unix:") || f.to.starts_with("http://")) {
                 anyhow::bail!("forward.to must be unix:<path> or http://<host>:<port>");
             }
+        }
+        if self.admin.listen.is_some()
+            && (self.admin.tls_cert.is_none()
+                || self.admin.tls_key.is_none()
+                || self.admin.client_ca.is_none())
+        {
+            anyhow::bail!("admin.listen needs admin.tls_cert, admin.tls_key and admin.client_ca");
         }
         if self.dns.mode != DnsMode::Off && self.dns.listen.is_empty() {
             anyhow::bail!("dns.mode = \"fake-ip\" or \"resolve\" needs dns.listen");

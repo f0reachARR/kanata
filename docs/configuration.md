@@ -31,6 +31,12 @@ interception = "redirect"      # "redirect", "tproxy" or "none"
 [admin]
 socket = "/run/kanata/admin.sock"  # mode 600
 metrics = "127.0.0.1:9090"         # /healthz, /readyz, /metrics
+# The admin API over TCP with mutual TLS (optional): every caller needs a certificate signed
+# by client_ca; changes are audited with the certificate's name.
+# listen = "10.0.0.1:9443"
+# tls_cert = "/etc/kanata/admin.pem"
+# tls_key = "/etc/kanata/admin.key"
+# client_ca = "/etc/kanata/admin-clients.pem"
 
 [dns]
 mode = "fake-ip"            # "fake-ip", "resolve" or "off"
