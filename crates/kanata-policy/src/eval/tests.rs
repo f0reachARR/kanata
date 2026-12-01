@@ -106,8 +106,14 @@ rulesets = ["guard", "anthropic", "github", "kintone", "maps", "fixed"]
   { when = { app = "12" }, secret = "k12" },
   { when = { app = "34" }, secret = "k34" },
 ]
+[rulesets.alt]
+[[rulesets.alt.rules]]
+hosts = ["a.example"]
+ports = [8080]
+action = "allow"
+
 [profiles.watch]
-rulesets = ["guard"]
+rulesets = ["guard", "alt"]
 mode = "monitor"
 
 [[clients]]
@@ -531,4 +537,19 @@ fn ambiguous_paths_do_not_bypass_rules() {
     assert_eq!(req.run(&e), Err(BlockReason::BadPath));
     let req = Req::https("api.github.com", "/repos/a/b%5c..").method("DELETE");
     assert_eq!(req.run(&e), Err(BlockReason::BadPath));
+}
+
+/// Monitor mode does not open other ports.
+#[test]
+fn monitor_mode_keeps_other_ports_enforced() {
+    let e = effective("w");
+    let mut req = Req::https("evil.example", "/");
+    req.tls = false;
+    req.port = 8080;
+    assert_eq!(req.run(&e), Err(BlockReason::NotAllowed));
+    req.host = "a.example".into();
+    assert!(req.run(&e).is_ok());
+    req.port = 80;
+    req.host = "evil.example".into();
+    assert!(e.check(&req.head()).unwrap().monitored.is_some());
 }

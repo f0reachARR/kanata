@@ -375,11 +375,14 @@ impl Effective {
                 rule: Some(rule),
                 monitored: None,
             }),
-            (Err(blocked), ProfileMode::Monitor) => Ok(Verdict {
-                rule: None,
-                monitored: Some(blocked),
-            }),
-            (Err(blocked), ProfileMode::Enforce) => Err(blocked),
+            // Monitor relaxes the rules for ports 80 and 443 only; other ports stay enforced.
+            (Err(blocked), ProfileMode::Monitor) if head.port == 80 || head.port == 443 => {
+                Ok(Verdict {
+                    rule: None,
+                    monitored: Some(blocked),
+                })
+            }
+            (Err(blocked), _) => Err(blocked),
         }
     }
 
