@@ -1,0 +1,498 @@
+use super::*;
+use crate::compile::{DnsMode, Settings, compile};
+use crate::config::Config;
+
+const CONFIG: &str = r#"
+api_version = "v1"
+[secret_sources.env]
+type = "env"
+[secrets.anthropic]
+source = "env"
+ref = "KANATA_ANTHROPIC"
+[secrets.gh]
+source = "env"
+ref = "KANATA_GH"
+[secrets.k12]
+source = "env"
+ref = "KANATA_K12"
+[secrets.k34]
+source = "env"
+ref = "KANATA_K34"
+[secrets.maps]
+source = "env"
+ref = "KANATA_MAPS"
+[secrets.fixed]
+source = "env"
+ref = "KANATA_FIXED"
+
+[rulesets.guard]
+[[rulesets.guard.rules]]
+name = "github-no-delete"
+hosts = ["api.github.com"]
+methods = ["DELETE"]
+action = "deny"
+[[rulesets.guard.rules]]
+hosts = ["api.github.com", "example.org"]
+action = "allow"
+[[rulesets.guard.rules]]
+hosts = ["upload.example.org"]
+action = "allow"
+on_unscannable = "block"
+[[rulesets.guard.rules]]
+hosts = ["*.docker.io"]
+action = "passthrough"
+[[rulesets.guard.rules]]
+hosts = ["github.com"]
+ports = [22]
+action = "tunnel"
+
+[rulesets.anthropic.slots.api_key]
+placeholder = "sk-ant-{id}"
+[[rulesets.anthropic.inject]]
+slot = "api_key"
+hosts = ["api.anthropic.com"]
+header = "x-api-key"
+refresh_on_status = [401]
+
+[rulesets.github.slots.token]
+placeholder = "ghp_{id}"
+[[rulesets.github.inject]]
+slot = "token"
+hosts = ["github.com"]
+header = "authorization"
+format = "basic-password"
+username = "x-access-token"
+
+[rulesets.kintone.slots.token]
+placeholder = "kintone-{id}"
+[[rulesets.kintone.inject]]
+slot = "token"
+hosts = ["*.cybozu.com"]
+header = "x-cybozu-api-token"
+paths = ["/k/v1/**"]
+keys = { app = ["query.app", "body_json.app"] }
+
+[rulesets.maps.slots.key]
+placeholder = "maps-{id}"
+[[rulesets.maps.inject]]
+slot = "key"
+hosts = ["maps.example.com"]
+in = "query"
+param = "key"
+
+[rulesets.fixed.slots.key]
+placeholder = "fixed-{id}"
+[[rulesets.fixed.inject]]
+slot = "key"
+hosts = ["fixed.example.com"]
+header = "x-key"
+mode = "set"
+
+[profiles.p]
+rulesets = ["guard", "anthropic", "github", "kintone", "maps", "fixed"]
+[profiles.p.secrets]
+"anthropic.api_key" = "anthropic"
+"github.token" = "gh"
+"maps.key" = "maps"
+"fixed.key" = "fixed"
+"kintone.token" = [
+  { when = { app = "12" }, secret = "k12" },
+  { when = { app = "34" }, secret = "k34" },
+]
+[profiles.watch]
+rulesets = ["guard"]
+mode = "monitor"
+
+[[clients]]
+name = "c"
+source = "10.0.0.0/24"
+profile = "p"
+[[clients]]
+name = "w"
+source = "10.0.1.0/24"
+profile = "watch"
+"#;
+
+fn effective(client: &str) -> Effective {
+    let settings = Settings {
+        dns_mode: DnsMode::FakeIp,
+        interception: true,
+        env_refs: vec!["KANATA_".into()],
+        ..Default::default()
+    };
+    let (snap, report) = compile(&Config::from_toml(CONFIG).unwrap(), &settings);
+    assert!(report.is_ok(), "{:#?}", report.errors);
+    Effective::clone(&snap.unwrap().client(client).unwrap().effective)
+}
+
+fn placeholders() -> Vec<Placeholder> {
+    [
+        ("anthropic.api_key", "sk-ant-AAAAAAAAAAAAAAAA"),
+        ("github.token", "ghp_BBBBBBBBBBBBBBBB"),
+        ("kintone.token", "kintone-CCCCCCCCCCCCCCCC"),
+        ("maps.key", "maps-DDDDDDDDDDDDDDDD"),
+        ("fixed.key", "fixed-EEEEEEEEEEEEEEEE"),
+    ]
+    .into_iter()
+    .map(|(slot, value)| Placeholder {
+        slot: slot.into(),
+        value: value.into(),
+    })
+    .collect()
+}
+
+struct Req {
+    host: String,
+    tls: bool,
+    port: u16,
+    method: String,
+    path: String,
+    headers: Vec<(String, Vec<u8>)>,
+    body: Option<Vec<u8>>,
+    dns_name: Option<String>,
+}
+
+impl Req {
+    fn https(host: &str, path: &str) -> Self {
+        Self {
+            host: host.into(),
+            tls: true,
+            port: 443,
+            method: "GET".into(),
+            path: path.into(),
+            headers: vec![],
+            body: None,
+            dns_name: None,
+        }
+    }
+
+    fn method(mut self, m: &str) -> Self {
+        self.method = m.into();
+        self
+    }
+
+    fn header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.into(), value.as_bytes().to_vec()));
+        self
+    }
+
+    fn json(mut self, body: &str) -> Self {
+        self.headers
+            .push(("content-type".into(), b"application/json".to_vec()));
+        self.body = Some(body.as_bytes().to_vec());
+        self
+    }
+
+    fn head(&self) -> Head<'_> {
+        Head {
+            host: &self.host,
+            sni: self.tls.then_some(self.host.as_str()),
+            tls: self.tls,
+            port: self.port,
+            dns_name: self.dns_name.as_deref(),
+            method: &self.method,
+            path_and_query: &self.path,
+            headers: &self.headers,
+        }
+    }
+
+    fn body(&self) -> Body<'_> {
+        match &self.body {
+            Some(b) => Body::Complete(b),
+            None => Body::Empty,
+        }
+    }
+
+    /// Checks and plans. Returns the plan or the block reason.
+    fn run(&self, e: &Effective) -> Result<Plan, BlockReason> {
+        let head = self.head();
+        let verdict = e.check(&head).map_err(|b| b.reason)?;
+        e.plan(&head, &verdict, self.body(), &placeholders())
+            .map_err(|b| b.reason)
+    }
+
+    /// Runs and applies with "real-<secret>" values.
+    fn inject(&mut self, e: &Effective) -> Plan {
+        let plan = self.run(e).unwrap();
+        let values: Vec<Vec<u8>> = plan
+            .items
+            .iter()
+            .map(|i| format!("real-{}", i.secret).into_bytes())
+            .collect();
+        let refs: Vec<Option<&[u8]>> = values.iter().map(|v| Some(v.as_slice())).collect();
+        let mut body = self.body.clone();
+        apply(
+            e,
+            &plan,
+            Parts {
+                headers: &mut self.headers,
+                path_and_query: &mut self.path,
+                body: body.as_mut(),
+            },
+            &refs,
+        )
+        .unwrap();
+        self.body = body;
+        plan
+    }
+
+    fn header_value(&self, name: &str) -> String {
+        let (_, v) = self.headers.iter().find(|(n, _)| n == name).unwrap();
+        String::from_utf8(v.clone()).unwrap()
+    }
+}
+
+#[test]
+fn allows_and_blocks_by_rules() {
+    let e = effective("c");
+    assert!(Req::https("api.github.com", "/user").run(&e).is_ok());
+    assert_eq!(
+        Req::https("api.github.com", "/repos/a/b")
+            .method("delete")
+            .run(&e),
+        Err(BlockReason::PathDenied)
+    );
+    assert_eq!(
+        Req::https("evil.com", "/").run(&e),
+        Err(BlockReason::NotAllowed)
+    );
+    assert_eq!(
+        Req::https("example.org", "/../x").run(&e),
+        Err(BlockReason::BadPath)
+    );
+    // Ports outside the rule's.
+    let mut req = Req::https("api.github.com", "/");
+    req.port = 8443;
+    assert_eq!(req.run(&e), Err(BlockReason::NotAllowed));
+}
+
+#[test]
+fn sni_and_dns_names_must_match_host() {
+    let e = effective("c");
+    let req = Req::https("api.github.com", "/");
+    let mut head = req.head();
+    head.sni = None;
+    assert_eq!(e.check(&head).unwrap_err().reason, BlockReason::NoSni);
+    head.sni = Some("example.org");
+    assert_eq!(
+        e.check(&head).unwrap_err().reason,
+        BlockReason::SniHostMismatch
+    );
+    let mut req = Req::https("api.github.com", "/");
+    req.dns_name = Some("example.org".into());
+    assert_eq!(req.run(&e), Err(BlockReason::DnsHostMismatch));
+}
+
+#[test]
+fn decides_connections() {
+    let e = effective("c");
+    assert!(matches!(
+        e.connection(Some("registry-1.docker.io"), 443),
+        Connection::Passthrough(_)
+    ));
+    assert!(matches!(
+        e.connection(Some("github.com"), 22),
+        Connection::Tunnel(_)
+    ));
+    assert!(matches!(
+        e.connection(Some("github.com"), 443),
+        Connection::Http
+    ));
+    assert!(matches!(
+        e.connection(Some("unknown.com"), 443),
+        Connection::Http
+    ));
+    assert_eq!(
+        e.connection(Some("unknown.com"), 22),
+        Connection::Blocked(Blocked::new(BlockReason::NotAllowed))
+    );
+    assert_eq!(
+        e.connection(None, 22),
+        Connection::Blocked(Blocked::new(BlockReason::DirectIp))
+    );
+}
+
+#[test]
+fn injects_headers_with_derived_rules() {
+    let e = effective("c");
+    let mut req = Req::https("api.anthropic.com", "/v1/messages")
+        .header("x-api-key", "sk-ant-AAAAAAAAAAAAAAAA");
+    let plan = req.inject(&e);
+    assert_eq!(plan.items[0].inject, "anthropic/inject/0");
+    assert_eq!(req.header_value("x-api-key"), "real-anthropic");
+    // The derived rule allowed the host.
+    let verdict = e.check(&req.head()).unwrap();
+    assert_eq!(verdict.rule_id(), Some("anthropic/inject/0/allow"));
+}
+
+#[test]
+fn injects_basic_passwords_with_a_user_name() {
+    let e = effective("c");
+    let creds = BASE64.encode("me:ghp_BBBBBBBBBBBBBBBB");
+    let mut req = Req::https("github.com", "/o/r.git/info/refs")
+        .header("authorization", &format!("Basic {creds}"));
+    req.inject(&e);
+    let value = req.header_value("authorization");
+    let decoded = BASE64
+        .decode(value.strip_prefix("Basic ").unwrap())
+        .unwrap();
+    assert_eq!(decoded, b"x-access-token:real-gh");
+}
+
+#[test]
+fn never_injects_over_plain_http_by_default() {
+    let e = effective("c");
+    let mut req =
+        Req::https("api.anthropic.com", "/").header("x-api-key", "sk-ant-AAAAAAAAAAAAAAAA");
+    req.tls = false;
+    req.port = 80;
+    // The derived rule only covers 443, so plain HTTP is not even allowed.
+    assert_eq!(req.run(&e), Err(BlockReason::NotAllowed));
+}
+
+#[test]
+fn blocks_placeholders_to_other_hosts() {
+    let e = effective("c");
+    let req = Req::https("example.org", "/").header("x-api-key", "sk-ant-AAAAAAAAAAAAAAAA");
+    assert_eq!(req.run(&e), Err(BlockReason::PlaceholderToUnboundHost));
+    let req = Req::https("example.org", "/?k=sk-ant-AAAAAAAAAAAAAAAA");
+    assert_eq!(req.run(&e), Err(BlockReason::PlaceholderToUnboundHost));
+    let req = Req::https("example.org", "/").json(r#"{"k":"sk-ant-AAAAAAAAAAAAAAAA"}"#);
+    assert_eq!(req.run(&e), Err(BlockReason::PlaceholderToUnboundHost));
+    // A basic credential that hides the placeholder in base64.
+    let creds = BASE64.encode("x:ghp_BBBBBBBBBBBBBBBB");
+    let req = Req::https("example.org", "/").header("authorization", &format!("Basic {creds}"));
+    assert_eq!(req.run(&e), Err(BlockReason::PlaceholderToUnboundHost));
+}
+
+#[test]
+fn chooses_secrets_by_keys() {
+    let e = effective("c");
+    let token = "kintone-CCCCCCCCCCCCCCCC";
+    let mut req =
+        Req::https("a.cybozu.com", "/k/v1/records.json?app=12").header("x-cybozu-api-token", token);
+    let plan = req.inject(&e);
+    assert_eq!(plan.items[0].secret, "k12");
+    assert_eq!(plan.items[0].logged_keys["app"], "12");
+    assert_eq!(req.header_value("x-cybozu-api-token"), "real-k12");
+
+    let mut req = Req::https("a.cybozu.com", "/k/v1/record.json")
+        .method("POST")
+        .header("x-cybozu-api-token", token)
+        .json(r#"{"app": 34, "record": {"app": 1}}"#);
+    let plan = req.inject(&e);
+    assert_eq!(plan.items[0].secret, "k34");
+
+    // No entry matches: sent with the placeholder.
+    let mut req =
+        Req::https("a.cybozu.com", "/k/v1/records.json?app=56").header("x-cybozu-api-token", token);
+    let plan = req.inject(&e);
+    assert!(plan.items.is_empty());
+    assert_eq!(plan.unassigned, ["kintone/inject/0"]);
+    assert_eq!(req.header_value("x-cybozu-api-token"), token);
+
+    // Keys that cannot be taken out are noted with the reason.
+    let req = Req::https("a.cybozu.com", "/k/v1/record.json")
+        .method("POST")
+        .header("x-cybozu-api-token", token)
+        .json(r#"{"app": 1, "app": 34}"#);
+    let plan = req.run(&e).unwrap();
+    assert_eq!(plan.key_notes[0].reason, "duplicate-key");
+    // Outside the inject rule's paths the host is not allowed either.
+    let req = Req::https("a.cybozu.com", "/other").header("x-cybozu-api-token", token);
+    assert_eq!(req.run(&e), Err(BlockReason::NotAllowed));
+}
+
+#[test]
+fn injects_query_parameters() {
+    let e = effective("c");
+    let mut req = Req::https("maps.example.com", "/geo?q=a+b&key=maps-DDDDDDDDDDDDDDDD");
+    req.inject(&e);
+    assert_eq!(req.path, "/geo?q=a+b&key=real-maps");
+}
+
+#[test]
+fn sets_headers_without_placeholders() {
+    let e = effective("c");
+    let mut req = Req::https("fixed.example.com", "/").header("x-key", "anything");
+    req.inject(&e);
+    assert_eq!(req.header_value("x-key"), "real-fixed");
+    assert_eq!(req.headers.iter().filter(|(n, _)| n == "x-key").count(), 1);
+}
+
+#[test]
+fn blocks_trace_to_inject_hosts() {
+    let e = effective("c");
+    assert_eq!(
+        Req::https("api.anthropic.com", "/").method("TRACE").run(&e),
+        Err(BlockReason::NotAllowed)
+    );
+}
+
+#[test]
+fn unscannable_bodies() {
+    let e = effective("c");
+    let req = Req::https("upload.example.org", "/");
+    let head = req.head();
+    let verdict = e.check(&head).unwrap();
+    assert_eq!(
+        e.plan(&head, &verdict, Body::TooLarge, &placeholders())
+            .unwrap_err()
+            .reason,
+        BlockReason::UnscannableBody
+    );
+    // Without placeholders it passes.
+    assert!(e.plan(&head, &verdict, Body::TooLarge, &[]).is_ok());
+    // On a rule with the default (allow) it passes.
+    let req = Req::https("example.org", "/");
+    let head = req.head();
+    let verdict = e.check(&head).unwrap();
+    assert!(
+        e.plan(&head, &verdict, Body::TooLarge, &placeholders())
+            .is_ok()
+    );
+}
+
+#[test]
+fn monitor_mode_lets_blocked_requests_through() {
+    let e = effective("w");
+    let req = Req::https("evil.com", "/");
+    let verdict = e.check(&req.head()).unwrap();
+    assert_eq!(verdict.monitored.unwrap().reason, BlockReason::NotAllowed);
+    // But not the SNI checks.
+    let mut head = req.head();
+    head.sni = None;
+    assert!(e.check(&head).is_err());
+}
+
+#[test]
+fn json_top_level_keys() {
+    assert_eq!(
+        json_top_level(br#"{"a": {"b": 1}, "app": "x"}"#, "app"),
+        Ok("x".into())
+    );
+    assert_eq!(
+        json_top_level(br#"{"app": 1, "app": 2}"#, "app"),
+        Err("duplicate-key")
+    );
+    assert_eq!(json_top_level(br#"[1]"#, "app"), Err("invalid-json"));
+    assert_eq!(json_top_level(br#"{"app": 1"#, "app"), Err("invalid-json"));
+    assert_eq!(json_top_level(br#"{"other": 1}"#, "app"), Err("missing"));
+    assert_eq!(
+        json_top_level(br#"{"app": 1} x"#, "app"),
+        Err("invalid-json")
+    );
+}
+
+#[test]
+fn scrubs_reflected_values() {
+    let reflections = vec![Reflection {
+        real: b"secret/value".to_vec(),
+        placeholder: "ph-1".into(),
+    }];
+    assert_eq!(
+        scrub_reflection(b"https://x/?k=secret%2Fvalue", &reflections).unwrap(),
+        b"https://x/?k=ph-1"
+    );
+    assert_eq!(scrub_reflection(b"/a", &reflections), None);
+}

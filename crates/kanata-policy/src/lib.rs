@@ -16,3 +16,6 @@ pub use compile::{
 };
 pub use config::Config;
 pub use issue::{Issue, Report};
+pub mod eval;
+
+pub use eval::{BlockReason, Blocked, Body, Connection, Head, Placeholder, Plan, Verdict};
