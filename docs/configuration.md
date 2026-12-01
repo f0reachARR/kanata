@@ -154,7 +154,7 @@ header = "authorization"                 # "Bearer <placeholder>" works: the pla
 | `name` | Optional; the id is `<ruleset>/rules/<name or index>` |
 | `hosts` | Required. `example.com` or `*.example.com` (subdomains only, never the apex) |
 | `ports` | Default 80 and 443 |
-| `methods`, `paths` | Optional. Paths are globs: `*` within a segment, `**` for any segments; matched after normalization, case-insensitively |
+| `methods`, `paths` | Optional. Paths are globs: `*` within a segment, `**` for any segments; matched after normalization, case-insensitively. `%2F` counts as a separator, and paths containing `\`, `;` or control characters (also percent-encoded) are refused with `bad-path` |
 | `action` | `allow`, `deny`, `passthrough` (relay TLS without decrypting), `tunnel` (relay any TCP by name; needs `fake-ip`) |
 | `allow_private` | Allow private addresses (and ranges in `private.allow`) |
 | `on_unscannable` | `allow` (default) or `block`: bodies that cannot be inspected (compressed or too large) from clients holding placeholders |

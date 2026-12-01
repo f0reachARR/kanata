@@ -2,22 +2,34 @@
 //!
 //! A path glob is split into segments. `*` matches any string without `/` within a segment, and a
 //! segment that is exactly `**` matches zero or more segments. Before matching, the request path is
-//! normalized (percent-decoding except `%2F`, resolving `//`, `.` and `..`) and lower-cased, so
-//! matching is case-insensitive. The query is not part of the path.
+//! normalized (percent-decoding, resolving `//`, `.` and `..`) and lower-cased, so matching is
+//! case-insensitive. The query is not part of the path.
+//!
+//! Servers disagree on what a path means: some decode `%2F` into a separator, some drop `;params`
+//! from segments, some treat `\` as `/`. A rule must hold whichever way the upstream reads the path,
+//! so `%2F` is matched as a separator, and paths with `\`, `;` or control characters (raw or
+//! percent-encoded) are refused as `bad-path`.
 
 /// Normalizes a path (which may include a query) into lower-cased segments. Returns `None` when
-/// `..` climbs above the root or percent-encoding is broken.
+/// `..` climbs above the root, percent-encoding is broken, or the path is ambiguous (`\`, `;` or
+/// control characters).
 pub fn normalize(path_and_query: &str) -> Option<Vec<String>> {
     let path = path_and_query.split(['?', '#']).next().unwrap_or_default();
     let mut out: Vec<String> = Vec::new();
-    for segment in path.split('/') {
-        let segment = percent_decode(segment)?.to_ascii_lowercase();
-        match segment.as_str() {
-            "" | "." => {}
-            ".." => {
-                out.pop()?;
+    for raw in path.split('/') {
+        let decoded = percent_decode(raw)?;
+        if decoded.contains(['\\', ';']) || decoded.chars().any(char::is_control) {
+            return None;
+        }
+        // A decoded `%2F` separates segments, as it does for servers that decode it.
+        for segment in decoded.to_ascii_lowercase().split('/') {
+            match segment {
+                "" | "." => {}
+                ".." => {
+                    out.pop()?;
+                }
+                _ => out.push(segment.to_string()),
             }
-            _ => out.push(segment),
         }
     }
     Some(out)
@@ -185,7 +197,7 @@ pub fn encode_component(text: &str) -> String {
     out
 }
 
-/// Decodes percent-encoding except `%2F`, which stays to keep it apart from a separator.
+/// Decodes percent-encoding.
 fn percent_decode(segment: &str) -> Option<String> {
     let bytes = segment.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -193,12 +205,7 @@ fn percent_decode(segment: &str) -> Option<String> {
     while i < bytes.len() {
         if bytes[i] == b'%' {
             let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
-            let byte = u8::from_str_radix(hex, 16).ok()?;
-            if byte == b'/' {
-                out.extend_from_slice(b"%2f");
-            } else {
-                out.push(byte);
-            }
+            out.push(u8::from_str_radix(hex, 16).ok()?);
             i += 3;
         } else {
             out.push(bytes[i]);
@@ -224,7 +231,21 @@ mod tests {
     fn normalizes_paths() {
         assert_eq!(path("/repos//a/./b/../c?x=1"), ["repos", "a", "c"]);
         assert_eq!(path("/Repos/Forte%46ibre"), ["repos", "fortefibre"]);
-        assert_eq!(path("/a%2Fb"), ["a%2fb"]);
+        // An encoded slash is a separator, so it cannot hide a segment from a rule.
+        assert_eq!(path("/a%2Fb"), ["a", "b"]);
+        assert_eq!(path("/x/..%2fadmin/y"), ["admin", "y"]);
+        // Ambiguous paths are refused.
+        for p in [
+            "/x/..;/admin",
+            "/admin;a=b/x",
+            "/x\\..\\admin",
+            "/a%5Cb",
+            "/a%3Bb",
+            "/a%00b",
+            "/a%0ab",
+        ] {
+            assert!(normalize(p).is_none(), "{p}");
+        }
         assert!(normalize("/../etc").is_none());
         assert!(normalize("/%zz").is_none());
     }

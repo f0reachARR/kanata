@@ -517,3 +517,18 @@ fn scrubs_reflected_values() {
     );
     assert_eq!(scrub_reflection(b"/a", &reflections), None);
 }
+
+/// Paths an upstream may read differently cannot slip past path rules.
+#[test]
+fn ambiguous_paths_do_not_bypass_rules() {
+    let e = effective("c");
+    let token = "kintone-CCCCCCCCCCCCCCCC";
+    // An encoded slash is a separator: this leaves /k/v1/** and is not allowed.
+    let req =
+        Req::https("a.cybozu.com", "/k/v1%2f..%2f..%2fother").header("x-cybozu-api-token", token);
+    assert_eq!(req.run(&e), Err(BlockReason::NotAllowed));
+    let req = Req::https("a.cybozu.com", "/k/v1/..;/..;/other");
+    assert_eq!(req.run(&e), Err(BlockReason::BadPath));
+    let req = Req::https("api.github.com", "/repos/a/b%5c..").method("DELETE");
+    assert_eq!(req.run(&e), Err(BlockReason::BadPath));
+}
