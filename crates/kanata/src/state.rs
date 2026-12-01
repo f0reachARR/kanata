@@ -287,7 +287,20 @@ impl App {
     pub async fn watch_store(self: Arc<Self>) {
         loop {
             let after = self.seen.load(Ordering::Acquire);
-            match self.store.watch(after).await {
+            // While the configuration is not usable (a store error, for example), try again
+            // every few seconds instead of waiting for the next change.
+            let watched = if self.config_ok() {
+                self.store.watch(after).await
+            } else {
+                match tokio::time::timeout(Duration::from_secs(5), self.store.watch(after)).await {
+                    Ok(r) => r,
+                    Err(_) => {
+                        self.apply_current().await;
+                        continue;
+                    }
+                }
+            };
+            match watched {
                 Ok(events) => {
                     for (seq, event) in events {
                         match event {
