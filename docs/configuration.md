@@ -242,7 +242,7 @@ secrets = { "github.token" = "gh-ws-12" }      # replaces the profile's assignme
 expires_at = "2026-12-31T00:00:00Z"
 ```
 
-The longest matching source wins; two clients cannot have the same range. Sources matching no
+`source` is an IP address or a CIDR range. The longest matching source wins; two clients cannot have the same range. Sources matching no
 client are refused unless `default_profile` is set (each address is then its own client).
 
 An expired client keeps its range and every request from it is refused (`client-expired`); its

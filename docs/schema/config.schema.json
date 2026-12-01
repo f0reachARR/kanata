@@ -602,6 +602,7 @@
           "type": "string"
         },
         "source": {
+          "description": "An IP address or a CIDR range.",
           "type": "string"
         },
         "profile": {

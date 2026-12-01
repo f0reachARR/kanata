@@ -453,7 +453,9 @@ impl<'de> Deserialize<'de> for Assignment {
 #[serde(deny_unknown_fields)]
 pub struct Client {
     pub name: String,
+    /// An IP address or a CIDR range.
     #[schemars(with = "String")]
+    #[serde(deserialize_with = "address_or_range")]
     pub source: IpNet,
     pub profile: String,
     /// Rulesets appended after the profile's.
@@ -465,6 +467,16 @@ pub struct Client {
     /// RFC 3339 time after which every request from this client is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<Timestamp>,
+}
+
+/// Reads `10.0.0.1` as `10.0.0.1/32` (and an IPv6 address as `/128`), or a CIDR range.
+fn address_or_range<'de, D: Deserializer<'de>>(d: D) -> Result<IpNet, D::Error> {
+    let text = String::deserialize(d)?;
+    text.parse::<IpNet>()
+        .or_else(|_| text.parse::<std::net::IpAddr>().map(IpNet::from))
+        .map_err(|_| {
+            serde::de::Error::custom(format!("{text:?} is not an IP address or CIDR range"))
+        })
 }
 
 /// An RFC 3339 timestamp kept as text plus its Unix time.
@@ -734,6 +746,31 @@ api_version = "v1"
                 .unwrap()
                 .contains(&"hosts".into())
         );
+    }
+
+    #[test]
+    fn client_sources_may_be_addresses() {
+        let config = Config::from_toml(
+            r#"
+api_version = "v1"
+[[clients]]
+name = "a"
+source = "10.0.0.1"
+profile = "p"
+[[clients]]
+name = "b"
+source = "fd00::1"
+profile = "p"
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.clients[0].source.to_string(), "10.0.0.1/32");
+        assert_eq!(config.clients[1].source.to_string(), "fd00::1/128");
+        let err = Config::from_toml(
+            "api_version = \"v1\"\n[[clients]]\nname = \"a\"\nsource = \"x\"\nprofile = \"p\"",
+        )
+        .unwrap_err();
+        assert!(err.contains("not an IP address or CIDR range"), "{err}");
     }
 
     #[test]
