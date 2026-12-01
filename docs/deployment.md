@@ -22,6 +22,26 @@ connections to the proxy host's other services (metrics). DNS over TLS (port 853
 proxy like any TCP and is refused unless a rule allows it; DNS over HTTPS is refused unless a rule
 allows the resolver.
 
+### Default policy
+
+Clients' packets always go through chains that end with drop: anything from a client that the
+proxy does not handle is dropped, whatever else is configured. `--policy` decides the host's other
+traffic:
+
+- `accept` (default): the base chains accept the host's other traffic. Use it on hosts that also
+  run other services or firewalls.
+- `drop`: the input and forward base chains drop everything not accepted: loopback, established
+  connections, ICMP, clients' traffic to the proxy's listeners, and `--allow-input` ports (for
+  example `--allow-input 22`). Use it only on a host or network namespace dedicated to the proxy:
+  nftables evaluates the base chains of every table on a hook and a drop in any of them is final,
+  so this policy also drops traffic other tables accept.
+
+```sh
+kanata nft-rules -s kanata.toml --policy drop --allow-input 22 | sudo nft -f -
+```
+
+`tests/netns/policy-drop.sh` runs the proxy in its own namespace with `--policy drop`.
+
 When interception is missing, clients' traffic leaves without the proxy and the proxy cannot
 notice. Check it when setting up:
 

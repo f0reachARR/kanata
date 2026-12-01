@@ -6,6 +6,11 @@
 //! handles: UDP other than DNS (QUIC included), protocols other than TCP and UDP, IPv6 when no
 //! IPv6 range is configured, DNS over TLS, and clients' connections to the proxy host's other
 //! services (the admin API, metrics).
+//!
+//! Client packets always go through chains that end with drop. The base chains' own policy
+//! ([`Policy`]) applies to the host's other traffic: nftables evaluates the base chains of every
+//! table on a hook, and a drop in any of them is final, so `policy drop` in kanata's table drops
+//! traffic other tables accept. It is only for hosts or namespaces dedicated to the proxy.
 
 use std::fmt::Write as _;
 use std::net::SocketAddr;
@@ -26,6 +31,23 @@ pub struct Input<'a> {
     pub sources: Vec<IpNet>,
     /// Interfaces clients arrive on (optional; used to drop their IPv6 and other traffic).
     pub interfaces: Vec<String>,
+    /// The policy of the base chains (the host's other traffic).
+    pub policy: Policy,
+    /// With [`Policy::Drop`]: TCP ports of the host's own services that stay reachable from
+    /// other sources than clients (for example 22).
+    pub allow_input: Vec<u16>,
+}
+
+/// The default of the base input and forward chains.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum Policy {
+    /// Accept the host's other traffic: clients' traffic is still dropped unless handled. Safe
+    /// on a host that also runs other services or firewalls.
+    #[default]
+    Accept,
+    /// Drop everything not explicitly accepted, on the whole host: for a host or network
+    /// namespace dedicated to the proxy. A drop here overrides accepts of other tables.
+    Drop,
 }
 
 fn port(addrs: &[SocketAddr]) -> Option<u16> {
@@ -168,58 +190,78 @@ pub fn generate(input: &Input<'_>) -> Result<String> {
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let _ = writeln!(out, "  chain input {{");
-    let _ = writeln!(
-        out,
-        "    type filter hook input priority filter; policy accept;"
-    );
-    for f in ["ip", "ip6"] {
-        if !tcp_ports.is_empty() {
-            let _ = writeln!(
-                out,
-                "    {} tcp dport {{ {} }} accept",
-                from(f),
-                list(&tcp_ports)
-            );
-        }
-        if let Some(d) = dns {
-            let _ = writeln!(out, "    {} udp dport {d} accept", from(f));
-        }
-        if interception == Interception::Tproxy {
-            let _ = writeln!(out, "    {} meta mark {TPROXY_MARK:#x} accept", from(f));
-        }
-        let _ = writeln!(out, "    {} drop", from(f));
+    let drop_policy = input.policy == Policy::Drop;
+    // Every client packet goes through a client chain that ends with drop: for clients the
+    // default is always to drop. The base chains' policy only decides the host's other traffic.
+    let _ = writeln!(out, "  chain from_client_input {{");
+    if !tcp_ports.is_empty() {
+        let _ = writeln!(out, "    tcp dport {{ {} }} accept", list(&tcp_ports));
     }
-    if !ifaces.is_empty() && s.dns.range6.is_none() {
-        let _ = writeln!(out, "    iifname @client_ifaces meta nfproto ipv6 drop");
+    if let Some(d) = dns {
+        let _ = writeln!(out, "    udp dport {d} accept");
     }
+    if interception == Interception::Tproxy {
+        let _ = writeln!(out, "    meta mark {TPROXY_MARK:#x} accept");
+    }
+    let _ = writeln!(out, "    drop");
     let _ = writeln!(out, "  }}");
-
-    // Nothing from clients is forwarded: TCP and DNS went to the proxy, the rest is dropped
-    // (other UDP including QUIC, DNS over TLS, other protocols).
-    let _ = writeln!(out, "  chain forward {{");
-    let _ = writeln!(
-        out,
-        "    type filter hook forward priority filter; policy accept;"
-    );
+    let _ = writeln!(out, "  chain from_client_forward {{");
     if dns.is_none() {
         let _ = writeln!(
             out,
             "    # dns.mode = \"off\": DNS is managed elsewhere and passes."
         );
-        for f in ["ip", "ip6"] {
-            let _ = writeln!(
-                out,
-                "    {} meta l4proto {{ udp, tcp }} th dport 53 accept",
-                from(f)
-            );
-        }
+        let _ = writeln!(out, "    meta l4proto {{ udp, tcp }} th dport 53 accept");
+    }
+    // TCP and DNS went to the proxy; the rest (other UDP including QUIC, DNS over TLS, other
+    // protocols) is dropped.
+    let _ = writeln!(out, "    drop");
+    let _ = writeln!(out, "  }}");
+
+    let policy = if drop_policy { "drop" } else { "accept" };
+    let _ = writeln!(out, "  chain input {{");
+    let _ = writeln!(
+        out,
+        "    type filter hook input priority filter; policy {policy};"
+    );
+    if drop_policy {
+        let _ = writeln!(out, "    iif lo accept");
+    }
+    if !ifaces.is_empty() && s.dns.range6.is_none() {
+        let _ = writeln!(out, "    iifname @client_ifaces meta nfproto ipv6 drop");
     }
     for f in ["ip", "ip6"] {
-        let _ = writeln!(out, "    {} drop", from(f));
+        let _ = writeln!(out, "    {} jump from_client_input", from(f));
     }
     if !ifaces.is_empty() {
-        let _ = writeln!(out, "    iifname @client_ifaces drop");
+        let _ = writeln!(out, "    iifname @client_ifaces jump from_client_input");
+    }
+    if drop_policy {
+        let _ = writeln!(out, "    ct state established,related accept");
+        if !input.allow_input.is_empty() {
+            let _ = writeln!(
+                out,
+                "    tcp dport {{ {} }} accept",
+                list(&input.allow_input)
+            );
+        }
+        let _ = writeln!(out, "    meta l4proto {{ icmp, ipv6-icmp }} accept");
+    }
+    let _ = writeln!(out, "  }}");
+
+    let _ = writeln!(out, "  chain forward {{");
+    let _ = writeln!(
+        out,
+        "    type filter hook forward priority filter; policy {policy};"
+    );
+    for f in ["ip", "ip6"] {
+        let _ = writeln!(out, "    {} jump from_client_forward", from(f));
+    }
+    if !ifaces.is_empty() {
+        let _ = writeln!(out, "    iifname @client_ifaces jump from_client_forward");
+    }
+    if drop_policy {
+        let _ = writeln!(out, "    ct state established,related accept");
     }
     let _ = writeln!(out, "  }}");
     let _ = writeln!(out, "}}");
@@ -329,6 +371,8 @@ listen = ["0.0.0.0:5353"]
             settings: &s,
             sources: vec!["10.250.0.0/16".parse().unwrap()],
             interfaces: vec!["tap*".into()],
+            policy: Policy::Accept,
+            allow_input: vec![],
         })
         .unwrap();
         assert!(script.contains("elements = { 10.250.0.0/16 }"));
@@ -336,6 +380,9 @@ listen = ["0.0.0.0:5353"]
         assert!(script.contains("ip saddr @clients4 meta l4proto tcp redirect to :8000"));
         assert!(script.contains("th dport 53 redirect to :5353"));
         assert!(script.contains("tcp dport { 5353, 8000, 8080, 8443 } accept"));
+        assert!(script.contains("ip saddr @clients4 jump from_client_input"));
+        assert!(script.contains("type filter hook input priority filter; policy accept;"));
+        assert!(!script.contains("ct state established"));
         assert!(script.contains("iifname @client_ifaces meta nfproto ipv6 drop"));
         assert!(routes(&s).is_empty());
     }
@@ -353,9 +400,14 @@ interception = "tproxy"
             settings: &s,
             sources: vec!["10.0.0.0/8".parse().unwrap()],
             interfaces: vec![],
+            policy: Policy::Drop,
+            allow_input: vec![22],
         })
         .unwrap();
         assert!(script.contains("tproxy ip to :8000 meta mark set 0x6b61 accept"));
+        assert!(script.contains("type filter hook input priority filter; policy drop;"));
+        assert!(script.contains("iif lo accept"));
+        assert!(script.contains("tcp dport { 22 } accept"));
         // DNS managed elsewhere passes.
         assert!(script.contains("th dport 53 accept"));
         assert!(routes(&s).contains("ip route add local 0.0.0.0/0 dev lo table 27489"));
@@ -364,7 +416,9 @@ interception = "tproxy"
             generate(&Input {
                 settings: &none,
                 sources: vec![],
-                interfaces: vec![]
+                interfaces: vec![],
+                policy: Policy::Accept,
+                allow_input: vec![],
             })
             .is_err()
         );

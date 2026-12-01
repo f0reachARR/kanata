@@ -128,6 +128,13 @@ enum Command {
         /// Check that the generated rules are loaded (needs nft and CAP_NET_ADMIN).
         #[arg(long)]
         check: bool,
+        /// The policy for the host's other traffic: `drop` only on a host or namespace dedicated
+        /// to the proxy (clients' traffic is dropped unless handled either way).
+        #[arg(long, value_enum, default_value = "accept")]
+        policy: kanata::nft::Policy,
+        /// With --policy drop: TCP ports of the host's own services to keep open (for example 22).
+        #[arg(long)]
+        allow_input: Vec<u16>,
     },
 }
 
@@ -230,7 +237,17 @@ fn main() -> Result<()> {
                 interface,
                 routes,
                 check,
-            } => nft_rules(&settings, source, interface, routes, check),
+                policy,
+                allow_input,
+            } => nft_rules(
+                &settings,
+                source,
+                interface,
+                routes,
+                check,
+                policy,
+                allow_input,
+            ),
             Command::Rollback { generation } => cli::post(
                 &client,
                 "/v1/rollback",
@@ -252,6 +269,8 @@ fn nft_rules(
     interfaces: Vec<String>,
     routes: bool,
     check: bool,
+    policy: kanata::nft::Policy,
+    allow_input: Vec<u16>,
 ) -> Result<bool> {
     let settings = Settings::load(path)?;
     if routes {
@@ -271,6 +290,8 @@ fn nft_rules(
         settings: &settings,
         sources,
         interfaces,
+        policy,
+        allow_input,
     })?;
     if !check {
         print!("{script}");
