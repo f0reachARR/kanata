@@ -1,0 +1,156 @@
+//! Prometheus metrics.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+/// Upper bounds of the latency histogram, in seconds.
+const BUCKETS: &[f64] = &[0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0];
+
+#[derive(Default)]
+struct Histogram {
+    counts: Vec<u64>,
+    sum: f64,
+    count: u64,
+}
+
+impl Histogram {
+    fn observe(&mut self, seconds: f64) {
+        if self.counts.is_empty() {
+            self.counts = vec![0; BUCKETS.len()];
+        }
+        for (i, b) in BUCKETS.iter().enumerate() {
+            if seconds <= *b {
+                self.counts[i] += 1;
+            }
+        }
+        self.sum += seconds;
+        self.count += 1;
+    }
+
+    fn render(&self, out: &mut String, name: &str, labels: &str) {
+        let sep = if labels.is_empty() { "" } else { "," };
+        for (i, b) in BUCKETS.iter().enumerate() {
+            let c = self.counts.get(i).copied().unwrap_or(0);
+            let _ = writeln!(out, "{name}_bucket{{{labels}{sep}le=\"{b}\"}} {c}");
+        }
+        let _ = writeln!(
+            out,
+            "{name}_bucket{{{labels}{sep}le=\"+Inf\"}} {}",
+            self.count
+        );
+        let _ = writeln!(out, "{name}_sum{{{labels}}} {}", self.sum);
+        let _ = writeln!(out, "{name}_count{{{labels}}} {}", self.count);
+    }
+}
+
+#[derive(Default)]
+pub struct Metrics {
+    pub generation: AtomicU64,
+    /// (decision, reason) → count.
+    requests: Mutex<BTreeMap<(String, String), u64>>,
+    upstream_latency: Mutex<Histogram>,
+    /// (source, result) → count.
+    secret_fetches: Mutex<BTreeMap<(String, String), u64>>,
+    secret_latency: Mutex<Histogram>,
+    dns_queries: Mutex<BTreeMap<String, u64>>,
+}
+
+impl Metrics {
+    pub fn request(&self, decision: &str, reason: Option<&str>) {
+        *self
+            .requests
+            .lock()
+            .expect("lock")
+            .entry((decision.to_string(), reason.unwrap_or("").to_string()))
+            .or_default() += 1;
+    }
+
+    pub fn upstream(&self, latency: Duration) {
+        self.upstream_latency
+            .lock()
+            .expect("lock")
+            .observe(latency.as_secs_f64());
+    }
+
+    /// `result` is `fetched`, `cached` or `failed`.
+    pub fn secret(&self, source: &str, result: &str, latency: Duration) {
+        *self
+            .secret_fetches
+            .lock()
+            .expect("lock")
+            .entry((source.to_string(), result.to_string()))
+            .or_default() += 1;
+        if result != "cached" {
+            self.secret_latency
+                .lock()
+                .expect("lock")
+                .observe(latency.as_secs_f64());
+        }
+    }
+
+    pub fn dns(&self, result: &str) {
+        *self
+            .dns_queries
+            .lock()
+            .expect("lock")
+            .entry(result.to_string())
+            .or_default() += 1;
+    }
+
+    pub fn render(
+        &self,
+        clients: usize,
+        connections: &std::collections::HashMap<&'static str, usize>,
+    ) -> String {
+        let mut out = String::new();
+        let _ = writeln!(out, "# TYPE kanata_generation gauge");
+        let _ = writeln!(
+            out,
+            "kanata_generation {}",
+            self.generation.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE kanata_clients gauge");
+        let _ = writeln!(out, "kanata_clients {clients}");
+        let _ = writeln!(out, "# TYPE kanata_connections gauge");
+        for kind in ["http", "passthrough", "tunnel", "websocket"] {
+            let _ = writeln!(
+                out,
+                "kanata_connections{{kind=\"{kind}\"}} {}",
+                connections.get(kind).copied().unwrap_or(0)
+            );
+        }
+        let _ = writeln!(out, "# TYPE kanata_requests_total counter");
+        for ((decision, reason), n) in self.requests.lock().expect("lock").iter() {
+            let _ = writeln!(
+                out,
+                "kanata_requests_total{{decision=\"{decision}\",reason=\"{reason}\"}} {n}"
+            );
+        }
+        let _ = writeln!(out, "# TYPE kanata_upstream_seconds histogram");
+        self.upstream_latency
+            .lock()
+            .expect("lock")
+            .render(&mut out, "kanata_upstream_seconds", "");
+        let _ = writeln!(out, "# TYPE kanata_secret_fetches_total counter");
+        for ((source, result), n) in self.secret_fetches.lock().expect("lock").iter() {
+            let _ = writeln!(
+                out,
+                "kanata_secret_fetches_total{{source=\"{source}\",result=\"{result}\"}} {n}"
+            );
+        }
+        let _ = writeln!(out, "# TYPE kanata_secret_fetch_seconds histogram");
+        self.secret_latency.lock().expect("lock").render(
+            &mut out,
+            "kanata_secret_fetch_seconds",
+            "",
+        );
+        let _ = writeln!(out, "# TYPE kanata_dns_queries_total counter");
+        for (result, n) in self.dns_queries.lock().expect("lock").iter() {
+            let _ = writeln!(out, "kanata_dns_queries_total{{result=\"{result}\"}} {n}");
+        }
+        out
+    }
+}

@@ -10,3 +10,37 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+anyhow = "1.0.105"
+arc-swap = "1.9.5"
+async-trait = "0.1.92"
+axum = { version = "0.8.9", features = ["http1", "tokio", "json", "query"] }
+base64 = "0.23.1"
+bytes = "1.12.2"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+futures-util = "0.3.34"
+http = "1.5.0"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.0", features = ["server", "client", "http1", "http2"] }
+hyper-util = { version = "0.1.21", features = ["tokio", "server", "server-auto", "http1", "http2"] }
+ipnet = "2.12.3"
+kanata-policy.workspace = true
+kanata-secrets.workspace = true
+kanata-store.workspace = true
+nix = { version = "0.32.0", features = ["socket", "net", "signal", "user", "hostname"] }
+rand = "0.9"
+rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem", "crypto", "x509-parser"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+time = "0.3.55"
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+toml = "1.2.3"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+webpki-roots = "1.0.12"
+
+[dev-dependencies]
+tempfile = "3.27.0"

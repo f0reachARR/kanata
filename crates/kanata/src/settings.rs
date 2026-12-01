@@ -1,0 +1,405 @@
+//! Proxy-wide settings from the startup file. They cannot be changed through the admin API; a
+//! restart applies them.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use ipnet::IpNet;
+use kanata_policy::DnsMode;
+use kanata_policy::config::DurationStr;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConfigMode {
+    /// Changed through the admin API and kept in the store.
+    #[default]
+    Managed,
+    /// The configuration file is the source of truth; reloaded on change or `SIGHUP`.
+    Static,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Interception {
+    /// No `REDIRECT` or `TPROXY`: clients reach the listeners directly (for example `fake-ip`
+    /// addresses held by the proxy host). Only ports 80 and 443 are known.
+    None,
+    /// `REDIRECT` in the same host or namespace; the original destination is read from the socket.
+    #[default]
+    Redirect,
+    /// `TPROXY`; the local address of the accepted socket is the original destination.
+    Tproxy,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    #[serde(default)]
+    pub mode: ConfigMode,
+    /// The resource configuration (TOML). In `static` mode it is the source of truth; in
+    /// `managed` mode it is committed once when the store is empty.
+    #[serde(default)]
+    pub config_file: Option<PathBuf>,
+    /// Where the store (SQLite) and generated CA live.
+    pub state_dir: PathBuf,
+    /// The name of this proxy in the store (several proxies may share one).
+    #[serde(default)]
+    pub node: Option<String>,
+    /// The profile for sources that match no client. Each source address is its own client.
+    #[serde(default)]
+    pub default_profile: Option<String>,
+    #[serde(default = "default_internal_host")]
+    pub internal_host: String,
+    #[serde(default)]
+    pub internal_host_aliases: Vec<String>,
+    #[serde(default)]
+    pub listen: Listen,
+    #[serde(default)]
+    pub admin: Admin,
+    #[serde(default)]
+    pub dns: Dns,
+    #[serde(default)]
+    pub ca: Ca,
+    #[serde(default)]
+    pub upstream: Upstream,
+    #[serde(default)]
+    pub private: Private,
+    #[serde(default)]
+    pub secrets: SecretAccess,
+    #[serde(default)]
+    pub log: Log,
+    #[serde(default)]
+    pub limits: Limits,
+    /// Internal host names whose requests are forwarded to another server.
+    #[serde(default)]
+    pub forward: Vec<Forward>,
+}
+
+fn default_internal_host() -> String {
+    "proxy.internal".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Listen {
+    /// Plain HTTP (the clients' port 80).
+    #[serde(default)]
+    pub http: Vec<SocketAddr>,
+    /// TLS (the clients' port 443).
+    #[serde(default)]
+    pub https: Vec<SocketAddr>,
+    /// Any port: the original destination port comes from `REDIRECT` or `TPROXY`.
+    #[serde(default)]
+    pub transparent: Vec<SocketAddr>,
+    #[serde(default)]
+    pub interception: Interception,
+    /// Accept PROXY protocol v2 from these addresses (a trusted L4 load balancer).
+    #[serde(default)]
+    pub proxy_protocol_from: Vec<IpNet>,
+}
+
+impl Default for Listen {
+    fn default() -> Self {
+        Self {
+            http: vec!["0.0.0.0:8080".parse().expect("addr")],
+            https: vec!["0.0.0.0:8443".parse().expect("addr")],
+            transparent: vec![],
+            interception: Interception::Redirect,
+            proxy_protocol_from: vec![],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Admin {
+    /// The admin API's Unix socket (mode 600).
+    #[serde(default = "default_admin_socket")]
+    pub socket: PathBuf,
+    /// Health checks and metrics (`/healthz`, `/readyz`, `/metrics`) over plain HTTP.
+    #[serde(default)]
+    pub metrics: Option<SocketAddr>,
+}
+
+fn default_admin_socket() -> PathBuf {
+    "/run/kanata/admin.sock".into()
+}
+
+impl Default for Admin {
+    fn default() -> Self {
+        Self {
+            socket: default_admin_socket(),
+            metrics: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Dns {
+    #[serde(default)]
+    pub mode: DnsMode,
+    #[serde(default)]
+    pub listen: Vec<SocketAddr>,
+    /// The `fake-ip` range for IPv4.
+    #[serde(default = "default_fake_range")]
+    pub range: IpNet,
+    /// The `fake-ip` range for IPv6 (`AAAA` is answered only when set).
+    #[serde(default)]
+    pub range6: Option<IpNet>,
+    #[serde(default = "default_ttl")]
+    pub ttl: u32,
+    /// Assignments per client before old ones are reused.
+    #[serde(default = "default_max_per_client")]
+    pub max_per_client: usize,
+    /// Queries per second per client.
+    #[serde(default = "default_dns_rate")]
+    pub rate_per_client: f64,
+    /// For `resolve`: the upstream resolver.
+    #[serde(default)]
+    pub upstream: Option<SocketAddr>,
+}
+
+fn default_fake_range() -> IpNet {
+    "198.18.0.0/15".parse().expect("range")
+}
+
+fn default_ttl() -> u32 {
+    60
+}
+
+fn default_max_per_client() -> usize {
+    4096
+}
+
+fn default_dns_rate() -> f64 {
+    100.0
+}
+
+impl Default for Dns {
+    fn default() -> Self {
+        Self {
+            mode: DnsMode::Off,
+            listen: vec![],
+            range: default_fake_range(),
+            range6: None,
+            ttl: default_ttl(),
+            max_per_client: default_max_per_client(),
+            rate_per_client: default_dns_rate(),
+            upstream: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ca {
+    /// The CA certificate and key (PEM). Generated in the state directory when omitted.
+    #[serde(default)]
+    pub cert: Option<PathBuf>,
+    #[serde(default)]
+    pub key: Option<PathBuf>,
+    /// Other CA certificates still published by `/ca.pem` (while moving to a new CA).
+    #[serde(default)]
+    pub publish: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Upstream {
+    /// An HTTP proxy to reach upstreams through (`http://host:port`). Names are still resolved
+    /// and checked by kanata, and the proxy is asked to connect to the checked address.
+    #[serde(default)]
+    pub proxy: Option<String>,
+    /// Extra CA certificates (PEM files) trusted for upstream TLS.
+    #[serde(default)]
+    pub ca: Vec<PathBuf>,
+    /// Connect to another address for a host and port, like curl's `--connect-to`
+    /// (`"example.com:443=127.0.0.1:8443"`). For development and tests; the address is still
+    /// checked.
+    #[serde(default)]
+    pub connect_to: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Private {
+    /// Internal ranges that may be reached anyway (loopback, link-local and the proxy's own
+    /// addresses are only reachable when listed here, and then only for `allow_private` rules).
+    #[serde(default)]
+    pub allow: Vec<IpNet>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretAccess {
+    /// Path prefixes `file` sources may read.
+    #[serde(default)]
+    pub file_refs: Vec<String>,
+    /// Environment variable prefixes `env` sources may read.
+    #[serde(default)]
+    pub env_refs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Log {
+    /// The request log (JSON Lines). Reopened on `SIGHUP`. Standard output when omitted.
+    #[serde(default)]
+    pub file: Option<PathBuf>,
+    /// The audit log (admin changes, secret fetches). Standard output when omitted.
+    #[serde(default)]
+    pub audit: Option<PathBuf>,
+    /// Recent records kept in memory per client for `GET /v1/logs`.
+    #[serde(default = "default_memory")]
+    pub memory: usize,
+}
+
+fn default_memory() -> usize {
+    1000
+}
+
+impl Default for Log {
+    fn default() -> Self {
+        Self {
+            file: None,
+            audit: None,
+            memory: default_memory(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    /// Bodies up to this size are read and inspected.
+    #[serde(default = "default_body_limit")]
+    pub body_scan: usize,
+    /// How long the first bytes of a connection may take.
+    #[serde(default = "default_handshake")]
+    pub handshake_timeout: DurationStr,
+    /// Connecting to an upstream.
+    #[serde(default = "default_connect")]
+    pub connect_timeout: DurationStr,
+}
+
+fn default_body_limit() -> usize {
+    1 << 20
+}
+
+fn default_handshake() -> DurationStr {
+    DurationStr(std::time::Duration::from_secs(10))
+}
+
+fn default_connect() -> DurationStr {
+    DurationStr(std::time::Duration::from_secs(10))
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            body_scan: default_body_limit(),
+            handshake_timeout: default_handshake(),
+            connect_timeout: default_connect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Forward {
+    /// The internal host name (`ask.chloe.internal`).
+    pub host: String,
+    /// `unix:<path>` or `http://<host>:<port>`.
+    pub to: String,
+}
+
+impl Settings {
+    pub fn load(path: &Path) -> Result<Self> {
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let settings: Self =
+            toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+        settings.check()?;
+        Ok(settings)
+    }
+
+    fn check(&self) -> Result<()> {
+        if self.mode == ConfigMode::Static && self.config_file.is_none() {
+            anyhow::bail!("mode = \"static\" needs config_file");
+        }
+        for f in &self.forward {
+            if !(f.to.starts_with("unix:") || f.to.starts_with("http://")) {
+                anyhow::bail!("forward.to must be unix:<path> or http://<host>:<port>");
+            }
+        }
+        if self.dns.mode == DnsMode::FakeIp && self.dns.listen.is_empty() {
+            anyhow::bail!("dns.mode = \"fake-ip\" needs dns.listen");
+        }
+        Ok(())
+    }
+
+    /// Whether `host` (normalized) is one of the proxy's own names.
+    pub fn is_internal_host(&self, host: &str) -> bool {
+        host == self.internal_host || self.internal_host_aliases.iter().any(|a| a == host)
+    }
+
+    /// The settings validation needs.
+    pub fn policy_settings(&self) -> kanata_policy::Settings {
+        kanata_policy::Settings {
+            dns_mode: self.dns.mode,
+            interception: self.listen.interception != Interception::None,
+            default_profile: self.default_profile.clone(),
+            file_refs: self.secrets.file_refs.clone(),
+            env_refs: self.secrets.env_refs.clone(),
+        }
+    }
+
+    pub fn store_path(&self) -> PathBuf {
+        self.state_dir.join("kanata.db")
+    }
+
+    pub fn node_name(&self) -> String {
+        self.node.clone().unwrap_or_else(|| {
+            nix::unistd::gethostname()
+                .ok()
+                .and_then(|h| h.into_string().ok())
+                .unwrap_or_else(|| "kanata".into())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_settings() {
+        let s: Settings = toml::from_str(
+            r#"
+state_dir = "/var/lib/kanata"
+mode = "static"
+config_file = "/etc/kanata/config.toml"
+internal_host_aliases = ["ca.chloe.internal"]
+[listen]
+http = ["0.0.0.0:80"]
+https = ["0.0.0.0:443"]
+interception = "none"
+[dns]
+mode = "fake-ip"
+listen = ["0.0.0.0:53"]
+[[forward]]
+host = "ask.chloe.internal"
+to = "unix:/run/chloe/ask.sock"
+"#,
+        )
+        .unwrap();
+        s.check().unwrap();
+        assert!(s.is_internal_host("proxy.internal"));
+        assert!(s.is_internal_host("ca.chloe.internal"));
+        assert!(!s.policy_settings().interception);
+        assert!(toml::from_str::<Settings>("state_dir = \"/x\"\nfoo = 1").is_err());
+    }
+}
