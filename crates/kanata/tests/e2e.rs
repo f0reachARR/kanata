@@ -551,3 +551,58 @@ async fn times_out_slow_peers() {
     let reply = send(env.http(), None, "127.0.0.1", "GET", "/slow", &[], "").await;
     assert_eq!(reply.status, 504);
 }
+
+/// Forwarded internal requests carry the client's name, never one the client wrote.
+#[tokio::test]
+async fn forwards_internal_hosts_with_the_client_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = start_upstream(dir.path()).await;
+    let config = dir.path().join("config.toml");
+    std::fs::write(&config, CONFIG).unwrap();
+    // SAFETY of the test: the variable is only read by the proxy in this process.
+    unsafe { std::env::set_var("KANATA_TEST_KEY", REAL) };
+    let settings: Settings = toml::from_str(&format!(
+        r#"
+state_dir = "{dir}/state"
+mode = "static"
+config_file = "{config}"
+[listen]
+http = ["127.0.0.1:0"]
+https = []
+interception = "none"
+[admin]
+socket = "{dir}/admin.sock"
+[secrets]
+env_refs = ["KANATA_TEST_"]
+[[forward]]
+host = "ask.internal"
+to = "http://{plain}"
+[log]
+file = "{dir}/requests.jsonl"
+audit = "{dir}/audit.jsonl"
+"#,
+        dir = dir.path().display(),
+        config = config.display(),
+        plain = upstream.plain,
+    ))
+    .unwrap();
+    let running = server::start(settings).await.unwrap();
+    let reply = send(
+        running.http[0],
+        None,
+        "ask.internal",
+        "GET",
+        "/v1/asks",
+        &[("x-proxy-client", "admin"), ("x_proxy_client", "admin")],
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    assert_eq!(reply.body["headers"]["x-proxy-client"], "me");
+    assert!(
+        reply.body["headers"].get("x_proxy_client").is_none(),
+        "{:?}",
+        reply.body
+    );
+    assert_eq!(reply.body["headers"]["host"], "ask.internal");
+}

@@ -123,7 +123,21 @@ pub async fn forward(
         return unknown();
     };
     let (mut parts, incoming) = req.into_parts();
-    parts.headers.remove(CLIENT_HEADER);
+    // Remove anything the target might read as the client header (servers that turn `_` into
+    // `-` or ignore case would otherwise see the client's own value).
+    let spoofed: Vec<http::HeaderName> = parts
+        .headers
+        .keys()
+        .filter(|n| n.as_str().replace('_', "-") == CLIENT_HEADER)
+        .cloned()
+        .collect();
+    for name in spoofed {
+        parts.headers.remove(name);
+    }
+    // HTTP/2 requests carry no Host header; HTTP/1.1 targets need one.
+    if let Ok(v) = HeaderValue::from_str(&target.host) {
+        parts.headers.insert(http::header::HOST, v);
+    }
     if let Ok(v) = HeaderValue::from_str(&client) {
         parts.headers.insert(CLIENT_HEADER, v);
     }
