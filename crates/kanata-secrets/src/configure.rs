@@ -13,6 +13,9 @@ use crate::{EnvProvider, FileProvider, Provider, Secrets, SourceSettings};
 pub struct BuildContext {
     /// The base directory for relative `file` references.
     pub file_base: Option<std::path::PathBuf>,
+    /// Directories `file` sources and token files may read (checked again after resolving
+    /// symbolic links). Empty means no limit (tests).
+    pub file_refs: Vec<std::path::PathBuf>,
 }
 
 /// The settings of a source from its configuration.
@@ -34,6 +37,7 @@ pub async fn build(source: &SecretSource, ctx: &BuildContext) -> Result<Arc<dyn 
         SourceType::Env => Ok(Arc::new(EnvProvider)),
         SourceType::File => Ok(Arc::new(FileProvider {
             base: ctx.file_base.clone(),
+            allowed: ctx.file_refs.clone(),
         })),
         SourceType::AwsSsm => {
             let config =
@@ -70,7 +74,10 @@ pub async fn build(source: &SecretSource, ctx: &BuildContext) -> Result<Arc<dyn 
             let token = match (&source.token_env, &source.token_file) {
                 (Some(var), _) => std::env::var(var)
                     .map_err(|_| format!("the environment variable {var} is not set"))?,
-                (None, Some(file)) => std::fs::read_to_string(file)
+                (None, Some(file)) => crate::builtin::read_within(&ctx.file_refs, file.as_ref())
+                    .and_then(|b| {
+                        String::from_utf8(b).map_err(|_| "the token file is not text".into())
+                    })
                     .map_err(|e| format!("read {file}: {e}"))?
                     .trim()
                     .to_string(),

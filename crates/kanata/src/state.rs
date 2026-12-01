@@ -100,7 +100,10 @@ impl App {
     ) -> Arc<Self> {
         let policy_settings = settings.policy_settings();
         let node = settings.node_name();
-        let build_ctx = BuildContext::default();
+        let build_ctx = BuildContext {
+            file_base: None,
+            file_refs: settings.secrets.file_refs.iter().map(Into::into).collect(),
+        };
         let mut tls_server = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))

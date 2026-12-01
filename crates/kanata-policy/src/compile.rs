@@ -526,11 +526,7 @@ fn validate_resources(config: &Config, settings: &Settings, report: &mut Report)
                     );
                 }
                 if let Some(file) = &source.token_file
-                    && (file.contains("..")
-                        || !settings
-                            .file_refs
-                            .iter()
-                            .any(|p| file.starts_with(p.as_str())))
+                    && !file_allowed(&settings.file_refs, file)
                 {
                     refuse(
                         format!("file {file:?} is outside the paths the proxy settings allow"),
@@ -585,9 +581,7 @@ fn validate_resources(config: &Config, settings: &Settings, report: &mut Report)
                 .any(|p| secret.reference.starts_with(p.as_str()))
         };
         match source.kind {
-            SourceType::File
-                if !allowed(&settings.file_refs) || secret.reference.contains("..") =>
-            {
+            SourceType::File if !file_allowed(&settings.file_refs, &secret.reference) => {
                 report.error(
                     Issue::new(
                         "ref-not-allowed",
@@ -711,6 +705,18 @@ fn connect_url_ok(url: &str) -> bool {
         || host
             .parse::<IpAddr>()
             .is_ok_and(|ip| canonical_ip(ip).is_loopback())
+}
+
+/// Whether a file path is inside one of the allowed directories: an absolute path, compared by
+/// whole path components (`/etc/kanata` does not allow `/etc/kanata-other`), without `..`.
+/// Symbolic links are checked again when the file is read.
+pub fn file_allowed(prefixes: &[String], path: &str) -> bool {
+    let path = std::path::Path::new(path);
+    path.is_absolute()
+        && !path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        && prefixes.iter().any(|p| path.starts_with(p))
 }
 
 fn invalid_name(res: &str, name: &str) -> Issue {
@@ -1795,6 +1801,16 @@ token_env = "KANATA_OP_TOKEN"
         assert!(connect_url_ok("http://[::1]:8080"));
         assert!(!connect_url_ok("http://localhost@evil.example"));
         assert!(!connect_url_ok("ftp://localhost"));
+    }
+
+    #[test]
+    fn file_refs_are_whole_directories() {
+        let prefixes = vec!["/etc/kanata".to_string(), "/run/secrets/".to_string()];
+        assert!(file_allowed(&prefixes, "/etc/kanata/key"));
+        assert!(file_allowed(&prefixes, "/run/secrets/a/b"));
+        assert!(!file_allowed(&prefixes, "/etc/kanata-other/key"));
+        assert!(!file_allowed(&prefixes, "/etc/kanata/../shadow"));
+        assert!(!file_allowed(&prefixes, "etc/kanata/key"));
     }
 
     #[test]

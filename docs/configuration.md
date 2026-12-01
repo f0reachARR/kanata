@@ -59,7 +59,7 @@ rate_per_client = 100.0     # queries per second
 allow = []
 
 [secrets]
-file_refs = ["/etc/kanata/secrets/"]   # what `file` sources may read
+file_refs = ["/etc/kanata/secrets/"]   # directories `file` sources and token files may read (symbolic links are resolved)
 env_refs = ["KANATA_SECRET_"]          # what `env` sources may read
 
 [log]
