@@ -25,7 +25,7 @@ async fn echo(
     mut req: Request<Incoming>,
 ) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
     // An upgrade echoes raw bytes back.
-    if req.headers().contains_key("upgrade") {
+    if let Some(proto) = req.headers().get("upgrade").cloned() {
         let upgrade = hyper::upgrade::on(&mut req);
         tokio::spawn(async move {
             if let Ok(io) = upgrade.await {
@@ -37,7 +37,7 @@ async fn echo(
         return Ok(Response::builder()
             .status(101)
             .header("connection", "upgrade")
-            .header("upgrade", "echo")
+            .header("upgrade", proto)
             .body(Full::new(Bytes::new()))
             .unwrap());
     }

@@ -361,7 +361,7 @@ async fn relays_upgrades_until_the_rules_change() {
     let env = start().await;
     let mut conn = tokio::net::TcpStream::connect(env.http()).await.unwrap();
     conn.write_all(
-        b"GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: upgrade\r\nUpgrade: echo\r\n\r\n",
+        b"GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n",
     )
     .await
     .unwrap();
@@ -447,4 +447,26 @@ async fn streams_bodies_over_the_limit() {
     }
     let log = std::fs::read_to_string(env.dir.path().join("requests.jsonl")).unwrap();
     assert!(log.contains("\"path\":\"/upload\""));
+}
+
+/// Upgrades other than WebSocket are not forwarded: the request is handled as plain HTTP.
+#[tokio::test]
+async fn refuses_other_upgrades() {
+    let env = start().await;
+    let reply = common::send(
+        env.http(),
+        None,
+        "127.0.0.1",
+        "GET",
+        "/x",
+        &[("connection", "upgrade"), ("upgrade", "h2c")],
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    assert!(
+        reply.body["headers"].get("upgrade").is_none(),
+        "{:?}",
+        reply.body
+    );
 }

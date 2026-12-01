@@ -150,7 +150,9 @@ pub async fn handle(ctx: Arc<ConnCtx>, mut req: Request<Incoming>) -> Response<B
     }
 
     // The body is read up to the limit when it has to be inspected.
-    let upgrade = req.headers().contains_key(http::header::UPGRADE);
+    // Only WebSocket may take a connection over. Other upgrades (h2c, ...) would carry the
+    // following requests past the rules, so their headers are not forwarded.
+    let upgrade = req.method() == http::Method::GET && is_websocket(req.headers());
     let downstream_upgrade = upgrade.then(|| hyper::upgrade::on(&mut req));
     let (parts, incoming) = req.into_parts();
     let (read, passthrough) = if effective.needs_body() {
@@ -375,6 +377,10 @@ pub async fn handle(ctx: Arc<ConnCtx>, mut req: Request<Incoming>) -> Response<B
     app.metrics
         .request(&record.decision, record.reason.as_deref());
 
+    if status == 101 && !(downstream_upgrade.is_some() && is_websocket(response.headers())) {
+        record.error = Some("the upstream switched to a protocol that is not allowed".into());
+        return error_response(&ctx, record, 502, "upstream switched protocols", started);
+    }
     // An upgrade (WebSocket): relay both sides once the upstream agreed.
     if status == 101
         && let Some(downstream) = downstream_upgrade
@@ -588,6 +594,17 @@ fn error_response(
     ctx.app.metrics.request(&record.decision, Some("error"));
     ctx.app.logger.request(record);
     body::json(status, &serde_json::json!({ "error": message }))
+}
+
+/// Whether the `upgrade` header asks for WebSocket (and nothing else).
+fn is_websocket(headers: &http::HeaderMap) -> bool {
+    let mut values = headers.get_all(http::header::UPGRADE).iter();
+    match (values.next(), values.next()) {
+        (Some(v), None) => v
+            .to_str()
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("websocket")),
+        _ => false,
+    }
 }
 
 /// Used by the internal host handlers.
