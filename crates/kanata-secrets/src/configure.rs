@@ -35,10 +35,56 @@ pub async fn build(source: &SecretSource, ctx: &BuildContext) -> Result<Arc<dyn 
         SourceType::File => Ok(Arc::new(FileProvider {
             base: ctx.file_base.clone(),
         })),
-        other => Err(format!(
-            "{} sources are not supported by this build",
-            other.as_str()
-        )),
+        SourceType::AwsSsm => {
+            let config =
+                crate::aws::sdk_config(source.region.as_deref(), source.assume_role.as_deref())
+                    .await;
+            Ok(Arc::new(crate::aws::SsmProvider::new(&config)))
+        }
+        SourceType::AwsSecretsmanager => {
+            let config =
+                crate::aws::sdk_config(source.region.as_deref(), source.assume_role.as_deref())
+                    .await;
+            Ok(Arc::new(crate::aws::SecretsManagerProvider::new(&config)))
+        }
+        SourceType::Grpc => {
+            let endpoint = source
+                .endpoint
+                .as_deref()
+                .ok_or("a grpc source needs endpoint")?;
+            let tls = crate::grpc::TlsFiles {
+                ca: source.ca.as_ref().map(Into::into),
+                cert: source.cert.as_ref().map(Into::into),
+                key: source.key.as_ref().map(Into::into),
+            };
+            let timeout = settings(source).timeout;
+            Ok(Arc::new(crate::grpc::GrpcProvider::new(
+                endpoint, &tls, timeout,
+            )?))
+        }
+        SourceType::OnePasswordConnect => {
+            let url = source
+                .url
+                .as_deref()
+                .ok_or("a 1password-connect source needs url")?;
+            let token = match (&source.token_env, &source.token_file) {
+                (Some(var), _) => std::env::var(var)
+                    .map_err(|_| format!("the environment variable {var} is not set"))?,
+                (None, Some(file)) => std::fs::read_to_string(file)
+                    .map_err(|e| format!("read {file}: {e}"))?
+                    .trim()
+                    .to_string(),
+                (None, None) => {
+                    return Err("a 1password-connect source needs token_env or token_file".into());
+                }
+            };
+            let ca = source.ca.as_ref().map(std::path::PathBuf::from);
+            Ok(Arc::new(crate::onepassword::OnePasswordProvider::new(
+                url,
+                token,
+                ca.as_deref(),
+            )?))
+        }
     }
 }
 
@@ -80,5 +126,50 @@ impl Configurator {
             current.remove(name);
         }
         errors
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every source type of the configuration can be built.
+    #[tokio::test]
+    async fn builds_every_source_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("token");
+        std::fs::write(&token, "t\n").unwrap();
+        let config = kanata_policy::Config::from_toml(&format!(
+            r#"
+api_version = "v1"
+[secret_sources.ssm]
+type = "aws-ssm"
+region = "ap-northeast-1"
+[secret_sources.sm]
+type = "aws-secretsmanager"
+region = "ap-northeast-1"
+[secret_sources.broker]
+type = "grpc"
+endpoint = "unix:/nonexistent.sock"
+[secret_sources.op]
+type = "1password-connect"
+url = "http://127.0.0.1:1"
+token_file = "{}"
+[secret_sources.file]
+type = "file"
+[secret_sources.env]
+type = "env"
+"#,
+            token.display()
+        ))
+        .unwrap();
+        let secrets = Secrets::default();
+        let errors = Configurator::default()
+            .apply(&secrets, &config.secret_sources, &BuildContext::default())
+            .await;
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut names = secrets.source_names();
+        names.sort();
+        assert_eq!(names, ["broker", "env", "file", "op", "sm", "ssm"]);
     }
 }
