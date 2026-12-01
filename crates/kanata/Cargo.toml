@@ -27,7 +27,7 @@ ipnet = "2.12.3"
 kanata-policy.workspace = true
 kanata-secrets.workspace = true
 kanata-store.workspace = true
-nix = { version = "0.32.0", features = ["socket", "net", "signal", "user", "hostname"] }
+nix = { version = "0.32.0", features = ["socket", "net", "signal", "user", "hostname", "fs"] }
 rand = "0.9"
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem", "crypto", "x509-parser"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }

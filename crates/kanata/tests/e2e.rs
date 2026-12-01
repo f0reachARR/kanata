@@ -335,3 +335,21 @@ async fn serves_internal_endpoints_and_metrics() {
     let reply = send(metrics, None, "x", "GET", "/metrics", &[], "").await;
     assert!(reply.body.as_str().unwrap().contains("kanata_generation"));
 }
+
+/// An absolute-form request line decides the host; a different Host header is not forwarded.
+#[tokio::test]
+async fn host_follows_the_decided_name() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let env = start().await;
+    let mut conn = tokio::net::TcpStream::connect(env.http()).await.unwrap();
+    conn.write_all(
+        b"GET http://127.0.0.1/x HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut out = String::new();
+    conn.read_to_string(&mut out).await.unwrap();
+    assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+    assert!(out.contains("\"host\":\"127.0.0.1\""), "{out}");
+    assert!(!out.contains("evil.example"), "{out}");
+}

@@ -267,7 +267,6 @@ pub async fn handle(ctx: Arc<ConnCtx>, mut req: Request<Incoming>) -> Response<B
     let mut builder = Request::builder()
         .method(parts.method.clone())
         .uri(path_and_query.as_str());
-    let mut has_host = false;
     for (name, value) in &headers {
         let lower = name.as_str();
         if HOP_BY_HOP.contains(&lower)
@@ -278,7 +277,11 @@ pub async fn handle(ctx: Arc<ConnCtx>, mut req: Request<Incoming>) -> Response<B
         if lower == "content-length" && body_bytes.is_some() {
             continue;
         }
-        has_host |= lower == "host";
+        // The Host sent upstream is always the name that was decided on (an absolute-form request
+        // line could otherwise name one host while Host routes to another behind the same CDN).
+        if lower == "host" {
+            continue;
+        }
         let (Ok(n), Ok(v)) = (
             HeaderName::from_bytes(name.as_bytes()),
             HeaderValue::from_bytes(value),
@@ -287,9 +290,7 @@ pub async fn handle(ctx: Arc<ConnCtx>, mut req: Request<Incoming>) -> Response<B
         };
         builder = builder.header(n, v);
     }
-    if !has_host {
-        builder = builder.header(http::header::HOST, host_raw.as_str());
-    }
+    builder = builder.header(http::header::HOST, host_raw.as_str());
     let upstream_body = match (body_bytes, read, passthrough) {
         (Some(changed), _, _) => {
             builder = builder.header(http::header::CONTENT_LENGTH, changed.len());
