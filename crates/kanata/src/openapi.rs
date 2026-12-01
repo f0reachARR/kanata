@@ -142,13 +142,19 @@ pub fn document() -> Value {
             "responses": { "200": ok("OpenAPI 3.1.", object("An OpenAPI document")) },
         }}),
     );
+    // `GET /v1/secrets` is the secrets' state; the secret resources are in `/v1/config` and
+    // `/v1/secrets/{name}`.
+    let listed_kinds = json!({
+        "type": "string",
+        "enum": ["secret_sources", "rulesets", "profiles", "clients"],
+    });
     path(
         "/v1/{kind}",
         json!({
-            "parameters": [param("kind", "path", "The resource kind.", kinds.clone())],
+            "parameters": [param("kind", "path", "The resource kind (`secrets` is listed by `GET /v1/config`).", listed_kinds)],
             "get": {
                 "summary": "All resources of a kind",
-                "description": "An object by name, or an array for `clients`.",
+                "description": "An object by name, or an array for `clients`. `GET /v1/secrets` returns the secrets' state instead.",
                 "responses": {
                     "200": ok("The resources.", json!({})),
                     "404": error("No such kind."),

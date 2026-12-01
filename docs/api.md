@@ -35,7 +35,7 @@ applying. In `static` mode changes are refused with 409 (dry runs still work).
 | --- | --- |
 | `GET /v1/config` | The whole configuration |
 | `PUT /v1/config` | Replace it |
-| `GET /v1/{kind}` | `secret_sources`, `secrets`, `rulesets`, `profiles` or `clients` |
+| `GET /v1/{kind}` | `secret_sources`, `rulesets`, `profiles` or `clients` (`GET /v1/secrets` is the secrets' state; the secret resources are in `GET /v1/config`) |
 | `GET`, `PUT`, `DELETE /v1/{kind}/{name}` | One resource |
 | `GET /v1/history?limit=` | Past generations (who, when, what) |
 | `GET /v1/history/{generation}` | A past configuration, while kept (the last 50) |

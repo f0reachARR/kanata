@@ -165,12 +165,11 @@
           "name": "kind",
           "in": "path",
           "required": true,
-          "description": "The resource kind.",
+          "description": "The resource kind (`secrets` is listed by `GET /v1/config`).",
           "schema": {
             "type": "string",
             "enum": [
               "secret_sources",
-              "secrets",
               "rulesets",
               "profiles",
               "clients"
@@ -180,7 +179,7 @@
       ],
       "get": {
         "summary": "All resources of a kind",
-        "description": "An object by name, or an array for `clients`.",
+        "description": "An object by name, or an array for `clients`. `GET /v1/secrets` returns the secrets' state instead.",
         "responses": {
           "200": {
             "content": {
