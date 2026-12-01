@@ -1,6 +1,7 @@
 //! The layer around providers: caching, expiry, coalescing, deadlines, limits and status.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
@@ -93,8 +94,10 @@ struct Source {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum CacheKey {
-    /// Built-in sources: the value depends on the reference only.
+    /// Built-in sources: the value depends on the reference only. The secret's name is part of
+    /// the key so that dropping one secret never misses an entry fetched under another name.
     Secret {
+        secret: String,
         source: String,
         reference: String,
         field: Option<String>,
@@ -142,6 +145,9 @@ struct Inner {
     status: Mutex<HashMap<String, SecretStatus>>,
     last_refresh: Mutex<HashMap<String, Instant>>,
     buckets: Mutex<HashMap<String, Bucket>>,
+    /// Bumped whenever cached values are dropped: a fetch that started before stores nothing,
+    /// so that a value from before the drop does not come back.
+    epoch: AtomicU64,
     limits: Limits,
 }
 
@@ -185,6 +191,7 @@ impl Secrets {
                 status: Mutex::default(),
                 last_refresh: Mutex::default(),
                 buckets: Mutex::default(),
+                epoch: AtomicU64::new(0),
                 limits,
             }),
         }
@@ -216,6 +223,7 @@ impl Secrets {
     }
 
     fn drop_source(&self, name: &str) {
+        self.inner.epoch.fetch_add(1, Ordering::AcqRel);
         self.inner
             .cache
             .lock()
@@ -234,6 +242,7 @@ impl Secrets {
 
     /// Drops the cached values of a secret (`POST /v1/secrets/{name}/refresh`).
     pub fn refresh(&self, secret: &str) {
+        self.inner.epoch.fetch_add(1, Ordering::AcqRel);
         self.inner
             .cache
             .lock()
@@ -259,6 +268,7 @@ impl Secrets {
             }
             last.insert(secret.to_string(), now);
         }
+        self.inner.epoch.fetch_add(1, Ordering::AcqRel);
         self.inner
             .cache
             .lock()
@@ -269,6 +279,7 @@ impl Secrets {
 
     /// Drops what was cached for a client (its definition changed or it was removed).
     pub fn drop_client(&self, client: &str) {
+        self.inner.epoch.fetch_add(1, Ordering::AcqRel);
         self.inner
             .cache
             .lock()
@@ -320,6 +331,7 @@ impl Inner {
             }
         } else {
             CacheKey::Secret {
+                secret: request.secret.clone(),
                 source: source_name.to_string(),
                 reference: request.reference.clone(),
                 field: request.field.clone(),
@@ -401,15 +413,19 @@ impl Inner {
             .entry(key.clone())
             .or_default()
             .clone();
-        let result = cell
+        // Removes the entry when the fetch is done, and also when every caller went away
+        // before it finished (the entry would otherwise stay forever).
+        // The guard holds the only reference of this caller.
+        let flight = FlightGuard {
+            inner: self,
+            key,
+            cell,
+        };
+        flight
+            .cell
             .get_or_init(|| self.fetch_and_store(source, key, request))
             .await
-            .clone();
-        let mut inflight = self.inflight.lock().expect("lock");
-        if inflight.get(key).is_some_and(|c| Arc::ptr_eq(c, &cell)) {
-            inflight.remove(key);
-        }
-        result
+            .clone()
     }
 
     async fn fetch_and_store(
@@ -419,6 +435,7 @@ impl Inner {
         request: &ResolveRequest,
     ) -> Result<Cached, FetchError> {
         let settings = &source.settings;
+        let epoch = self.epoch.load(Ordering::Acquire);
         let answer = tokio::time::timeout(settings.timeout, source.provider.resolve(request))
             .await
             .unwrap_or(Err(FetchError::Timeout));
@@ -480,7 +497,7 @@ impl Inner {
                 s.cached_until = (!ttl.is_zero()).then(|| to_system(now + ttl));
             }
         }
-        if !ttl.is_zero() {
+        if !ttl.is_zero() && self.epoch.load(Ordering::Acquire) == epoch {
             let client = matches!(key, CacheKey::Request { .. }).then(|| request.client.clone());
             let mut cache = self.cache.lock().expect("lock");
             if let Some(client) = &client {
@@ -559,6 +576,27 @@ impl Inner {
         // Called by `Admission` on drop.
         if let Some(b) = self.buckets.lock().expect("lock").get_mut(client) {
             b.running = b.running.saturating_sub(1);
+        }
+    }
+}
+
+/// Removes an in-flight entry when its last waiter is done.
+struct FlightGuard<'a> {
+    inner: &'a Inner,
+    key: &'a CacheKey,
+    cell: Arc<Flight>,
+}
+
+impl Drop for FlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut inflight = self.inner.inflight.lock().expect("lock");
+        // The map and this guard hold the cell; more holders are other waiters still running.
+        if inflight
+            .get(self.key)
+            .is_some_and(|c| Arc::ptr_eq(c, &self.cell))
+            && (self.cell.initialized() || Arc::strong_count(&self.cell) <= 2)
+        {
+            inflight.remove(self.key);
         }
     }
 }
@@ -825,6 +863,55 @@ mod tests {
         let fast = Fake::new(true);
         s.set_source("src", fast, SourceSettings::default());
         assert!(s.get("src", &req("k")).await.is_ok());
+    }
+
+    /// Dropping one name of a shared reference drops what was fetched under it.
+    #[tokio::test(start_paused = true)]
+    async fn refresh_drops_aliases() {
+        let fake = Fake::new(false);
+        let s = secrets(&fake, SourceSettings::default());
+        let mut a = req("k");
+        a.secret = "a".into();
+        let mut b = req("k");
+        b.secret = "b".into();
+        s.get("src", &a).await.unwrap();
+        s.get("src", &b).await.unwrap();
+        s.refresh("b");
+        assert!(!s.get("src", &b).await.unwrap().from_cache);
+        assert!(s.get("src", &a).await.unwrap().from_cache);
+    }
+
+    /// A fetch in flight while the value is dropped does not store the old value.
+    #[tokio::test(start_paused = true)]
+    async fn refresh_during_a_fetch_is_not_undone() {
+        let fake = Arc::new(Fake {
+            delay: Duration::from_secs(1),
+            ..Arc::into_inner(Fake::new(false)).unwrap()
+        });
+        let s = secrets(&fake, SourceSettings::default());
+        let r = req("k");
+        let (first, _) = tokio::join!(s.get("src", &r), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            s.refresh("s-k");
+        });
+        assert_eq!(value(&first.unwrap()), "v0");
+        assert!(!s.get("src", &r).await.unwrap().from_cache);
+    }
+
+    /// Fetches whose callers all went away leave nothing behind.
+    #[tokio::test(start_paused = true)]
+    async fn abandoned_fetches_are_forgotten() {
+        let fake = Arc::new(Fake {
+            delay: Duration::from_secs(60),
+            ..Arc::into_inner(Fake::new(true)).unwrap()
+        });
+        let s = secrets(&fake, SourceSettings::default());
+        for i in 0..5 {
+            let mut r = req("k");
+            r.keys.insert("i".into(), i.to_string());
+            let _ = tokio::time::timeout(Duration::from_millis(10), s.get("src", &r)).await;
+        }
+        assert!(s.inner.inflight.lock().unwrap().is_empty());
     }
 
     #[tokio::test(start_paused = true)]
