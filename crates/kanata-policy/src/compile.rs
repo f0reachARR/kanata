@@ -507,6 +507,47 @@ fn validate_resources(config: &Config, settings: &Settings, report: &mut Report)
                     source.token_env.is_some() || source.token_file.is_some(),
                     report,
                 );
+                // The token is sent to `url`: it may only come from what the settings let
+                // configuration writers read, and only go over TLS (or to this host).
+                let refuse = |message: String, report: &mut Report| {
+                    report.error(Issue::new("ref-not-allowed", message).resource(&res));
+                };
+                if let Some(var) = &source.token_env
+                    && !settings
+                        .env_refs
+                        .iter()
+                        .any(|p| var.starts_with(p.as_str()))
+                {
+                    refuse(
+                        format!(
+                            "environment variable {var:?} is outside what the proxy settings allow"
+                        ),
+                        report,
+                    );
+                }
+                if let Some(file) = &source.token_file
+                    && (file.contains("..")
+                        || !settings
+                            .file_refs
+                            .iter()
+                            .any(|p| file.starts_with(p.as_str())))
+                {
+                    refuse(
+                        format!("file {file:?} is outside the paths the proxy settings allow"),
+                        report,
+                    );
+                }
+                if let Some(url) = &source.url
+                    && !connect_url_ok(url)
+                {
+                    report.error(
+                        Issue::new(
+                            "invalid-endpoint",
+                            "the url must be https://, or http:// to localhost",
+                        )
+                        .resource(&res),
+                    );
+                }
             }
             _ => {}
         }
@@ -648,6 +689,28 @@ fn validate_resources(config: &Config, settings: &Settings, report: &mut Report)
             );
         }
     }
+}
+
+/// A Connect URL: HTTPS, or plain HTTP to the proxy host itself (a sidecar).
+fn connect_url_ok(url: &str) -> bool {
+    if url.starts_with("https://") {
+        return true;
+    }
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.contains('@') {
+        return false;
+    }
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => authority.rsplit_once(':').map_or(authority, |(h, _)| h),
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| canonical_ip(ip).is_loopback())
 }
 
 fn invalid_name(res: &str, name: &str) -> Issue {
@@ -1677,6 +1740,41 @@ ref = "/etc/shadow"
             codes(&report.errors),
             ["ref-not-allowed", "ref-not-allowed"]
         );
+    }
+
+    #[test]
+    fn connect_tokens_are_limited() {
+        let (_, report) = compile_toml(
+            r#"
+api_version = "v1"
+[secret_sources.a]
+type = "1password-connect"
+url = "http://attacker.example"
+token_env = "AWS_SECRET_ACCESS_KEY"
+[secret_sources.b]
+type = "1password-connect"
+url = "https://connect.example"
+token_file = "/root/.ssh/id_ed25519"
+[secret_sources.ok]
+type = "1password-connect"
+url = "http://localhost:8080"
+token_env = "KANATA_OP_TOKEN"
+"#,
+        );
+        assert_eq!(
+            codes(&report.errors),
+            ["ref-not-allowed", "invalid-endpoint", "ref-not-allowed"]
+        );
+        assert!(
+            report
+                .errors
+                .iter()
+                .all(|e| e.resource.as_deref() != Some("secret_sources.ok"))
+        );
+        assert!(connect_url_ok("http://127.0.0.1:8080/"));
+        assert!(connect_url_ok("http://[::1]:8080"));
+        assert!(!connect_url_ok("http://localhost@evil.example"));
+        assert!(!connect_url_ok("ftp://localhost"));
     }
 
     #[test]

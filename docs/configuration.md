@@ -103,7 +103,7 @@ allow_refs = ["/agents/"]  # refs secrets of this source may use
 | --- | --- | --- |
 | `aws-ssm` | parameter name, optionally `:<version>` or `:<label>` | `region`, `assume_role` |
 | `aws-secretsmanager` | name or ARN, optionally `#<stage>`; a secret's `field` picks a JSON key | `region`, `assume_role` |
-| `1password-connect` | `op://<vault>/<item>/[<section>/]<field>` | `url`, `token_env` or `token_file`, `ca` |
+| `1password-connect` | `op://<vault>/<item>/[<section>/]<field>` | `url` (`https://`, or `http://` to localhost), `token_env` or `token_file` (limited by `secrets.env_refs` and `secrets.file_refs`), `ca` |
 | `grpc` | passed to the broker | `endpoint` (`unix:<path>` or `https://host:port`), `ca`, `cert`, `key` |
 | `file` | path (limited by `secrets.file_refs`) | |
 | `env` | variable name (limited by `secrets.env_refs`) | |
