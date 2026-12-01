@@ -264,8 +264,36 @@ async fn static_mode_refuses_changes() {
 
 #[tokio::test]
 async fn expired_clients_are_refused() {
-    let env = start("managed").await;
+    let env = start_with("managed", "[secrets]\nenv_refs = [\"KANATA_\"]").await;
     let http = env.running.http[0];
+    // A slot, so that the client holds a placeholder.
+    for (path, body) in [
+        ("/v1/secret_sources/env", json!({ "type": "env" })),
+        (
+            "/v1/secrets/k",
+            json!({ "source": "env", "ref": "KANATA_EXPIRY" }),
+        ),
+        (
+            "/v1/rulesets/key",
+            json!({
+                "slots": { "k": { "placeholder": "k-{id}" } },
+                "inject": [{ "slot": "k", "hosts": ["localhost"], "header": "x-k" }],
+            }),
+        ),
+        (
+            "/v1/profiles/p",
+            json!({ "rulesets": ["guard", "key"], "secrets": { "key.k": "k" } }),
+        ),
+    ] {
+        let reply = env
+            .admin
+            .request("PUT", path, &[], Some(body))
+            .await
+            .unwrap();
+        assert_eq!(reply.status, 200, "{path}: {}", reply.body);
+    }
+    let reply = env.admin.get("/v1/placeholders?client=me").await.unwrap();
+    assert_eq!(reply.body["placeholders"].as_array().unwrap().len(), 1);
     let expires =
         kanata::log::rfc3339(std::time::SystemTime::now() + std::time::Duration::from_secs(2));
     let reply = env
@@ -287,6 +315,10 @@ async fn expired_clients_are_refused() {
     assert_eq!(reply.body["reason"], "client-expired");
     let reply = common::send(http, None, "proxy.internal", "GET", "/v1/whoami", &[], "").await;
     assert_eq!(reply.status, 403);
+    // The admin API does not issue placeholders to it either.
+    let reply = env.admin.get("/v1/placeholders?client=me").await.unwrap();
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.body["placeholders"], json!([]));
 }
 
 /// A source that does not answer does not hold up a change: it is applied with a warning.

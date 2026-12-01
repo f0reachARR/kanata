@@ -746,8 +746,15 @@ struct ClientQuery {
 
 async fn list_placeholders(State(app): State<Arc<App>>, Query(q): Query<ClientQuery>) -> Response {
     let snapshot = app.snapshot();
-    // Issue missing placeholders of the asked client first.
+    // Issue missing placeholders of the asked client first (never for an expired client, whose
+    // placeholders were dropped).
+    let expired = |name: &str| {
+        snapshot
+            .client(name)
+            .is_some_and(|c| c.expires_at.is_some_and(|t| t <= now_unix()))
+    };
     if let Some(name) = &q.client
+        && !expired(name)
         && let Some(e) = snapshot.effective_for(name)
         && let Err(e) = app.placeholders_for(name, e).await
     {
