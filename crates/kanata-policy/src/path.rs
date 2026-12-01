@@ -1,0 +1,296 @@
+//! Path globs and query parsing.
+//!
+//! A path glob is split into segments. `*` matches any string without `/` within a segment, and a
+//! segment that is exactly `**` matches zero or more segments. Before matching, the request path is
+//! normalized (percent-decoding except `%2F`, resolving `//`, `.` and `..`) and lower-cased, so
+//! matching is case-insensitive. The query is not part of the path.
+
+/// Normalizes a path (which may include a query) into lower-cased segments. Returns `None` when
+/// `..` climbs above the root or percent-encoding is broken.
+pub fn normalize(path_and_query: &str) -> Option<Vec<String>> {
+    let path = path_and_query.split(['?', '#']).next().unwrap_or_default();
+    let mut out: Vec<String> = Vec::new();
+    for segment in path.split('/') {
+        let segment = percent_decode(segment)?.to_ascii_lowercase();
+        match segment.as_str() {
+            "" | "." => {}
+            ".." => {
+                out.pop()?;
+            }
+            _ => out.push(segment),
+        }
+    }
+    Some(out)
+}
+
+/// Splits a path glob into lower-cased segments.
+pub fn pattern(glob: &str) -> Vec<String> {
+    glob.to_ascii_lowercase()
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Whether a normalized path matches any of the patterns. No patterns match every path.
+pub fn matches_any(patterns: &[Vec<String>], path: &[String]) -> bool {
+    patterns.is_empty() || patterns.iter().any(|p| glob(p, path))
+}
+
+/// Whether `path` matches the segment pattern.
+pub fn glob(pattern: &[String], path: &[String]) -> bool {
+    match pattern.split_first() {
+        None => path.is_empty(),
+        Some((first, rest)) if first == "**" => {
+            (0..=path.len()).any(|skip| glob(rest, &path[skip..]))
+        }
+        Some((first, rest)) => match path.split_first() {
+            Some((segment, path_rest)) => segment_matches(first, segment) && glob(rest, path_rest),
+            None => false,
+        },
+    }
+}
+
+/// Matches one segment (or a query value) against a pattern where `*` is any string.
+pub fn segment_matches(pattern: &str, segment: &str) -> bool {
+    let parts: Vec<&str> = pattern.split('*').collect();
+    if parts.len() == 1 {
+        return pattern == segment;
+    }
+    let (first, last) = (parts[0], parts[parts.len() - 1]);
+    if segment.len() < first.len() + last.len()
+        || !segment.starts_with(first)
+        || !segment.ends_with(last)
+    {
+        return false;
+    }
+    let mut rest = &segment[first.len()..segment.len() - last.len()];
+    for part in &parts[1..parts.len() - 1] {
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+    }
+    true
+}
+
+/// Whether every path matched by `inner` is matched by `outer` (conservative: may answer `false`
+/// for patterns that do cover each other).
+pub fn pattern_covers(outer: &[String], inner: &[String]) -> bool {
+    match (outer.split_first(), inner.split_first()) {
+        (None, None) => true,
+        (Some((o, orest)), _) if o == "**" => {
+            // `**` covers any run of inner segments, including other `**`.
+            (0..=inner.len()).any(|skip| pattern_covers(orest, &inner[skip..]))
+        }
+        (Some((o, orest)), Some((i, irest))) => {
+            i != "**"
+                && (o == i || (o.contains('*') && !i.contains('*') && segment_matches(o, i)) || o == "*")
+                && pattern_covers(orest, irest)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the patterns in `outer` cover every pattern in `inner`. Empty means "every path".
+pub fn patterns_cover(outer: &[Vec<String>], inner: &[Vec<String>]) -> bool {
+    if outer.is_empty() {
+        return true;
+    }
+    if inner.is_empty() {
+        return outer.iter().any(|o| o.len() == 1 && o[0] == "**");
+    }
+    inner
+        .iter()
+        .all(|i| outer.iter().any(|o| pattern_covers(o, i)))
+}
+
+/// Parses the query into decoded key/value pairs (`+` is a space). Returns `None` when something
+/// cannot be decoded.
+pub fn query_pairs(path_and_query: &str) -> Option<Vec<(String, String)>> {
+    let Some((_, query)) = path_and_query.split_once('?') else {
+        return Some(vec![]);
+    };
+    let query = query.split('#').next().unwrap_or_default();
+    query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            Some((decode_component(key)?, decode_component(value)?))
+        })
+        .collect()
+}
+
+/// The keys of the query (for logs; values are never logged).
+pub fn query_keys(path_and_query: &str) -> Vec<String> {
+    let mut keys: Vec<String> = query_pairs(path_and_query)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect();
+    keys.dedup();
+    keys
+}
+
+/// Whether the query satisfies every condition (key → value glob). A key that appears several
+/// times must match with every value, because servers disagree on which one they use.
+pub fn query_matches<K: AsRef<str>, V: AsRef<str>>(
+    conditions: &[(K, V)],
+    pairs: &[(String, String)],
+) -> bool {
+    conditions.iter().all(|(key, pattern)| {
+        let mut values = pairs.iter().filter(|(k, _)| k == key.as_ref()).peekable();
+        values.peek().is_some()
+            && values.all(|(_, value)| segment_matches(pattern.as_ref(), value))
+    })
+}
+
+/// Decodes a query key or value; `+` becomes a space.
+pub fn decode_component(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+                out.push(u8::from_str_radix(hex, 16).ok()?);
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Percent-encodes a query component (everything but unreserved characters).
+pub fn encode_component(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Decodes percent-encoding except `%2F`, which stays to keep it apart from a separator.
+fn percent_decode(segment: &str) -> Option<String> {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+            let byte = u8::from_str_radix(hex, 16).ok()?;
+            if byte == b'/' {
+                out.extend_from_slice(b"%2f");
+            } else {
+                out.push(byte);
+            }
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn path(p: &str) -> Vec<String> {
+        normalize(p).unwrap()
+    }
+
+    fn matches(p: &str, request: &str) -> bool {
+        glob(&pattern(p), &path(request))
+    }
+
+    #[test]
+    fn normalizes_paths() {
+        assert_eq!(path("/repos//a/./b/../c?x=1"), ["repos", "a", "c"]);
+        assert_eq!(path("/Repos/Forte%46ibre"), ["repos", "fortefibre"]);
+        assert_eq!(path("/a%2Fb"), ["a%2fb"]);
+        assert!(normalize("/../etc").is_none());
+        assert!(normalize("/%zz").is_none());
+    }
+
+    #[test]
+    fn glob_matching() {
+        assert!(matches("/repos/*/*", "/repos/a/b"));
+        assert!(!matches("/repos/*/*", "/repos/a/b/c"));
+        assert!(matches("/repos/Org/**", "/repos/org/repo/pulls/1"));
+        assert!(matches("/repos/Org/**", "/repos/Org"));
+        assert!(!matches("/repos/Org/**", "/repos/other/repo"));
+        assert!(matches("/*/*.git/git-receive-pack", "/o/r.git/git-receive-pack"));
+        assert!(!matches("/*/*.git/git-receive-pack", "/o/r/git-receive-pack"));
+        assert!(matches("/**/info/refs", "/a/b.git/info/refs?service=x"));
+        assert!(matches("/a*b*c", "/aXXbYYc"));
+        assert!(!matches("/a*b*c", "/aXXcYYb"));
+        assert!(!matches("/ab*ba", "/aba"));
+        assert!(matches("/", "/"));
+        assert!(matches("/**", "/anything/at/all"));
+    }
+
+    #[test]
+    fn coverage() {
+        let c = |o: &str, i: &str| pattern_covers(&pattern(o), &pattern(i));
+        assert!(c("/**", "/a/b"));
+        assert!(c("/a/**", "/a/b/**"));
+        assert!(c("/a/*", "/a/b"));
+        assert!(c("/a/*", "/a/b*"));
+        assert!(!c("/a/b", "/a/*"));
+        assert!(!c("/a/b/**", "/a/**"));
+        assert!(c("/k/v1/**", "/k/v1/records.json"));
+        assert!(patterns_cover(&[], &[pattern("/a")]));
+        assert!(!patterns_cover(&[pattern("/a")], &[]));
+        assert!(patterns_cover(&[pattern("/**")], &[]));
+    }
+
+    #[test]
+    fn parses_queries() {
+        let pairs = |p: &str| query_pairs(p).unwrap();
+        assert!(pairs("/a").is_empty());
+        assert_eq!(
+            pairs("/a?x=1&&y&z=a%20b+c&%41=%3D#frag"),
+            vec![
+                ("x".to_string(), "1".to_string()),
+                ("y".into(), "".into()),
+                ("z".into(), "a b c".into()),
+                ("A".into(), "=".into())
+            ]
+        );
+        assert!(query_pairs("/a?x=%zz").is_none());
+        assert!(query_pairs("/a?x=%ff").is_none());
+    }
+
+    #[test]
+    fn query_conditions() {
+        let cond = [("service", "git-upload-pack"), ("v", "2*")];
+        let ok = |q: &str| query_matches(&cond, &query_pairs(q).unwrap());
+        assert!(ok("/?v=2.1&service=git-upload-pack"));
+        assert!(ok("/?service=git%2Dupload%2Dpack&v=2"));
+        assert!(!ok("/?service=git-upload-pack"));
+        assert!(!ok("/?service=Git-Upload-Pack&v=2"));
+        assert!(!ok("/?service=git-upload-pack&service=git-receive-pack&v=2"));
+    }
+
+    #[test]
+    fn encodes_components() {
+        assert_eq!(encode_component("a b/c"), "a%20b%2Fc");
+        assert_eq!(decode_component(&encode_component("x+y=z&")).unwrap(), "x+y=z&");
+    }
+}

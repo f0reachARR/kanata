@@ -1,0 +1,684 @@
+//! The configuration schema: secret sources, secrets, rulesets, profiles and clients.
+//!
+//! The same schema is used by the configuration file (TOML) and the admin API (JSON). Unknown keys
+//! and unknown `api_version`s are rejected so that an older proxy never reads a newer
+//! configuration loosely.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::time::Duration;
+
+use ipnet::IpNet;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+/// The only API version this proxy understands.
+pub const API_VERSION: &str = "v1";
+
+/// The whole configuration (the five kinds of named resources).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub api_version: ApiVersion,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secret_sources: BTreeMap<String, SecretSource>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secrets: BTreeMap<String, Secret>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rulesets: BTreeMap<String, Ruleset>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profiles: BTreeMap<String, Profile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clients: Vec<Client>,
+}
+
+impl Config {
+    pub fn from_toml(text: &str) -> Result<Self, String> {
+        toml::from_str(text).map_err(|e| e.to_string())
+    }
+
+    pub fn from_json(text: &[u8]) -> Result<Self, String> {
+        serde_json::from_slice(text).map_err(|e| e.to_string())
+    }
+
+    pub fn client(&self, name: &str) -> Option<&Client> {
+        self.clients.iter().find(|c| c.name == name)
+    }
+}
+
+/// `api_version`. Only [`API_VERSION`] is accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiVersion;
+
+impl Default for ApiVersion {
+    fn default() -> Self {
+        Self
+    }
+}
+
+impl Serialize for ApiVersion {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(API_VERSION)
+    }
+}
+
+impl<'de> Deserialize<'de> for ApiVersion {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = String::deserialize(d)?;
+        if v == API_VERSION {
+            Ok(Self)
+        } else {
+            Err(serde::de::Error::custom(format!(
+                "unsupported api_version {v:?} (this proxy supports {API_VERSION:?})"
+            )))
+        }
+    }
+}
+
+/// Where secret values come from. Which keys are required depends on `type`; that is checked by
+/// validation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretSource {
+    #[serde(rename = "type")]
+    pub kind: SourceType,
+    /// `aws-ssm`, `aws-secretsmanager`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    /// `aws-ssm`, `aws-secretsmanager`: a role ARN to assume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assume_role: Option<String>,
+    /// `grpc`: `unix:<path>` or `https://<host>:<port>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// `1password-connect`: the Connect server URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// `1password-connect`: the environment variable of the proxy holding the Connect token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_env: Option<String>,
+    /// `1password-connect`: a file holding the Connect token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_file: Option<String>,
+    /// `grpc` (mutual TLS), `1password-connect`: CA certificate file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca: Option<String>,
+    /// `grpc`: client certificate and key files for mutual TLS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Deadline of one fetch (default 2s for `grpc`, 5s otherwise).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<DurationStr>,
+    /// How long a value is cached in memory (default 5m). `0s` disables the cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_ttl: Option<DurationStr>,
+    /// How long an expired value may still be used when fetching fails (default: never).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_stale: Option<DurationStr>,
+    /// Prefixes of `ref` that secrets of this source may use. Empty allows any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_refs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SourceType {
+    AwsSsm,
+    AwsSecretsmanager,
+    #[serde(rename = "1password-connect")]
+    OnePasswordConnect,
+    Grpc,
+    File,
+    Env,
+}
+
+impl SourceType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AwsSsm => "aws-ssm",
+            Self::AwsSecretsmanager => "aws-secretsmanager",
+            Self::OnePasswordConnect => "1password-connect",
+            Self::Grpc => "grpc",
+            Self::File => "file",
+            Self::Env => "env",
+        }
+    }
+}
+
+/// A reference to one value (or a set of named fields) in a source. Holds no value.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Secret {
+    pub source: String,
+    #[serde(rename = "ref")]
+    pub reference: String,
+    /// For `aws-secretsmanager`: the key to take out of a JSON secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// A reusable bundle of rules, inject rules and slots.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ruleset {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub slots: BTreeMap<String, Slot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<Rule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inject: Vec<InjectRule>,
+}
+
+/// A frame for a secret: what the placeholder looks like and hints for the client side.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Slot {
+    /// The placeholder format. `{id}` is replaced with random characters.
+    pub placeholder: String,
+    /// Opaque hints returned to callers (environment variable names, file paths). The proxy does
+    /// not interpret them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hints: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Action {
+    Allow,
+    Deny,
+    /// Relay TLS without decrypting it.
+    Passthrough,
+    /// Relay any TCP without looking at it (named by `fake-ip`).
+    Tunnel,
+}
+
+impl Action {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Deny => "deny",
+            Self::Passthrough => "passthrough",
+            Self::Tunnel => "tunnel",
+        }
+    }
+
+    /// Whether the action is decided at connection time, before any HTTP is read.
+    pub fn is_connection_level(self) -> bool {
+        matches!(self, Self::Passthrough | Self::Tunnel)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OnUnscannable {
+    #[default]
+    Allow,
+    Block,
+}
+
+/// A traffic rule. Rules are evaluated in order and the first match decides.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub hosts: Vec<String>,
+    /// Empty means 80 and 443.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub methods: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    pub action: Action,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_private: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_unscannable: Option<OnUnscannable>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InjectFormat {
+    /// Replace the placeholder anywhere in the value.
+    #[default]
+    Replace,
+    /// The value is HTTP Basic credentials and the password is the placeholder.
+    BasicPassword,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InjectIn {
+    #[default]
+    Header,
+    Query,
+    Body,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InjectMode {
+    /// Replace the placeholder the client sent.
+    #[default]
+    Replace,
+    /// Set the header whatever the client sent (for clients that cannot hold a placeholder).
+    Set,
+}
+
+/// An inject rule: where a slot's placeholder is replaced by the real value.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InjectRule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub slot: String,
+    pub hosts: Vec<String>,
+    /// Empty means 443 (or 80 and 443 with `plaintext`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub methods: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    /// Query conditions: key → value glob. All must hold.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub query: BTreeMap<String, String>,
+    #[serde(default, rename = "in")]
+    pub location: InjectIn,
+    /// The header name (`in = "header"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    /// The query parameter or body key (`in = "query"` or `"body"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub param: Option<String>,
+    #[serde(default)]
+    pub format: InjectFormat,
+    /// With `basic-password`, the user name to send along with the real password.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub mode: InjectMode,
+    /// Named keys taken from the request to choose the secret (`query.<name>`, `body_json.<name>`,
+    /// `header.<name>`, `host`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keys: BTreeMap<String, Vec<String>>,
+    /// `false` stops the derived allow rule from being created.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub allow: bool,
+    /// Also inject over plain HTTP.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub plaintext: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_private: bool,
+    /// Drop the cached value when the upstream answers one of these statuses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refresh_on_status: Vec<u16>,
+}
+
+/// A profile: rulesets in order and the secrets assigned to their slots.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rulesets: Vec<String>,
+    /// `<ruleset>.<slot>` → assignment.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secrets: BTreeMap<String, Assignment>,
+    #[serde(default)]
+    pub mode: ProfileMode,
+    /// A message added to blocked responses (for example how to ask for access).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProfileMode {
+    #[default]
+    Enforce,
+    /// Let requests the rules would block through and log them; no injection.
+    Monitor,
+}
+
+/// The secrets for a slot: a list of `when` → secret, first match wins. A plain string is a list
+/// of one entry without conditions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Assignment(pub Vec<AssignmentEntry>);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssignmentEntry {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub when: BTreeMap<String, String>,
+    pub secret: String,
+}
+
+impl Serialize for Assignment {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self.0.as_slice() {
+            [only] if only.when.is_empty() => s.serialize_str(&only.secret),
+            entries => entries.serialize(s),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Assignment {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            One(String),
+            Many(Vec<AssignmentEntry>),
+        }
+        match Repr::deserialize(d).map_err(|_| {
+            serde::de::Error::custom(
+                "expected a secret name or a list of { when = {...}, secret = \"...\" }",
+            )
+        })? {
+            Repr::One(secret) => Ok(Self(vec![AssignmentEntry {
+                when: BTreeMap::new(),
+                secret,
+            }])),
+            Repr::Many(entries) => Ok(Self(entries)),
+        }
+    }
+}
+
+/// A client: a source address range and what it uses.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Client {
+    pub name: String,
+    pub source: IpNet,
+    pub profile: String,
+    /// Rulesets appended after the profile's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rulesets: Vec<String>,
+    /// Slot assignments that replace the profile's (per slot, as a whole).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secrets: BTreeMap<String, Assignment>,
+    /// RFC 3339 time after which every request from this client is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Timestamp>,
+}
+
+/// An RFC 3339 timestamp kept as text plus its Unix time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Timestamp {
+    pub text: String,
+    pub unix: i64,
+}
+
+impl Serialize for Timestamp {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.text)
+    }
+}
+
+impl<'de> Deserialize<'de> for Timestamp {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(d)?;
+        let unix = parse_rfc3339(&text)
+            .ok_or_else(|| serde::de::Error::custom(format!("invalid RFC 3339 time {text:?}")))?;
+        Ok(Self { text, unix })
+    }
+}
+
+/// Parses `YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)` into Unix seconds.
+pub fn parse_rfc3339(text: &str) -> Option<i64> {
+    let b = text.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') {
+        return None;
+    }
+    let num = |r: std::ops::Range<usize>| -> Option<i64> {
+        let s = text.get(r)?;
+        s.bytes().all(|c| c.is_ascii_digit()).then(|| s.parse().ok())?
+    };
+    let (year, month, day) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    if b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let (hour, min, sec) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60
+    {
+        return None;
+    }
+    let mut rest = &text[19..];
+    if let Some(frac) = rest.strip_prefix('.') {
+        let digits = frac.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return None;
+        }
+        rest = &frac[digits..];
+    }
+    let offset = match rest {
+        "Z" | "z" => 0,
+        _ => {
+            let sign = match rest.as_bytes().first()? {
+                b'+' => 1,
+                b'-' => -1,
+                _ => return None,
+            };
+            let r = rest.as_bytes();
+            if r.len() != 6 || r[3] != b':' {
+                return None;
+            }
+            let h: i64 = rest[1..3].parse().ok()?;
+            let m: i64 = rest[4..6].parse().ok()?;
+            sign * (h * 3600 + m * 60)
+        }
+    };
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(days * 86400 + hour * 3600 + min * 60 + sec - offset)
+}
+
+/// A duration written as text: `500ms`, `30s`, `5m`, `1h`, or combinations like `1h30m`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DurationStr(pub Duration);
+
+impl DurationStr {
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut total = Duration::ZERO;
+        let mut rest = text.trim();
+        if rest.is_empty() {
+            return None;
+        }
+        while !rest.is_empty() {
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            if digits == 0 {
+                return None;
+            }
+            let n: u64 = rest[..digits].parse().ok()?;
+            rest = &rest[digits..];
+            let unit = rest.bytes().take_while(u8::is_ascii_alphabetic).count();
+            let d = match &rest[..unit] {
+                "ms" => Duration::from_millis(n),
+                "s" => Duration::from_secs(n),
+                "m" => Duration::from_secs(n.checked_mul(60)?),
+                "h" => Duration::from_secs(n.checked_mul(3600)?),
+                "d" => Duration::from_secs(n.checked_mul(86400)?),
+                _ => return None,
+            };
+            rest = &rest[unit..];
+            total = total.checked_add(d)?;
+        }
+        Some(Self(total))
+    }
+}
+
+impl fmt::Display for DurationStr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ms = self.0.as_millis();
+        if ms % 1000 != 0 {
+            write!(f, "{ms}ms")
+        } else {
+            let s = ms / 1000;
+            if s != 0 && s % 3600 == 0 {
+                write!(f, "{}h", s / 3600)
+            } else if s != 0 && s % 60 == 0 {
+                write!(f, "{}m", s / 60)
+            } else {
+                write!(f, "{s}s")
+            }
+        }
+    }
+}
+
+impl Serialize for DurationStr {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for DurationStr {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(d)?;
+        Self::parse(&text)
+            .ok_or_else(|| serde::de::Error::custom(format!("invalid duration {text:?}")))
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub const EXAMPLE: &str = r#"
+api_version = "v1"
+
+[secret_sources.prod-ssm]
+type = "aws-ssm"
+region = "ap-northeast-1"
+cache_ttl = "5m"
+
+[secrets.anthropic-team-a]
+source = "prod-ssm"
+ref = "/agents/team-a/anthropic_api_key"
+
+[rulesets.anthropic]
+description = "Anthropic API"
+
+[rulesets.anthropic.slots.api_key]
+placeholder = "sk-ant-api03-{id}"
+hints = { env = ["ANTHROPIC_API_KEY"] }
+
+[[rulesets.anthropic.inject]]
+slot = "api_key"
+hosts = ["api.anthropic.com"]
+header = "x-api-key"
+
+[rulesets.guard]
+[[rulesets.guard.rules]]
+name = "github-no-delete"
+hosts = ["api.github.com"]
+methods = ["DELETE"]
+action = "deny"
+
+[profiles.team-a]
+rulesets = ["guard", "anthropic"]
+secrets = { "anthropic.api_key" = "anthropic-team-a" }
+
+[[clients]]
+name = "ws-12"
+source = "10.250.0.4/30"
+profile = "team-a"
+expires_at = "2026-12-01T00:00:00Z"
+"#;
+
+    #[test]
+    fn parses_the_example() {
+        let config = Config::from_toml(EXAMPLE).unwrap();
+        assert_eq!(config.rulesets["anthropic"].inject[0].slot, "api_key");
+        assert_eq!(
+            config.profiles["team-a"].secrets["anthropic.api_key"].0[0].secret,
+            "anthropic-team-a"
+        );
+        assert_eq!(
+            config.clients[0].expires_at.as_ref().unwrap().unix,
+            1_796_083_200
+        );
+        // JSON round trip keeps the content.
+        let json = serde_json::to_vec(&config).unwrap();
+        assert_eq!(Config::from_json(&json).unwrap(), config);
+    }
+
+    #[test]
+    fn rejects_unknown_keys_and_versions() {
+        let err = Config::from_toml("api_version = \"v2\"").unwrap_err();
+        assert!(err.contains("unsupported api_version"), "{err}");
+        let err = Config::from_toml("api_version = \"v1\"\nfoo = 1").unwrap_err();
+        assert!(err.contains("unknown field"), "{err}");
+        let err = Config::from_toml(
+            "api_version = \"v1\"\n[rulesets.a]\n[[rulesets.a.rules]]\nhosts=[\"a\"]\naction=\"allow\"\nport=[1]",
+        )
+        .unwrap_err();
+        assert!(err.contains("unknown field"), "{err}");
+        assert!(Config::from_toml("").is_err());
+    }
+
+    #[test]
+    fn parses_assignments() {
+        let config = Config::from_toml(
+            r#"
+api_version = "v1"
+[profiles.p.secrets]
+"k.token" = [
+  { when = { app = "12" }, secret = "a" },
+  { secret = "b" },
+]
+"#,
+        )
+        .unwrap();
+        let entries = &config.profiles["p"].secrets["k.token"].0;
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].when["app"], "12");
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(DurationStr::parse("5m").unwrap().0, Duration::from_secs(300));
+        assert_eq!(DurationStr::parse("1h30m").unwrap().0, Duration::from_secs(5400));
+        assert_eq!(DurationStr::parse("0s").unwrap().0, Duration::ZERO);
+        assert_eq!(DurationStr::parse("250ms").unwrap().to_string(), "250ms");
+        assert_eq!(DurationStr::parse("120s").unwrap().to_string(), "2m");
+        assert!(DurationStr::parse("5").is_none());
+        assert!(DurationStr::parse("m").is_none());
+    }
+
+    #[test]
+    fn rfc3339() {
+        assert_eq!(parse_rfc3339("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_rfc3339("1970-01-01T09:00:00+09:00"), Some(0));
+        assert_eq!(parse_rfc3339("2000-03-01T00:00:00.5Z"), Some(951_868_800));
+        assert!(parse_rfc3339("2000-13-01T00:00:00Z").is_none());
+        assert!(parse_rfc3339("yesterday").is_none());
+    }
+}
