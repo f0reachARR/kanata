@@ -105,6 +105,8 @@ enum Command {
     },
     /// Apply a past configuration again as a new generation.
     Rollback { generation: u64 },
+    /// Print the JSON Schema of the configuration.
+    Schema,
     /// Print the nftables rules that send clients' traffic to the proxy.
     NftRules {
         #[arg(
@@ -215,6 +217,13 @@ fn main() -> Result<()> {
             Command::History { limit } => cli::show(&client, &format!("/v1/history?limit={limit}"))
                 .await
                 .map(|_| true),
+            Command::Schema => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&kanata_policy::config::schema())?
+                );
+                Ok(true)
+            }
             Command::NftRules {
                 settings,
                 source,

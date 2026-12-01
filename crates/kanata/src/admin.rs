@@ -103,6 +103,10 @@ pub fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/v1/capabilities", get(capabilities))
         .route("/v1/config", get(get_config).put(put_config))
+        .route(
+            "/v1/schema",
+            get(|| async { Json(kanata_policy::config::schema()) }),
+        )
         .route("/v1/validate", post(validate))
         .route("/v1/evaluate", post(evaluate))
         .route("/v1/history", get(history))

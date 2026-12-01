@@ -9,13 +9,14 @@ use std::fmt;
 use std::time::Duration;
 
 use ipnet::IpNet;
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// The only API version this proxy understands.
 pub const API_VERSION: &str = "v1";
 
 /// The whole configuration (the five kinds of named resources).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub api_version: ApiVersion,
@@ -74,9 +75,62 @@ impl<'de> Deserialize<'de> for ApiVersion {
     }
 }
 
+impl JsonSchema for ApiVersion {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "ApiVersion".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({ "type": "string", "const": API_VERSION })
+    }
+}
+
+impl JsonSchema for Assignment {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Assignment".into()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let entries = generator.subschema_for::<Vec<AssignmentEntry>>();
+        json_schema!({
+            "description": "A secret name, or entries `{ when, secret }` tried in order.",
+            "oneOf": [{ "type": "string" }, entries],
+        })
+    }
+}
+
+impl JsonSchema for Timestamp {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Timestamp".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({ "type": "string", "format": "date-time" })
+    }
+}
+
+impl JsonSchema for DurationStr {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Duration".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "string",
+            "pattern": "^([0-9]+(ms|s|m|h|d))+$",
+            "examples": ["30s", "5m", "1h30m"],
+        })
+    }
+}
+
+/// The JSON Schema of the configuration.
+pub fn schema() -> serde_json::Value {
+    serde_json::to_value(schemars::schema_for!(Config)).expect("schema")
+}
+
 /// Where secret values come from. Which keys are required depends on `type`; that is checked by
 /// validation.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SecretSource {
     #[serde(rename = "type")]
@@ -121,7 +175,7 @@ pub struct SecretSource {
     pub allow_refs: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum SourceType {
     AwsSsm,
@@ -147,7 +201,7 @@ impl SourceType {
 }
 
 /// A reference to one value (or a set of named fields) in a source. Holds no value.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Secret {
     pub source: String,
@@ -161,7 +215,7 @@ pub struct Secret {
 }
 
 /// A reusable bundle of rules, inject rules and slots.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Ruleset {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -175,7 +229,7 @@ pub struct Ruleset {
 }
 
 /// A frame for a secret: what the placeholder looks like and hints for the client side.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Slot {
     /// The placeholder format. `{id}` is replaced with random characters.
@@ -188,7 +242,7 @@ pub struct Slot {
     pub description: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Action {
     Allow,
@@ -215,7 +269,7 @@ impl Action {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum OnUnscannable {
     #[default]
@@ -224,7 +278,7 @@ pub enum OnUnscannable {
 }
 
 /// A traffic rule. Rules are evaluated in order and the first match decides.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Rule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -244,7 +298,7 @@ pub struct Rule {
     pub on_unscannable: Option<OnUnscannable>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum InjectFormat {
     /// Replace the placeholder anywhere in the value.
@@ -254,7 +308,7 @@ pub enum InjectFormat {
     BasicPassword,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum InjectIn {
     #[default]
@@ -263,7 +317,7 @@ pub enum InjectIn {
     Body,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum InjectMode {
     /// Replace the placeholder the client sent.
@@ -274,7 +328,7 @@ pub enum InjectMode {
 }
 
 /// An inject rule: where a slot's placeholder is replaced by the real value.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct InjectRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -324,7 +378,7 @@ pub struct InjectRule {
 }
 
 /// A profile: rulesets in order and the secrets assigned to their slots.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -341,7 +395,7 @@ pub struct Profile {
     pub hint: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ProfileMode {
     #[default]
@@ -355,7 +409,7 @@ pub enum ProfileMode {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Assignment(pub Vec<AssignmentEntry>);
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AssignmentEntry {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -395,10 +449,11 @@ impl<'de> Deserialize<'de> for Assignment {
 }
 
 /// A client: a source address range and what it uses.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Client {
     pub name: String,
+    #[schemars(with = "String")]
     pub source: IpNet,
     pub profile: String,
     /// Rulesets appended after the profile's.
@@ -664,6 +719,24 @@ api_version = "v1"
     }
 
     #[test]
+    fn publishes_a_schema() {
+        let schema = schema();
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(
+            schema["properties"]["api_version"]["$ref"],
+            "#/$defs/ApiVersion"
+        );
+        let rule = &schema["$defs"]["Rule"];
+        assert_eq!(rule["additionalProperties"], false);
+        assert!(
+            rule["required"]
+                .as_array()
+                .unwrap()
+                .contains(&"hosts".into())
+        );
+    }
+
+    #[test]
     fn durations() {
         assert_eq!(
             DurationStr::parse("5m").unwrap().0,
@@ -687,5 +760,24 @@ api_version = "v1"
         assert_eq!(parse_rfc3339("2000-03-01T00:00:00.5Z"), Some(951_868_800));
         assert!(parse_rfc3339("2000-13-01T00:00:00Z").is_none());
         assert!(parse_rfc3339("yesterday").is_none());
+    }
+}
+
+#[cfg(test)]
+mod schema_file {
+    /// The published schema must match the code (`kanata schema > docs/schema/config.schema.json`).
+    #[test]
+    fn published_schema_is_current() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/schema/config.schema.json"
+        );
+        let published: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(
+            published,
+            super::schema(),
+            "run `cargo run -p kanata -- schema > docs/schema/config.schema.json`"
+        );
     }
 }
