@@ -353,3 +353,48 @@ async fn host_follows_the_decided_name() {
     assert!(out.contains("\"host\":\"127.0.0.1\""), "{out}");
     assert!(!out.contains("evil.example"), "{out}");
 }
+
+/// Upgraded connections are relayed, and closed when a new configuration no longer allows them.
+#[tokio::test]
+async fn relays_upgrades_until_the_rules_change() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let env = start().await;
+    let mut conn = tokio::net::TcpStream::connect(env.http()).await.unwrap();
+    conn.write_all(
+        b"GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: upgrade\r\nUpgrade: echo\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let mut b = [0u8; 1];
+        conn.read_exact(&mut b).await.unwrap();
+        head.push(b[0]);
+    }
+    assert!(
+        head.starts_with(b"HTTP/1.1 101"),
+        "{}",
+        String::from_utf8_lossy(&head)
+    );
+    conn.write_all(b"ping").await.unwrap();
+    let mut buf = [0u8; 4];
+    conn.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"ping");
+
+    // Remove the rule that allowed 127.0.0.1: the upgraded connection is closed.
+    let config = env.dir.path().join("config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        text.replace("hosts = [\"127.0.0.1\"]", "hosts = [\"127.0.0.2\"]"),
+    )
+    .unwrap();
+    kanata::source::reload(&env.running.app).await;
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut b = [0u8; 1];
+        conn.read(&mut b).await
+    })
+    .await
+    .expect("the connection was not closed");
+    assert!(matches!(closed, Ok(0) | Err(_)));
+}
