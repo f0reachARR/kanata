@@ -38,6 +38,8 @@ pub enum UpstreamError {
     Tls(String),
     #[error("HTTP: {0}")]
     Http(String),
+    #[error("timed out")]
+    Timeout,
 }
 
 /// What kind of internal address an address is.

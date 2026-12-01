@@ -293,12 +293,25 @@ async fn handle(
             async move { Ok::<_, std::convert::Infallible>(crate::handler::handle(ctx, req).await) }
         })
     };
-    let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+    let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+    // A request head must arrive in time (also on kept-alive connections).
+    builder
+        .http1()
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(timeout);
+    builder
+        .http2()
+        .timer(hyper_util::rt::TokioTimer::new())
+        .keep_alive_interval(Some(std::time::Duration::from_secs(30)))
+        .keep_alive_timeout(timeout);
     if is_tls {
-        let tls = tokio_rustls::TlsAcceptor::from(app.tls_server_config())
-            .accept(io)
-            .await
-            .context("TLS handshake")?;
+        let tls = tokio::time::timeout(
+            timeout,
+            tokio_rustls::TlsAcceptor::from(app.tls_server_config()).accept(io),
+        )
+        .await
+        .context("TLS handshake timed out")?
+        .context("TLS handshake")?;
         let conn = builder.serve_connection_with_upgrades(TokioIo::new(tls), service);
         tokio::select! {
             r = conn => r.map_err(|e| anyhow::anyhow!("{e}"))?,

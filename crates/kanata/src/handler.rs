@@ -330,9 +330,9 @@ pub async fn handle(ctx: Arc<ConnCtx>, mut req: Request<Incoming>) -> Response<B
         }
     };
     let upstream_started = Instant::now();
-    let response = ctx
-        .pool
-        .send(
+    let response = tokio::time::timeout(
+        app.settings.limits.upstream_timeout.0,
+        ctx.pool.send(
             &app.upstream,
             &host,
             ctx.port,
@@ -340,10 +340,16 @@ pub async fn handle(ctx: Arc<ConnCtx>, mut req: Request<Incoming>) -> Response<B
             verdict.allow_private(),
             upgrade,
             upstream_req,
-        )
-        .await;
+        ),
+    )
+    .await
+    .unwrap_or(Err(UpstreamError::Timeout));
     let mut response = match response {
         Ok(r) => r,
+        Err(UpstreamError::Timeout) => {
+            record.error = Some("the upstream did not answer in time".into());
+            return error_response(&ctx, record, 504, "upstream timed out", started);
+        }
         Err(UpstreamError::Private(ip)) => {
             record.error = Some(format!("{host} resolves to {ip}"));
             return refuse(

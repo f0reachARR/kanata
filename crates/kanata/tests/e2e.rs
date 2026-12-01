@@ -135,6 +135,9 @@ env_refs = ["KANATA_TEST_"]
 [upstream]
 ca = ["{cert}"]
 connect_to = ["localhost:443={tls}", "localhost:80={plain}", "127.0.0.1:80={plain}"]
+[limits]
+handshake_timeout = "1s"
+upstream_timeout = "1s"
 [log]
 file = "{dir}/requests.jsonl"
 audit = "{dir}/audit.jsonl"
@@ -514,4 +517,37 @@ async fn forwards_streaming_bodies_that_pause() {
         .unwrap();
     let out = String::from_utf8_lossy(&buf[..n]);
     assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+}
+
+/// Slow clients and slow upstreams are cut off.
+#[tokio::test]
+async fn times_out_slow_peers() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let env = start().await;
+    // A request head that never ends.
+    let mut conn = tokio::net::TcpStream::connect(env.http()).await.unwrap();
+    conn.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+        .await
+        .unwrap();
+    let mut buf = vec![0u8; 1024];
+    let n = tokio::time::timeout(std::time::Duration::from_secs(5), conn.read(&mut buf))
+        .await
+        .expect("the connection stayed open")
+        .unwrap_or(0);
+    let out = String::from_utf8_lossy(&buf[..n]);
+    assert!(n == 0 || out.starts_with("HTTP/1.1 408"), "{out}");
+    // A TLS handshake that never ends.
+    let mut conn = tokio::net::TcpStream::connect(env.https()).await.unwrap();
+    // A ClientHello needs more than this.
+    conn.write_all(&[0x16, 0x03, 0x01, 0x02, 0x00])
+        .await
+        .unwrap();
+    let n = tokio::time::timeout(std::time::Duration::from_secs(15), conn.read(&mut buf))
+        .await
+        .expect("the TLS connection stayed open")
+        .unwrap_or(0);
+    assert_eq!(n, 0);
+    // An upstream that does not answer in time.
+    let reply = send(env.http(), None, "127.0.0.1", "GET", "/slow", &[], "").await;
+    assert_eq!(reply.status, 504);
 }

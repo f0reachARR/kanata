@@ -529,11 +529,16 @@ pub async fn serve_tcp(app: Arc<App>, listener: TcpListener) {
         let (app, limiter) = (app.clone(), limiter.clone());
         tokio::spawn(async move {
             loop {
-                let Ok(len) = stream.read_u16().await else {
+                // Idle or slow connections are closed.
+                let limit = std::time::Duration::from_secs(10);
+                let Ok(Ok(len)) = tokio::time::timeout(limit, stream.read_u16()).await else {
                     return;
                 };
                 let mut query = vec![0u8; len as usize];
-                if stream.read_exact(&mut query).await.is_err() {
+                if !matches!(
+                    tokio::time::timeout(limit, stream.read_exact(&mut query)).await,
+                    Ok(Ok(_))
+                ) {
                     return;
                 }
                 let Some(reply) = answer(&app, &limiter, peer.ip(), &query).await else {

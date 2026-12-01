@@ -24,6 +24,9 @@ pub struct Upstream {
 async fn echo(
     mut req: Request<Incoming>,
 ) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
+    if req.uri().path() == "/slow" {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    }
     // Answers before reading the body (like a streaming server).
     if req.uri().path() == "/early" {
         return Ok(Response::new(Full::new(Bytes::from_static(b"\"early\""))));
