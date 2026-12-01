@@ -470,3 +470,27 @@ async fn refuses_other_upgrades() {
         reply.body
     );
 }
+
+/// `te: trailers` and request trailers reach the upstream (gRPC needs both), also when the body
+/// was read for inspection.
+#[tokio::test]
+async fn keeps_te_trailers_and_request_trailers() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let env = start().await;
+    let mut conn = tokio::net::TcpStream::connect(env.http()).await.unwrap();
+    conn.write_all(
+        b"POST /rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nTE: trailers\r\nTrailer: x-check\r\n\
+          Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+          5\r\nhello\r\n0\r\nx-check: done\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut out = String::new();
+    conn.read_to_string(&mut out).await.unwrap();
+    assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+    let json: serde_json::Value =
+        serde_json::from_str(&out[out.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+    assert_eq!(json["headers"]["te"], "trailers", "{json}");
+    assert_eq!(json["body"], "hello");
+    assert_eq!(json["trailers"]["x-check"], "done", "{json}");
+}

@@ -49,18 +49,24 @@ async fn echo(
         .iter()
         .map(|(n, v)| (n.to_string(), String::from_utf8_lossy(v.as_bytes()).into()))
         .collect();
-    let body = req
-        .into_body()
-        .collect()
-        .await
-        .map(|b| b.to_bytes())
+    let collected = req.into_body().collect().await.ok();
+    let trailers: serde_json::Map<String, serde_json::Value> = collected
+        .as_ref()
+        .and_then(|c| c.trailers())
+        .map(|t| {
+            t.iter()
+                .map(|(n, v)| (n.to_string(), String::from_utf8_lossy(v.as_bytes()).into()))
+                .collect()
+        })
         .unwrap_or_default();
+    let body = collected.map(|c| c.to_bytes()).unwrap_or_default();
     let mut response = Response::new(Full::new(Bytes::from(
         serde_json::json!({
             "method": method,
             "uri": uri,
             "headers": headers,
             "body": String::from_utf8_lossy(&body),
+            "trailers": trailers,
         })
         .to_string(),
     )));

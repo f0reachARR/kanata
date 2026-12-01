@@ -26,7 +26,6 @@ const HOP_BY_HOP: &[&str] = &[
     "proxy-authenticate",
     "proxy-authorization",
     "te",
-    "trailer",
     "transfer-encoding",
     "upgrade",
 ];
@@ -178,7 +177,7 @@ pub async fn handle(ctx: Arc<ConnCtx>, mut req: Request<Incoming>) -> Response<B
     };
     let view = match &read {
         Some(ReadBody::Empty) => BodyView::Empty,
-        Some(ReadBody::Complete(b)) => BodyView::Complete(b),
+        Some(ReadBody::Complete(b, _)) => BodyView::Complete(b),
         Some(ReadBody::TooLarge(..)) => BodyView::TooLarge,
         None => BodyView::Skipped,
     };
@@ -230,7 +229,7 @@ pub async fn handle(ctx: Arc<ConnCtx>, mut req: Request<Incoming>) -> Response<B
     let mut headers = headers;
     let mut path_and_query = path_and_query;
     let mut body_bytes: Option<Vec<u8>> = match (&read, plan.touches_body()) {
-        (Some(ReadBody::Complete(b)), true) => Some(b.to_vec()),
+        (Some(ReadBody::Complete(b, _)), true) => Some(b.to_vec()),
         _ => None,
     };
     let refs: Vec<Option<&[u8]>> = values
@@ -281,7 +280,10 @@ pub async fn handle(ctx: Arc<ConnCtx>, mut req: Request<Incoming>) -> Response<B
         .uri(path_and_query.as_str());
     for (name, value) in &headers {
         let lower = name.as_str();
+        // `te: trailers` is end-to-end in practice (gRPC needs it); other `te` values are not.
+        let te_trailers = lower == "te" && value.trim_ascii().eq_ignore_ascii_case(b"trailers");
         if HOP_BY_HOP.contains(&lower)
+            && !te_trailers
             && !(upgrade && (lower == "upgrade" || lower == "connection"))
         {
             continue;
@@ -308,7 +310,7 @@ pub async fn handle(ctx: Arc<ConnCtx>, mut req: Request<Incoming>) -> Response<B
             builder = builder.header(http::header::CONTENT_LENGTH, changed.len());
             body::full(changed)
         }
-        (None, Some(ReadBody::Complete(b)), _) => body::full(b),
+        (None, Some(ReadBody::Complete(b, trailers)), _) => body::with_trailers(b, trailers),
         (None, Some(ReadBody::TooLarge(prefix, rest)), _) => body::prefixed(prefix, rest),
         (None, Some(ReadBody::Empty), _) => body::empty(),
         (None, None, Some(incoming)) => body::incoming(incoming),

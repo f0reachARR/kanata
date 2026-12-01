@@ -35,7 +35,8 @@ pub fn json(status: u16, value: &serde_json::Value) -> http::Response<Body> {
 /// A request body read for inspection.
 pub enum ReadBody {
     Empty,
-    Complete(Bytes),
+    /// The whole body and its trailers.
+    Complete(Bytes, Option<http::HeaderMap>),
     /// Larger than the limit: what was read, and the rest.
     TooLarge(Vec<Bytes>, Incoming),
 }
@@ -52,25 +53,45 @@ pub async fn read_limited(mut body: Incoming, limit: usize) -> Result<ReadBody, 
     }
     let mut chunks: Vec<Bytes> = Vec::new();
     let mut total = 0;
+    let mut trailers = None;
     while let Some(frame) = body.frame().await {
-        let frame = frame?;
-        if let Ok(data) = frame.into_data() {
-            total += data.len();
-            chunks.push(data);
-            if total > limit {
-                return Ok(ReadBody::TooLarge(chunks, body));
+        match frame?.into_data() {
+            Ok(data) => {
+                total += data.len();
+                chunks.push(data);
+                if total > limit {
+                    return Ok(ReadBody::TooLarge(chunks, body));
+                }
+            }
+            Err(frame) => {
+                if let Ok(t) = frame.into_trailers() {
+                    trailers = Some(t);
+                }
             }
         }
-        // Trailers are dropped (rare in requests).
     }
-    if total == 0 {
+    if total == 0 && trailers.is_none() {
         return Ok(ReadBody::Empty);
     }
     let mut all = Vec::with_capacity(total);
     for c in chunks {
         all.extend_from_slice(&c);
     }
-    Ok(ReadBody::Complete(Bytes::from(all)))
+    Ok(ReadBody::Complete(Bytes::from(all), trailers))
+}
+
+/// A complete body with its trailers, if any.
+pub fn with_trailers(bytes: Bytes, trailers: Option<http::HeaderMap>) -> Body {
+    match trailers {
+        None => full(bytes),
+        Some(t) => {
+            let frames = [
+                Ok::<_, BoxError>(Frame::data(bytes)),
+                Ok(Frame::trailers(t)),
+            ];
+            http_body_util::StreamBody::new(futures_util::stream::iter(frames)).boxed()
+        }
+    }
 }
 
 /// The chunks already read, then the rest of the body.
