@@ -1,0 +1,337 @@
+//! Runs the proxy in-process against a test upstream.
+#![allow(unsafe_code)]
+
+mod common;
+
+use std::path::PathBuf;
+
+use common::{send, start_upstream};
+use kanata::server::{self, Running};
+use kanata::settings::Settings;
+
+const REAL: &str = "real-secret-value-1234";
+
+struct Env {
+    running: Running,
+    dir: tempfile::TempDir,
+}
+
+impl Env {
+    fn ca(&self) -> PathBuf {
+        self.dir.path().join("state/ca.pem")
+    }
+
+    fn https(&self) -> std::net::SocketAddr {
+        self.running.https[0]
+    }
+
+    fn http(&self) -> std::net::SocketAddr {
+        self.running.http[0]
+    }
+
+    async fn placeholder(&self, slot: &str) -> String {
+        let reply = send(
+            self.http(),
+            None,
+            "proxy.internal",
+            "GET",
+            "/v1/placeholders",
+            &[],
+            "",
+        )
+        .await;
+        assert_eq!(reply.status, 200, "{:?}", reply.body);
+        reply.body["placeholders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["slot"] == slot)
+            .unwrap()["placeholder"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+}
+
+const CONFIG: &str = r#"
+api_version = "v1"
+
+[secret_sources.env]
+type = "env"
+cache_ttl = "0s"
+
+[secrets.key]
+source = "env"
+ref = "KANATA_TEST_KEY"
+
+[secrets.missing]
+source = "env"
+ref = "KANATA_TEST_MISSING"
+
+[rulesets.guard]
+[[rulesets.guard.rules]]
+hosts = ["localhost"]
+paths = ["/protected/**"]
+action = "deny"
+[[rulesets.guard.rules]]
+hosts = ["127.0.0.1"]
+action = "allow"
+allow_private = true
+
+[rulesets.api.slots.key]
+placeholder = "test-{id}"
+hints = { env = ["API_KEY"] }
+[[rulesets.api.inject]]
+slot = "key"
+hosts = ["localhost"]
+header = "x-api-key"
+allow_private = true
+refresh_on_status = [401]
+
+[rulesets.broken.slots.key]
+placeholder = "broken-{id}"
+[[rulesets.broken.inject]]
+slot = "key"
+hosts = ["localhost"]
+header = "x-broken"
+allow_private = true
+
+[profiles.p]
+rulesets = ["guard", "api", "broken"]
+hint = "ask for {host}"
+[profiles.p.secrets]
+"api.key" = "key"
+"broken.key" = "missing"
+
+[[clients]]
+name = "me"
+source = "127.0.0.1/32"
+profile = "p"
+"#;
+
+async fn start() -> Env {
+    // SAFETY of the test: the variable is only read by the proxy in this process.
+    unsafe { std::env::set_var("KANATA_TEST_KEY", REAL) };
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = start_upstream(dir.path()).await;
+    let config = dir.path().join("config.toml");
+    std::fs::write(&config, CONFIG).unwrap();
+    let settings: Settings = toml::from_str(&format!(
+        r#"
+state_dir = "{state}"
+mode = "static"
+config_file = "{config}"
+[listen]
+http = ["127.0.0.1:0"]
+https = ["127.0.0.1:0"]
+interception = "none"
+[admin]
+socket = "{dir}/admin.sock"
+metrics = "127.0.0.1:0"
+[private]
+allow = ["127.0.0.0/8"]
+[secrets]
+env_refs = ["KANATA_TEST_"]
+[upstream]
+ca = ["{cert}"]
+connect_to = ["localhost:443={tls}", "localhost:80={plain}", "127.0.0.1:80={plain}"]
+[log]
+file = "{dir}/requests.jsonl"
+audit = "{dir}/audit.jsonl"
+"#,
+        state = dir.path().join("state").display(),
+        config = config.display(),
+        dir = dir.path().display(),
+        cert = upstream.cert.display(),
+        tls = upstream.tls,
+        plain = upstream.plain,
+    ))
+    .unwrap();
+    let running = server::start(settings).await.unwrap();
+    Env { running, dir }
+}
+
+#[tokio::test]
+async fn proxies_and_injects() {
+    let env = start().await;
+    let ca = env.ca();
+    let ph = env.placeholder("api.key").await;
+    assert!(ph.starts_with("test-"));
+
+    // The placeholder is replaced on its host.
+    let reply = send(
+        env.https(),
+        Some(&ca),
+        "localhost",
+        "GET",
+        "/hello?x=1",
+        &[("x-api-key", &ph)],
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    assert_eq!(reply.body["headers"]["x-api-key"], REAL);
+    // The upstream speaks HTTP/2 here, so it sees the absolute form.
+    assert!(
+        reply.body["uri"]
+            .as_str()
+            .unwrap()
+            .ends_with("localhost/hello?x=1")
+    );
+
+    // A reflected value in a redirect goes back to the placeholder.
+    let reply = send(
+        env.https(),
+        Some(&ca),
+        "localhost",
+        "GET",
+        "/redirect",
+        &[("x-api-key", &ph)],
+        "",
+    )
+    .await;
+    let location = reply.headers["location"].to_str().unwrap();
+    assert!(
+        location.contains(&ph) && !location.contains(REAL),
+        "{location}"
+    );
+
+    // Requests without a placeholder are passed as is.
+    let reply = send(
+        env.https(),
+        Some(&ca),
+        "localhost",
+        "POST",
+        "/echo",
+        &[],
+        "hello",
+    )
+    .await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.body["body"], "hello");
+
+    // Logs never contain the real value.
+    let log = std::fs::read_to_string(env.dir.path().join("requests.jsonl")).unwrap();
+    assert!(log.contains("\"client\":\"me\""));
+    assert!(log.contains("api/inject/0"));
+    assert!(!log.contains(REAL));
+    let audit = std::fs::read_to_string(env.dir.path().join("audit.jsonl")).unwrap();
+    assert!(audit.contains("\"secret\":\"key\""));
+    assert!(!audit.contains(REAL));
+}
+
+#[tokio::test]
+async fn blocks_with_reasons() {
+    let env = start().await;
+    let ca = env.ca();
+    let reason = |r: &common::Reply| r.body["reason"].as_str().unwrap_or_default().to_string();
+
+    let reply = send(
+        env.https(),
+        Some(&ca),
+        "localhost",
+        "GET",
+        "/protected/x",
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(
+        (reply.status, reason(&reply).as_str()),
+        (403, "path-denied")
+    );
+    assert_eq!(reply.headers["x-kanata-reason"], "path-denied");
+
+    let reply = send(env.http(), None, "example.com", "GET", "/", &[], "").await;
+    assert_eq!(
+        (reply.status, reason(&reply).as_str()),
+        (403, "not-allowed")
+    );
+    assert_eq!(reply.body["hint"], "ask for example.com");
+
+    // Plain HTTP to the inject host is not allowed: injection is TLS only.
+    let ph = env.placeholder("api.key").await;
+    let reply = send(
+        env.http(),
+        None,
+        "localhost",
+        "GET",
+        "/",
+        &[("x-api-key", &ph)],
+        "",
+    )
+    .await;
+    assert_eq!(reason(&reply), "not-allowed");
+
+    // A placeholder to a host where it is not injected.
+    let reply = send(
+        env.http(),
+        None,
+        "127.0.0.1",
+        "GET",
+        "/",
+        &[("x-api-key", &ph)],
+        "",
+    )
+    .await;
+    assert_eq!(
+        (reply.status, reason(&reply).as_str()),
+        (403, "placeholder-to-unbound-host")
+    );
+    let reply = send(env.http(), None, "127.0.0.1", "GET", "/", &[], "").await;
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+
+    // A secret that cannot be fetched stops the request.
+    let broken = env.placeholder("broken.key").await;
+    let reply = send(
+        env.https(),
+        Some(&ca),
+        "localhost",
+        "GET",
+        "/",
+        &[("x-broken", &broken)],
+        "",
+    )
+    .await;
+    assert_eq!(
+        (reply.status, reason(&reply).as_str()),
+        (503, "secret-unavailable")
+    );
+
+    // The SNI and the Host must agree.
+    let reply = send(env.https(), Some(&ca), "localhost", "GET", "/", &[], "").await;
+    assert_eq!(reply.status, 200);
+}
+
+#[tokio::test]
+async fn serves_internal_endpoints_and_metrics() {
+    let env = start().await;
+    let reply = send(
+        env.http(),
+        None,
+        "proxy.internal",
+        "GET",
+        "/v1/whoami",
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(reply.body["client"], "me");
+    assert_eq!(reply.body["profile"], "p");
+    let reply = send(
+        env.http(),
+        None,
+        "proxy.internal",
+        "GET",
+        "/ca.pem",
+        &[],
+        "",
+    )
+    .await;
+    assert!(reply.body.as_str().unwrap().contains("BEGIN CERTIFICATE"));
+    let metrics = env.running.metrics.unwrap();
+    let reply = send(metrics, None, "x", "GET", "/readyz", &[], "").await;
+    assert_eq!(reply.status, 200);
+    let reply = send(metrics, None, "x", "GET", "/metrics", &[], "").await;
+    assert!(reply.body.as_str().unwrap().contains("kanata_generation"));
+}

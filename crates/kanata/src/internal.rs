@@ -1,0 +1,199 @@
+//! The proxy's own host names: the CA, the client's placeholders, and forwarding to other servers
+//! (for features outside the proxy, like chloe's requests to people).
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use http::{HeaderValue, Request, Response};
+use hyper::body::Incoming;
+use hyper_util::rt::TokioIo;
+use kanata_policy::{ClientMatch, Effective};
+
+use crate::body;
+use crate::handler::bytes_response;
+use crate::log::RequestRecord;
+use crate::proxy::ConnCtx;
+use crate::settings::Forward;
+use crate::state::now_unix;
+use crate::upstream::Body;
+
+/// The header with the client's name on forwarded requests. A value sent by the client is removed.
+pub const CLIENT_HEADER: &str = "x-proxy-client";
+
+fn current(ctx: &ConnCtx) -> Option<(String, Arc<Effective>)> {
+    if ctx.blocked.is_some() {
+        return None;
+    }
+    let snapshot = ctx.app.snapshot();
+    let matched = snapshot.client_for(ctx.source, now_unix());
+    match &matched {
+        ClientMatch::Client(_) | ClientMatch::Default { .. }
+            if matched.name() == ctx.client.as_deref() =>
+        {
+            Some((matched.name()?.to_string(), matched.effective()?.clone()))
+        }
+        _ => None,
+    }
+}
+
+pub async fn handle(
+    ctx: &ConnCtx,
+    req: Request<Incoming>,
+    mut record: RequestRecord,
+    started: Instant,
+) -> Response<Body> {
+    let app = &ctx.app;
+    record.decision = "internal".into();
+    record.phase = "finished";
+    let path = req.uri().path().to_string();
+    let response = match (req.method().as_str(), path.as_str()) {
+        ("GET", "/ca.pem") => {
+            bytes_response("application/x-pem-file", app.ca.published_pem.clone())
+        }
+        ("GET", "/v1/whoami") => match current(ctx) {
+            Some((client, effective)) => body::json(
+                200,
+                &serde_json::json!({
+                    "client": client,
+                    "profile": effective.profile,
+                    "generation": app.generation(),
+                    "source": ctx.source.to_string(),
+                }),
+            ),
+            None => unknown(),
+        },
+        ("GET", "/v1/placeholders") => match current(ctx) {
+            Some((client, effective)) => match app.placeholders_for(&client, &effective).await {
+                Ok(list) => {
+                    let items: Vec<serde_json::Value> = effective
+                        .slots
+                        .iter()
+                        .filter_map(|slot| {
+                            let p = list.iter().find(|p| p.slot == slot.key)?;
+                            Some(serde_json::json!({
+                                "slot": slot.key,
+                                "ruleset": slot.ruleset,
+                                "name": slot.slot,
+                                "placeholder": p.value,
+                                "hints": slot.hints,
+                            }))
+                        })
+                        .collect();
+                    body::json(200, &serde_json::json!({ "placeholders": items }))
+                }
+                Err(error) => {
+                    record.error = Some(error.to_string());
+                    body::json(
+                        503,
+                        &serde_json::json!({ "error": "the store is not available" }),
+                    )
+                }
+            },
+            None => unknown(),
+        },
+        _ => body::json(404, &serde_json::json!({ "error": "no such endpoint" })),
+    };
+    record.status = Some(response.status().as_u16());
+    record.duration_ms = Some(started.elapsed().as_millis() as u64);
+    app.logger.request(record);
+    response
+}
+
+fn unknown() -> Response<Body> {
+    body::json(
+        403,
+        &serde_json::json!({ "error": "blocked by kanata", "reason": "client-unknown" }),
+    )
+}
+
+/// Forwards a request to the server configured for an internal host name, with the client's name.
+pub async fn forward(
+    ctx: &ConnCtx,
+    req: Request<Incoming>,
+    target: &Forward,
+    mut record: RequestRecord,
+    started: Instant,
+) -> Response<Body> {
+    let app = &ctx.app;
+    record.decision = "internal".into();
+    record.phase = "finished";
+    let Some((client, _)) = current(ctx) else {
+        record.status = Some(403);
+        app.logger.request(record);
+        return unknown();
+    };
+    let (mut parts, incoming) = req.into_parts();
+    parts.headers.remove(CLIENT_HEADER);
+    if let Ok(v) = HeaderValue::from_str(&client) {
+        parts.headers.insert(CLIENT_HEADER, v);
+    }
+    for name in [
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ] {
+        parts.headers.remove(name);
+    }
+    let pq = parts
+        .uri
+        .path_and_query()
+        .map_or("/", |p| p.as_str())
+        .to_string();
+    parts.uri = match pq.parse() {
+        Ok(u) => u,
+        Err(_) => return body::json(400, &serde_json::json!({ "error": "invalid path" })),
+    };
+    parts.version = http::Version::HTTP_11;
+    let request = Request::from_parts(parts, body::incoming(incoming));
+    let result = async {
+        if let Some(path) = target.to.strip_prefix("unix:") {
+            let stream = tokio::net::UnixStream::connect(path).await?;
+            send(stream, request).await
+        } else {
+            let addr = target
+                .to
+                .trim_start_matches("http://")
+                .trim_end_matches('/');
+            let stream = tokio::net::TcpStream::connect(addr).await?;
+            send(stream, request).await
+        }
+    }
+    .await;
+    let response = match result {
+        Ok(r) => {
+            let (parts, incoming) = r.into_parts();
+            Response::from_parts(parts, body::incoming(incoming))
+        }
+        Err(error) => {
+            record.error = Some(error.to_string());
+            body::json(
+                502,
+                &serde_json::json!({ "error": "the forward target is not reachable" }),
+            )
+        }
+    };
+    record.status = Some(response.status().as_u16());
+    record.duration_ms = Some(started.elapsed().as_millis() as u64);
+    app.logger.request(record);
+    response
+}
+
+async fn send<S>(stream: S, request: Request<Body>) -> std::io::Result<Response<Incoming>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(std::io::Error::other)?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    sender
+        .send_request(request)
+        .await
+        .map_err(std::io::Error::other)
+}

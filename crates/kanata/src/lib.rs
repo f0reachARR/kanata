@@ -1,0 +1,16 @@
+//! kanata: a transparent egress proxy with allowlists and secret injection.
+
+pub mod body;
+pub mod ca;
+pub mod dns;
+pub mod handler;
+pub mod health;
+pub mod internal;
+pub mod log;
+pub mod metrics;
+pub mod proxy;
+pub mod server;
+pub mod settings;
+pub mod source;
+pub mod state;
+pub mod upstream;

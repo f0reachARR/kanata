@@ -1,0 +1,171 @@
+//! Body helpers.
+
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Instant;
+
+use bytes::Bytes;
+use http_body_util::{BodyExt as _, Empty, Full};
+use hyper::body::{Body as _, Frame, Incoming, SizeHint};
+
+use crate::log::{Logger, RequestRecord};
+use crate::upstream::{Body, BoxError};
+
+pub fn full(bytes: impl Into<Bytes>) -> Body {
+    Full::new(bytes.into()).map_err(|e| match e {}).boxed()
+}
+
+pub fn empty() -> Body {
+    Empty::new().map_err(|e| match e {}).boxed()
+}
+
+pub fn incoming(body: Incoming) -> Body {
+    body.map_err(|e| Box::new(e) as BoxError).boxed()
+}
+
+pub fn json(status: u16, value: &serde_json::Value) -> http::Response<Body> {
+    http::Response::builder()
+        .status(status)
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(full(value.to_string()))
+        .expect("response")
+}
+
+/// A request body read for inspection.
+pub enum ReadBody {
+    Empty,
+    Complete(Bytes),
+    /// Larger than the limit: what was read, and the rest.
+    TooLarge(Vec<Bytes>, Incoming),
+}
+
+/// Reads a body up to `limit` bytes (including bodies of unknown size).
+pub async fn read_limited(mut body: Incoming, limit: usize) -> Result<ReadBody, hyper::Error> {
+    if body.is_end_stream() {
+        return Ok(ReadBody::Empty);
+    }
+    if let Some(len) = body.size_hint().exact()
+        && len as usize > limit
+    {
+        return Ok(ReadBody::TooLarge(vec![], body));
+    }
+    let mut chunks: Vec<Bytes> = Vec::new();
+    let mut total = 0;
+    while let Some(frame) = body.frame().await {
+        let frame = frame?;
+        if let Ok(data) = frame.into_data() {
+            total += data.len();
+            chunks.push(data);
+            if total > limit {
+                return Ok(ReadBody::TooLarge(chunks, body));
+            }
+        }
+        // Trailers are dropped (rare in requests).
+    }
+    if total == 0 {
+        return Ok(ReadBody::Empty);
+    }
+    let mut all = Vec::with_capacity(total);
+    for c in chunks {
+        all.extend_from_slice(&c);
+    }
+    Ok(ReadBody::Complete(Bytes::from(all)))
+}
+
+/// The chunks already read, then the rest of the body.
+pub fn prefixed(prefix: Vec<Bytes>, rest: Incoming) -> Body {
+    let head = futures_util::stream::iter(
+        prefix
+            .into_iter()
+            .map(|b| Ok::<_, BoxError>(Frame::data(b))),
+    );
+    let tail = http_body_util::BodyStream::new(rest.map_err(|e| Box::new(e) as BoxError));
+    let stream = futures_util::StreamExt::chain(head, tail);
+    http_body_util::StreamBody::new(stream).boxed()
+}
+
+/// A response body that records `finished` when it ends (or is dropped).
+pub struct Logged {
+    inner: Incoming,
+    bytes: u64,
+    record: Option<RequestRecord>,
+    logger: Arc<Logger>,
+    started: Instant,
+}
+
+impl Logged {
+    pub fn wrap(
+        inner: Incoming,
+        logger: Arc<Logger>,
+        record: RequestRecord,
+        started: Instant,
+    ) -> Body {
+        Self {
+            inner,
+            bytes: 0,
+            record: Some(record),
+            logger,
+            started,
+        }
+        .boxed()
+    }
+
+    fn finish(&mut self, error: Option<String>) {
+        if let Some(mut record) = self.record.take() {
+            record.phase = "finished";
+            record.response_bytes = Some(self.bytes);
+            record.duration_ms = Some(self.started.elapsed().as_millis() as u64);
+            if error.is_some() {
+                record.error = error;
+            }
+            self.logger.request(record);
+        }
+    }
+}
+
+impl hyper::body::Body for Logged {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        match Pin::new(&mut self.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(d) = frame.data_ref() {
+                    self.bytes += d.len() as u64;
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(Some(Err(e))) => {
+                self.finish(Some(e.to_string()));
+                Poll::Ready(Some(Err(Box::new(e))))
+            }
+            Poll::Ready(None) => {
+                self.finish(None);
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl Drop for Logged {
+    fn drop(&mut self) {
+        if self.record.is_some() {
+            // The server may stop polling once the body reports its end.
+            let error = (!self.inner.is_end_stream()).then(|| "the client went away".to_string());
+            self.finish(error);
+        }
+    }
+}

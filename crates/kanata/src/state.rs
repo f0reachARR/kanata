@@ -1,0 +1,661 @@
+//! The running proxy's state: the current snapshot, the store, secrets, placeholders and open
+//! connections.
+//!
+//! Every change goes through the store. [`App::watch_store`] receives the store's events (including
+//! the changes this process made) and switches the snapshot atomically: requests in flight finish
+//! with the snapshot they started with, and the next request uses the new one.
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use anyhow::Result;
+use arc_swap::ArcSwap;
+use kanata_policy::compile::{affected_clients, diff_warnings, purged_clients};
+use kanata_policy::eval::{Connection, Head, Placeholder};
+use kanata_policy::{ClientMatch, Config, Effective, Report, Snapshot, compile};
+use kanata_secrets::{BuildContext, Configurator, Secrets};
+use kanata_store::{Event, NewCommit, PlaceholderKey, Store};
+use rand::Rng as _;
+use rand::distr::Alphanumeric;
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+
+use crate::ca::Ca;
+use crate::log::{Audit, Logger};
+use crate::metrics::Metrics;
+use crate::settings::Settings;
+use crate::upstream::Upstream;
+
+pub fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or_default()
+}
+
+pub struct App {
+    pub settings: Settings,
+    pub policy_settings: kanata_policy::Settings,
+    pub store: Arc<dyn Store>,
+    pub secrets: Secrets,
+    configurator: Configurator,
+    build_ctx: BuildContext,
+    snapshot: ArcSwap<Snapshot>,
+    /// False when the stored configuration cannot be used: every request is then refused with
+    /// `store-unavailable`.
+    config_ok: AtomicBool,
+    /// The listeners are up.
+    listening: AtomicBool,
+    /// The last sequence number seen from the store.
+    seen: AtomicU64,
+    applied: watch::Sender<u64>,
+    pub ca: Arc<Ca>,
+    tls_server: Arc<rustls::ServerConfig>,
+    pub logger: Arc<Logger>,
+    pub placeholders: Placeholders,
+    pub conns: Registry,
+    pub upstream: Upstream,
+    pub fake_ip: Option<Arc<crate::dns::FakeIp>>,
+    pub metrics: Metrics,
+    pub node: String,
+    /// Errors of the last application (for `/readyz` and the admin API).
+    pub source_errors: Mutex<Vec<(String, String)>>,
+}
+
+/// Why a change was refused.
+#[derive(Debug)]
+pub enum CommitError {
+    /// Validation found errors.
+    Invalid(Report),
+    /// `If-Match` did not match.
+    Conflict {
+        current: u64,
+    },
+    /// Static mode: the API does not change the configuration.
+    ReadOnly,
+    Store(String),
+}
+
+/// The result of a (possibly dry-run) change.
+#[derive(Debug, serde::Serialize)]
+pub struct CommitResult {
+    pub generation: u64,
+    pub report: Report,
+    pub affected_clients: Vec<String>,
+    pub dry_run: bool,
+}
+
+impl App {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        settings: Settings,
+        store: Arc<dyn Store>,
+        ca: Arc<Ca>,
+        logger: Arc<Logger>,
+        upstream: Upstream,
+        fake_ip: Option<Arc<crate::dns::FakeIp>>,
+    ) -> Arc<Self> {
+        let policy_settings = settings.policy_settings();
+        let node = settings.node_name();
+        let build_ctx = BuildContext::default();
+        let mut tls_server = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(crate::ca::Resolver(ca.clone())));
+        tls_server.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        Arc::new(Self {
+            settings,
+            policy_settings,
+            store,
+            secrets: Secrets::default(),
+            configurator: Configurator::default(),
+            build_ctx,
+            snapshot: ArcSwap::from_pointee(Snapshot::empty()),
+            config_ok: AtomicBool::new(false),
+            listening: AtomicBool::new(false),
+            seen: AtomicU64::new(0),
+            applied: watch::Sender::new(0),
+            ca,
+            tls_server: Arc::new(tls_server),
+            logger,
+            placeholders: Placeholders::default(),
+            conns: Registry::default(),
+            upstream,
+            fake_ip,
+            metrics: Metrics::default(),
+            node,
+            source_errors: Mutex::default(),
+        })
+    }
+
+    pub fn tls_server_config(&self) -> Arc<rustls::ServerConfig> {
+        self.tls_server.clone()
+    }
+
+    pub fn snapshot(&self) -> Arc<Snapshot> {
+        self.snapshot.load_full()
+    }
+
+    pub fn config_ok(&self) -> bool {
+        self.config_ok.load(Ordering::Acquire)
+    }
+
+    pub fn set_ready(&self) {
+        self.listening.store(true, Ordering::Release);
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.listening.load(Ordering::Acquire) && self.config_ok()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.snapshot.load().generation
+    }
+
+    /// Loads the configuration in the store (at startup).
+    pub async fn load(&self) -> Result<()> {
+        let latest = self.store.current().await?;
+        self.seen.store(
+            latest.as_ref().map_or(0, |c| c.generation),
+            Ordering::Release,
+        );
+        self.apply_current().await;
+        Ok(())
+    }
+
+    /// Compiles and switches to the store's current configuration.
+    async fn apply_current(&self) {
+        let committed = match self.store.current().await {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                // Nothing committed yet: an empty configuration blocks everything.
+                self.switch(Snapshot::empty()).await;
+                return;
+            }
+            Err(error) => {
+                tracing::error!("cannot read the store: {error}");
+                self.config_ok.store(false, Ordering::Release);
+                return;
+            }
+        };
+        let config = match Config::from_json(committed.config.as_bytes()) {
+            Ok(c) => c,
+            Err(error) => {
+                tracing::error!(
+                    generation = committed.generation,
+                    "cannot read the stored configuration: {error}"
+                );
+                self.config_ok.store(false, Ordering::Release);
+                return;
+            }
+        };
+        let (snapshot, report) = compile(&config, &self.policy_settings);
+        let Some(mut snapshot) = snapshot else {
+            tracing::error!(
+                generation = committed.generation,
+                "the stored configuration is not valid with these settings: {:?}",
+                report.errors.iter().map(|e| &e.message).collect::<Vec<_>>()
+            );
+            self.config_ok.store(false, Ordering::Release);
+            return;
+        };
+        snapshot.generation = committed.generation;
+        self.switch(snapshot).await;
+    }
+
+    async fn switch(&self, snapshot: Snapshot) {
+        let new = Arc::new(snapshot);
+        let old = self.snapshot.swap(new.clone());
+        self.config_ok.store(true, Ordering::Release);
+        let generation = new.generation;
+        tracing::info!(
+            generation,
+            clients = new.clients.len(),
+            "applied the configuration"
+        );
+
+        // Secret sources.
+        let errors = self
+            .configurator
+            .apply(&self.secrets, &new.config.secret_sources, &self.build_ctx)
+            .await;
+        for (name, error) in &errors {
+            tracing::error!(source = %name, "cannot set up the secret source: {error}");
+        }
+        *self.source_errors.lock().expect("lock") = errors;
+        // Clients that changed or went away.
+        for client in affected_clients(&old, &new) {
+            self.secrets.drop_client(&client);
+        }
+        for client in purged_clients(&old.config, &new.config) {
+            self.placeholders.forget(&client);
+            self.logger.forget(&client);
+            if let Some(f) = &self.fake_ip {
+                f.forget(&client);
+            }
+        }
+        // Connections that the new configuration no longer allows.
+        let cut = self.conns.reevaluate(&new, now_unix());
+        if cut > 0 {
+            tracing::info!(
+                generation,
+                connections = cut,
+                "closed connections the configuration no longer allows"
+            );
+        }
+        if let Err(error) = self.store.report_applied(&self.node, generation).await {
+            tracing::warn!("cannot report the applied generation: {error}");
+        }
+        self.metrics.generation.store(generation, Ordering::Relaxed);
+        self.applied.send_replace(generation);
+    }
+
+    /// Follows the store's events forever.
+    pub async fn watch_store(self: Arc<Self>) {
+        loop {
+            let after = self.seen.load(Ordering::Acquire);
+            match self.store.watch(after).await {
+                Ok(events) => {
+                    let mut config_changed = false;
+                    for (seq, event) in events {
+                        match event {
+                            Event::Config => config_changed = true,
+                            Event::RefreshSecret(name) => {
+                                tracing::info!(secret = %name, "dropping the cached value");
+                                self.secrets.refresh(&name);
+                            }
+                        }
+                        self.seen.fetch_max(seq, Ordering::AcqRel);
+                    }
+                    if config_changed {
+                        self.apply_current().await;
+                    }
+                }
+                Err(error) => {
+                    tracing::error!("watching the store failed: {error}");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        }
+    }
+
+    /// Closes connections of clients that expired, periodically.
+    pub async fn expire_clients(self: Arc<Self>) {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tick.tick().await;
+            let snapshot = self.snapshot();
+            let now = now_unix();
+            if snapshot
+                .clients
+                .iter()
+                .any(|c| c.expires_at.is_some_and(|t| t <= now))
+            {
+                self.conns.reevaluate(&snapshot, now);
+            }
+        }
+    }
+
+    /// Validates a configuration and, unless `dry_run`, commits it when the current generation
+    /// is `expected` (any generation when `None`). Waits until this process applied it.
+    pub async fn commit(
+        &self,
+        config: Config,
+        expected: Option<u64>,
+        actor: &str,
+        change: &str,
+        dry_run: bool,
+    ) -> Result<CommitResult, CommitError> {
+        let current = self.snapshot();
+        let (snapshot, mut report) = compile(&config, &self.policy_settings);
+        diff_warnings(&current.config, &config, &mut report);
+        let Some(snapshot) = snapshot else {
+            return Err(CommitError::Invalid(report));
+        };
+        // Warn about references that cannot be read now (the change is applied anyway).
+        if !dry_run {
+            self.check_sources(&config, &mut report).await;
+        }
+        let affected = affected_clients(&current, &snapshot);
+        if dry_run {
+            return Ok(CommitResult {
+                generation: current.generation,
+                report,
+                affected_clients: affected,
+                dry_run: true,
+            });
+        }
+        let base = match expected {
+            Some(g) => g,
+            None => self
+                .store
+                .current()
+                .await
+                .map_err(|e| CommitError::Store(e.to_string()))?
+                .map_or(0, |c| c.generation),
+        };
+        let json = serde_json::to_string(&config).map_err(|e| CommitError::Store(e.to_string()))?;
+        let generation = self
+            .store
+            .commit(
+                base,
+                NewCommit {
+                    config: json,
+                    actor: actor.to_string(),
+                    change: change.to_string(),
+                    purge_clients: purged_clients(&current.config, &config),
+                },
+            )
+            .await
+            .map_err(|e| match e {
+                kanata_store::Error::Conflict { current } => CommitError::Conflict { current },
+                other => CommitError::Store(other.to_string()),
+            })?;
+        self.logger.audit(Audit::Config {
+            actor: actor.to_string(),
+            change: change.to_string(),
+            generation,
+        });
+        self.wait_applied(generation).await;
+        Ok(CommitResult {
+            generation,
+            report,
+            affected_clients: affected,
+            dry_run: false,
+        })
+    }
+
+    /// Waits until this process applied `generation` (or a later one).
+    pub async fn wait_applied(&self, generation: u64) {
+        let mut rx = self.applied.subscribe();
+        let _ =
+            tokio::time::timeout(Duration::from_secs(10), rx.wait_for(|g| *g >= generation)).await;
+    }
+
+    /// Tries to read every secret reference once and adds a warning for those that fail.
+    async fn check_sources(&self, config: &Config, report: &mut Report) {
+        let probe = Secrets::default();
+        let errors = Configurator::default()
+            .apply(&probe, &config.secret_sources, &self.build_ctx)
+            .await;
+        for (name, error) in errors {
+            report.warn(
+                kanata_policy::Issue::new("source-unavailable", error)
+                    .resource(format!("secret_sources.{name}")),
+            );
+        }
+        for (name, secret) in &config.secrets {
+            let request = kanata_secrets::ResolveRequest {
+                secret: name.clone(),
+                reference: secret.reference.clone(),
+                field: secret.field.clone(),
+                client: String::new(),
+                profile: String::new(),
+                ruleset: String::new(),
+                slot: String::new(),
+                keys: Default::default(),
+            };
+            // Per-request sources answer per client; only built-in sources are probed.
+            let per_request = config
+                .secret_sources
+                .get(&secret.source)
+                .is_some_and(|s| s.kind == kanata_policy::config::SourceType::Grpc);
+            if per_request {
+                continue;
+            }
+            if let Err(error) = probe.get(&secret.source, &request).await {
+                report.warn(
+                    kanata_policy::Issue::new(
+                        "secret-unreadable",
+                        format!("secret {name:?} cannot be read now: {error}"),
+                    )
+                    .resource(format!("secrets.{name}")),
+                );
+            }
+        }
+    }
+
+    /// The placeholders of a client, issuing missing ones.
+    pub async fn placeholders_for(
+        &self,
+        client: &str,
+        effective: &Effective,
+    ) -> Result<Arc<Vec<Placeholder>>> {
+        self.placeholders
+            .get(self.store.as_ref(), client, effective)
+            .await
+    }
+}
+
+/// Issued placeholders, copied from the store.
+#[derive(Default)]
+pub struct Placeholders {
+    map: RwLock<HashMap<String, Arc<Vec<Placeholder>>>>,
+}
+
+fn random_id() -> String {
+    rand::rng()
+        .sample_iter(Alphanumeric)
+        .take(24)
+        .map(char::from)
+        .collect()
+}
+
+impl Placeholders {
+    async fn get(
+        &self,
+        store: &dyn Store,
+        client: &str,
+        effective: &Effective,
+    ) -> Result<Arc<Vec<Placeholder>>> {
+        if let Some(list) = self.map.read().expect("lock").get(client)
+            && effective
+                .slots
+                .iter()
+                .all(|s| list.iter().any(|p| p.slot == s.key))
+        {
+            return Ok(list.clone());
+        }
+        let mut list: Vec<Placeholder> = self
+            .map
+            .read()
+            .expect("lock")
+            .get(client)
+            .map(|l| l.as_ref().clone())
+            .unwrap_or_default();
+        for slot in &effective.slots {
+            if list.iter().any(|p| p.slot == slot.key) {
+                continue;
+            }
+            let key = PlaceholderKey {
+                client: client.to_string(),
+                slot: slot.key.clone(),
+                field: String::new(),
+            };
+            let mut attempts = 0;
+            let value = loop {
+                let candidate = slot.placeholder.replacen("{id}", &random_id(), 1);
+                match store.placeholder_get_or_create(&key, &candidate).await {
+                    Ok(v) => break v,
+                    Err(kanata_store::Error::Duplicate) if attempts < 5 => attempts += 1,
+                    Err(e) => return Err(e.into()),
+                }
+            };
+            list.push(Placeholder {
+                slot: slot.key.clone(),
+                value,
+            });
+        }
+        let list = Arc::new(list);
+        self.map
+            .write()
+            .expect("lock")
+            .insert(client.to_string(), list.clone());
+        Ok(list)
+    }
+
+    pub fn forget(&self, client: &str) {
+        self.map.write().expect("lock").remove(client);
+    }
+}
+
+/// What an open connection is, to decide whether a new configuration still allows it.
+#[derive(Debug, Clone)]
+pub enum ConnKind {
+    /// HTTP over a kept-alive connection: each request is checked on its own; only the client
+    /// matters here.
+    Http,
+    Passthrough {
+        host: String,
+        port: u16,
+    },
+    Tunnel {
+        host: String,
+        port: u16,
+    },
+    WebSocket {
+        host: String,
+        port: u16,
+        tls: bool,
+        method: String,
+        path: String,
+    },
+}
+
+struct ConnEntry {
+    client: Option<String>,
+    source: IpAddr,
+    kind: ConnKind,
+    cancel: CancellationToken,
+}
+
+/// Open connections.
+#[derive(Default)]
+pub struct Registry {
+    next: AtomicU64,
+    conns: Mutex<HashMap<u64, ConnEntry>>,
+}
+
+/// Removes the connection from the registry when dropped.
+pub struct ConnGuard<'a> {
+    registry: &'a Registry,
+    id: u64,
+    pub cancel: CancellationToken,
+}
+
+impl Drop for ConnGuard<'_> {
+    fn drop(&mut self) {
+        self.registry.conns.lock().expect("lock").remove(&self.id);
+    }
+}
+
+impl Registry {
+    pub fn register(
+        &self,
+        client: Option<String>,
+        source: IpAddr,
+        kind: ConnKind,
+    ) -> ConnGuard<'_> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let cancel = CancellationToken::new();
+        self.conns.lock().expect("lock").insert(
+            id,
+            ConnEntry {
+                client,
+                source,
+                kind,
+                cancel: cancel.clone(),
+            },
+        );
+        ConnGuard {
+            registry: self,
+            id,
+            cancel,
+        }
+    }
+
+    pub fn count(&self) -> usize {
+        self.conns.lock().expect("lock").len()
+    }
+
+    pub fn count_by_kind(&self) -> HashMap<&'static str, usize> {
+        let mut out = HashMap::new();
+        for c in self.conns.lock().expect("lock").values() {
+            let kind = match c.kind {
+                ConnKind::Http => "http",
+                ConnKind::Passthrough { .. } => "passthrough",
+                ConnKind::Tunnel { .. } => "tunnel",
+                ConnKind::WebSocket { .. } => "websocket",
+            };
+            *out.entry(kind).or_default() += 1;
+        }
+        out
+    }
+
+    /// Cancels the connections the snapshot no longer allows. Returns how many.
+    pub fn reevaluate(&self, snapshot: &Snapshot, now: i64) -> usize {
+        let conns = self.conns.lock().expect("lock");
+        let mut cut = 0;
+        for c in conns.values() {
+            if c.cancel.is_cancelled() {
+                continue;
+            }
+            let m = snapshot.client_for(c.source, now);
+            let allowed = match (&m, &c.client) {
+                (ClientMatch::Client(_) | ClientMatch::Default { .. }, Some(name))
+                    if m.name() == Some(name) =>
+                {
+                    still_allowed(m.effective().expect("effective"), &c.kind)
+                }
+                _ => false,
+            };
+            if !allowed {
+                c.cancel.cancel();
+                cut += 1;
+            }
+        }
+        cut
+    }
+}
+
+fn still_allowed(effective: &Effective, kind: &ConnKind) -> bool {
+    match kind {
+        ConnKind::Http => true,
+        ConnKind::Passthrough { host, port } => {
+            matches!(
+                effective.connection(Some(host), *port),
+                Connection::Passthrough(_)
+            )
+        }
+        ConnKind::Tunnel { host, port } => {
+            matches!(
+                effective.connection(Some(host), *port),
+                Connection::Tunnel(_)
+            )
+        }
+        ConnKind::WebSocket {
+            host,
+            port,
+            tls,
+            method,
+            path,
+        } => effective
+            .check(&Head {
+                host,
+                sni: tls.then_some(host.as_str()),
+                tls: *tls,
+                port: *port,
+                dns_name: None,
+                method,
+                path_and_query: path,
+                headers: &[],
+            })
+            .is_ok(),
+    }
+}
