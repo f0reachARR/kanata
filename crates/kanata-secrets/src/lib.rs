@@ -10,6 +10,7 @@ mod builtin;
 mod cache;
 mod configure;
 pub mod grpc;
+pub mod onepassword;
 
 use std::collections::BTreeMap;
 use std::fmt;

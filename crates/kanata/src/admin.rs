@@ -64,6 +64,7 @@ const CAPABILITIES: &[&str] = &[
     "sources.aws-ssm",
     "sources.aws-secretsmanager",
     "sources.grpc",
+    "sources.1password-connect",
     "dry-run",
     "validate",
     "evaluate",
