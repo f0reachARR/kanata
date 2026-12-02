@@ -14,7 +14,7 @@ pub use compile::{
     ClientMatch, CompiledClient, CompiledInject, CompiledRule, DnsMode, Effective, KeySource,
     Settings, Snapshot, compile,
 };
-pub use config::Config;
+pub use config::{Config, Sources};
 pub use issue::{Issue, Report};
 pub mod eval;
 

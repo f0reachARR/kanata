@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use crate::config::{
     Action, Assignment, AssignmentEntry, Config, InjectFormat, InjectIn, InjectMode, OnUnscannable,
-    ProfileMode, Rule, SourceType,
+    ProfileMode, Rule, SourceType, Sources,
 };
 use crate::host::{host_pattern_covers, hosts_overlap, valid_host_pattern};
 use crate::issue::{Issue, Report};
@@ -247,7 +247,7 @@ pub struct Effective {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CompiledClient {
     pub name: String,
-    pub source: IpNet,
+    pub source: Sources,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,
     pub effective: Arc<Effective>,
@@ -315,8 +315,9 @@ impl Snapshot {
         let best = self
             .clients
             .iter()
-            .filter(|c| c.source.contains(&ip))
-            .max_by_key(|c| c.source.prefix_len());
+            .filter_map(|c| Some((c, c.source.longest_match(&ip)?)))
+            .max_by_key(|(_, len)| *len)
+            .map(|(c, _)| c);
         match (best, &self.default) {
             (Some(c), _) if c.expires_at.is_some_and(|t| t <= now_unix) => ClientMatch::Expired(c),
             (Some(c), _) => ClientMatch::Client(c),
@@ -376,7 +377,7 @@ pub fn compile(config: &Config, settings: &Settings) -> (Option<Snapshot>, Repor
         );
         clients.push(CompiledClient {
             name: client.name.clone(),
-            source: client.source.trunc(),
+            source: client.source.clone(),
             expires_at: client.expires_at.as_ref().map(|t| t.unix),
             effective: Arc::new(effective),
         });
@@ -653,15 +654,16 @@ fn validate_resources(config: &Config, settings: &Settings, report: &mut Report)
                 Issue::new("duplicate-name", "two clients have the same name").resource(&res),
             );
         }
-        let source = client.source.trunc();
-        if let Some(other) = sources.insert(source, &client.name) {
-            report.error(
-                Issue::new(
-                    "duplicate-source",
-                    format!("source {source} is also used by client {other:?}"),
-                )
-                .resource(&res),
-            );
+        for &source in client.source.iter() {
+            if let Some(other) = sources.insert(source, &client.name) {
+                report.error(
+                    Issue::new(
+                        "duplicate-source",
+                        format!("source {source} is also used by client {other:?}"),
+                    )
+                    .resource(&res),
+                );
+            }
         }
         if !config.profiles.contains_key(&client.profile) {
             report.error(unknown_ref(&res, "profile", &client.profile));
@@ -1417,24 +1419,33 @@ fn check_effective(
 /// Warnings about a change from `old` to `new` (`nested-client-delete`).
 pub fn diff_warnings(old: &Config, new: &Config, report: &mut Report) {
     for removed in old.clients.iter().filter(|c| new.client(&c.name).is_none()) {
-        let source = removed.source.trunc();
         // A source inside another range falls back to the outer client.
-        if let Some(outer) = new
-            .clients
-            .iter()
-            .filter(|c| c.source.contains(&source) && c.source.prefix_len() < source.prefix_len())
-            .max_by_key(|c| c.source.prefix_len())
-        {
-            report.warn(
-                Issue::new(
-                    "nested-client-delete",
-                    format!(
-                        "after removing client {:?}, its addresses {} fall to client {:?}",
-                        removed.name, source, outer.name
-                    ),
-                )
-                .resource(format!("clients.{}", removed.name)),
-            );
+        for source in removed.source.iter() {
+            let outer = new
+                .clients
+                .iter()
+                .filter_map(|c| {
+                    let len = c
+                        .source
+                        .iter()
+                        .filter(|r| r.contains(source) && r.prefix_len() < source.prefix_len())
+                        .map(IpNet::prefix_len)
+                        .max()?;
+                    Some((c, len))
+                })
+                .max_by_key(|(_, len)| *len);
+            if let Some((outer, _)) = outer {
+                report.warn(
+                    Issue::new(
+                        "nested-client-delete",
+                        format!(
+                            "after removing client {:?}, its addresses {} fall to client {:?}",
+                            removed.name, source, outer.name
+                        ),
+                    )
+                    .resource(format!("clients.{}", removed.name)),
+                );
+            }
         }
     }
 }
@@ -1462,13 +1473,14 @@ pub fn affected_clients(old: &Snapshot, new: &Snapshot) -> Vec<String> {
     out.into_iter().collect()
 }
 
-/// Clients whose placeholders and connections must be dropped: removed, or whose source changed.
+/// Clients whose placeholders and connections must be dropped: removed, or that lost a source
+/// (adding one, like the IPv6 address of the same machine, keeps them).
 pub fn purged_clients(old: &Config, new: &Config) -> Vec<String> {
     old.clients
         .iter()
         .filter(|c| match new.client(&c.name) {
             None => true,
-            Some(n) => n.source.trunc() != c.source.trunc(),
+            Some(n) => !n.source.includes(&c.source),
         })
         .map(|c| c.name.clone())
         .collect()
@@ -1867,5 +1879,26 @@ action = "tunnel"
         let mut report = Report::default();
         diff_warnings(&old.config, &new.config, &mut report);
         assert_eq!(codes(&report.warnings), ["nested-client-delete"]);
+    }
+
+    #[test]
+    fn clients_with_several_sources() {
+        let one = "source = \"10.250.0.4/30\"";
+        assert!(BASE.contains(one));
+        let (old, _) = ok(BASE);
+        // Adding the IPv6 address of the same machine keeps the client's placeholders.
+        let (both, _) = ok(&BASE.replace(one, "source = [\"10.250.0.4/30\", \"fd00::4\"]"));
+        let c = both.client_for("fd00::4".parse().unwrap(), 0);
+        assert_eq!(c.name(), Some("ws-12"));
+        assert!(purged_clients(&old.config, &both.config).is_empty());
+        // Removing one of them drops them.
+        let (v6, _) = ok(&BASE.replace(one, "source = \"fd00::4\""));
+        assert_eq!(purged_clients(&both.config, &v6.config), ["ws-12"]);
+        // Every range of every client is checked for duplicates.
+        let (snap, report) = compile_toml(&format!(
+            "{BASE}\n[[clients]]\nname = \"other\"\nsource = [\"10.9.0.0/24\", \"10.250.0.4/30\"]\nprofile = \"team-a\"\n"
+        ));
+        assert!(snap.is_none());
+        assert!(codes(&report.errors).contains(&"duplicate-source"));
     }
 }

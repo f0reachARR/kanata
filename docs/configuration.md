@@ -251,12 +251,18 @@ secrets = { "github.token" = "gh-ws-12" }      # replaces the profile's assignme
 expires_at = "2026-12-31T00:00:00Z"
 ```
 
-`source` is an IP address or a CIDR range. The longest matching source wins; two clients cannot have the same range. Sources matching no
-client are refused unless `default_profile` is set (each address is then its own client).
+`source` is an IP address or a CIDR range, or a list of them. The longest matching range wins;
+two clients cannot have the same range. Sources matching no client are refused unless
+`default_profile` is set (each address is then its own client).
 
-An expired client keeps its range and every request from it is refused (`client-expired`); its
-placeholders and fake-ip addresses are dropped. Removing a client or changing its source drops
-its placeholders and closes its connections.
+A machine with both IPv4 and IPv6 addresses is one client with both
+(`source = ["10.250.0.4", "fd00:250::4"]`). With `dns.range6`, a client may ask for an AAAA
+record over IPv4 and connect over IPv6; the fake address is only valid for the client that asked,
+so two separate clients for the two addresses are refused with `direct-ip`.
+
+An expired client keeps its ranges and every request from it is refused (`client-expired`); its
+placeholders and fake-ip addresses are dropped. Removing a client or removing one of its ranges
+drops its placeholders and closes its connections; adding a range keeps them.
 
 ## Validation
 

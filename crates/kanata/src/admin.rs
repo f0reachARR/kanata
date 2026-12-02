@@ -876,7 +876,7 @@ async fn effective(State(app): State<Arc<App>>, UrlPath(name): UrlPath<String>) 
             with_etag(
                 Json(json!({
                     "client": name,
-                    "source": client.map(|c| c.source.to_string()),
+                    "source": client.map(|c| &c.source),
                     "expires_at": client.and_then(|c| c.expires_at),
                     "generation": snapshot.generation,
                     "effective": e,

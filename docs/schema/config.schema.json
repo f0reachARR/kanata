@@ -602,8 +602,8 @@
           "type": "string"
         },
         "source": {
-          "description": "An IP address or a CIDR range.",
-          "type": "string"
+          "description": "An IP address or a CIDR range, or a list of them (the IPv4 and IPv6 addresses of one\nmachine, for example).",
+          "$ref": "#/$defs/Sources"
         },
         "profile": {
           "type": "string"
@@ -639,6 +639,21 @@
         "name",
         "source",
         "profile"
+      ]
+    },
+    "Sources": {
+      "description": "An IP address or a CIDR range, or a non-empty list of them.",
+      "oneOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
+        }
       ]
     },
     "Timestamp": {

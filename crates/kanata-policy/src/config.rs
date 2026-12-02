@@ -453,10 +453,9 @@ impl<'de> Deserialize<'de> for Assignment {
 #[serde(deny_unknown_fields)]
 pub struct Client {
     pub name: String,
-    /// An IP address or a CIDR range.
-    #[schemars(with = "String")]
-    #[serde(deserialize_with = "address_or_range")]
-    pub source: IpNet,
+    /// An IP address or a CIDR range, or a list of them (the IPv4 and IPv6 addresses of one
+    /// machine, for example).
+    pub source: Sources,
     pub profile: String,
     /// Rulesets appended after the profile's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -469,14 +468,107 @@ pub struct Client {
     pub expires_at: Option<Timestamp>,
 }
 
+/// The address ranges of a client: one or more, kept truncated (`10.0.0.5/24` is `10.0.0.0/24`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sources(Vec<IpNet>);
+
+impl Sources {
+    /// Panics when `ranges` is empty.
+    pub fn new(ranges: Vec<IpNet>) -> Self {
+        assert!(!ranges.is_empty(), "a client has at least one source");
+        Self(ranges.into_iter().map(|r| r.trunc()).collect())
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &IpNet> {
+        self.0.iter()
+    }
+
+    /// The longest prefix among the ranges that contain `ip`.
+    pub fn longest_match(&self, ip: &std::net::IpAddr) -> Option<u8> {
+        self.0
+            .iter()
+            .filter(|r| r.contains(ip))
+            .map(IpNet::prefix_len)
+            .max()
+    }
+
+    /// Whether every range of `other` is also one of these.
+    pub fn includes(&self, other: &Sources) -> bool {
+        other.0.iter().all(|r| self.0.contains(r))
+    }
+}
+
+impl From<IpNet> for Sources {
+    fn from(range: IpNet) -> Self {
+        Self::new(vec![range])
+    }
+}
+
+impl std::fmt::Display for Sources {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let list: Vec<String> = self.0.iter().map(ToString::to_string).collect();
+        f.write_str(&list.join(", "))
+    }
+}
+
+impl Serialize for Sources {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        // One range is written as before, as a string.
+        match self.0.as_slice() {
+            [one] => one.serialize(s),
+            many => many.serialize(s),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Sources {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            One(String),
+            Many(Vec<String>),
+        }
+        let texts = match Repr::deserialize(d).map_err(|_| {
+            serde::de::Error::custom(
+                "source must be an IP address or CIDR range, or a list of them",
+            )
+        })? {
+            Repr::One(t) => vec![t],
+            Repr::Many(list) => list,
+        };
+        if texts.is_empty() {
+            return Err(serde::de::Error::custom("source must not be an empty list"));
+        }
+        let ranges = texts
+            .iter()
+            .map(|t| address_or_range(t).map_err(serde::de::Error::custom))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self::new(ranges))
+    }
+}
+
+impl JsonSchema for Sources {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Sources".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "An IP address or a CIDR range, or a non-empty list of them.",
+            "oneOf": [
+                { "type": "string" },
+                { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+            ],
+        })
+    }
+}
+
 /// Reads `10.0.0.1` as `10.0.0.1/32` (and an IPv6 address as `/128`), or a CIDR range.
-fn address_or_range<'de, D: Deserializer<'de>>(d: D) -> Result<IpNet, D::Error> {
-    let text = String::deserialize(d)?;
+fn address_or_range(text: &str) -> Result<IpNet, String> {
     text.parse::<IpNet>()
         .or_else(|_| text.parse::<std::net::IpAddr>().map(IpNet::from))
-        .map_err(|_| {
-            serde::de::Error::custom(format!("{text:?} is not an IP address or CIDR range"))
-        })
+        .map_err(|_| format!("{text:?} is not an IP address or CIDR range"))
 }
 
 /// An RFC 3339 timestamp kept as text plus its Unix time.
@@ -766,11 +858,43 @@ profile = "p"
         .unwrap();
         assert_eq!(config.clients[0].source.to_string(), "10.0.0.1/32");
         assert_eq!(config.clients[1].source.to_string(), "fd00::1/128");
+        // A single range is written back as a string.
+        let json = serde_json::to_value(&config.clients[0]).unwrap();
+        assert_eq!(json["source"], "10.0.0.1/32");
         let err = Config::from_toml(
             "api_version = \"v1\"\n[[clients]]\nname = \"a\"\nsource = \"x\"\nprofile = \"p\"",
         )
         .unwrap_err();
         assert!(err.contains("not an IP address or CIDR range"), "{err}");
+    }
+
+    #[test]
+    fn client_sources_may_be_lists() {
+        let config = Config::from_toml(
+            r#"
+api_version = "v1"
+[[clients]]
+name = "a"
+source = ["10.0.0.1", "fd00::1/64"]
+profile = "p"
+"#,
+        )
+        .unwrap();
+        let source = &config.clients[0].source;
+        assert_eq!(source.to_string(), "10.0.0.1/32, fd00::/64");
+        assert_eq!(source.longest_match(&"fd00::5".parse().unwrap()), Some(64));
+        assert_eq!(source.longest_match(&"10.0.0.2".parse().unwrap()), None);
+        let json = serde_json::to_value(&config.clients[0]).unwrap();
+        assert_eq!(
+            json["source"],
+            serde_json::json!(["10.0.0.1/32", "fd00::/64"])
+        );
+        for bad in ["[]", "[\"x\"]", "1"] {
+            let text = format!(
+                "api_version = \"v1\"\n[[clients]]\nname = \"a\"\nsource = {bad}\nprofile = \"p\""
+            );
+            assert!(Config::from_toml(&text).is_err(), "{bad}");
+        }
     }
 
     #[test]

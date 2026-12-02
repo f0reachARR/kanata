@@ -313,7 +313,7 @@ fn nft_rules(
         sources = cli::read_config(file)?
             .clients
             .iter()
-            .map(|c| c.source.trunc())
+            .flat_map(|c| c.source.iter().copied().collect::<Vec<_>>())
             .collect();
     }
     let script = kanata::nft::generate(&kanata::nft::Input {
