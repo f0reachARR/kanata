@@ -73,6 +73,9 @@ pub struct Injected {
     /// Why nothing was injected (`no-value`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skipped: Option<String>,
+    /// The broker's reason for `no-value` (logged only, never sent to the client).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -367,6 +370,20 @@ impl Logger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logs_why_a_broker_gave_no_value() {
+        let injected = Injected {
+            skipped: Some("no-value".into()),
+            reason: Some("no token for this app".into()),
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&injected).unwrap();
+        assert_eq!(json["skipped"], "no-value");
+        assert_eq!(json["reason"], "no token for this app");
+        let json = serde_json::to_value(Injected::default()).unwrap();
+        assert!(json.get("reason").is_none());
+    }
 
     #[test]
     fn formats_times() {

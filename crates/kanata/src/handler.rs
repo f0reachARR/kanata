@@ -584,8 +584,9 @@ async fn fetch_values(
                 });
                 match fetched.outcome {
                     Outcome::Value(v) => values.push(Some(v)),
-                    Outcome::NoValue(_) => {
+                    Outcome::NoValue(reason) => {
                         injected.skipped = Some("no-value".into());
+                        injected.reason = (!reason.is_empty()).then_some(reason);
                         values.push(None);
                     }
                 }
