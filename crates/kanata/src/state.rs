@@ -61,6 +61,9 @@ pub struct App {
     pub logger: Arc<Logger>,
     pub placeholders: Placeholders,
     pub conns: Registry,
+    /// Exchanges in progress: they finish even if their client goes away, and shutdown waits
+    /// for them.
+    pub rewrites: tokio_util::task::TaskTracker,
     pub upstream: Upstream,
     pub fake_ip: Option<Arc<crate::dns::FakeIp>>,
     pub metrics: Metrics,
@@ -166,6 +169,7 @@ impl App {
             logger,
             placeholders: Placeholders::default(),
             conns: Registry::default(),
+            rewrites: tokio_util::task::TaskTracker::new(),
             upstream,
             fake_ip,
             metrics: Metrics::default(),

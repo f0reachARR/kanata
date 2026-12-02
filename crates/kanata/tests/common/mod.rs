@@ -70,6 +70,30 @@ async fn echo(mut req: Request<Incoming>) -> Result<Response<Out>, std::convert:
             .body(full(Bytes::new()))
             .unwrap());
     }
+    // A token endpoint: new tokens on every call (rotation), and what it received.
+    if req.uri().path() == "/oauth/token" {
+        static ISSUED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = ISSUED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let body = req
+            .into_body()
+            .collect()
+            .await
+            .map(|c| c.to_bytes())
+            .unwrap_or_default();
+        return Ok(Response::builder()
+            .header("content-type", "application/json")
+            .body(full(
+                serde_json::json!({
+                    "access_token": format!("real-access-{n}"),
+                    "refresh_token": format!("real-refresh-{n}"),
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                    "received": String::from_utf8_lossy(&body),
+                })
+                .to_string(),
+            ))
+            .unwrap());
+    }
     let method = req.method().to_string();
     let uri = req.uri().to_string();
     let path = req.uri().path().to_string();

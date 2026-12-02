@@ -6,6 +6,7 @@ use std::time::Instant;
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue, Request, Response};
 use hyper::body::Incoming;
+use kanata_policy::config::RewriteKind;
 use kanata_policy::eval::Placeholder;
 use kanata_policy::eval::{self, BlockReason, Blocked, Body as BodyView, Head, Parts, Plan};
 use kanata_policy::host::normalize_host;
@@ -16,6 +17,7 @@ use kanata_secrets::{HttpAnswer, Outcome, ResolveRequest, Value};
 use crate::body::{self, ReadBody};
 use crate::log::{Audit, Injected, RequestRecord};
 use crate::proxy::ConnCtx;
+use crate::rewrite;
 use crate::state::{ConnKind, now_unix};
 use crate::upstream::{Body, UpstreamError};
 
@@ -244,19 +246,73 @@ pub async fn handle(ctx: Arc<ConnCtx>, mut req: Request<Incoming>) -> Response<B
         Ok(p) => p,
         Err(blocked) => return refuse(&ctx, record, blocked, effective.hint.as_deref(), started),
     };
-    // Owned by a rewrite rule: never sent as it is.
+    // Owned by a rewrite rule: the broker rewrites it; never sent as it is.
+    let mut signed = None;
     if let Some(planned) = &plan.rewrite {
-        record.error = Some("rewriting is not supported yet".into());
-        return refuse(
-            &ctx,
-            record,
-            Blocked {
-                reason: BlockReason::RewriteFailed,
-                rule: Some(planned.rewrite.clone()),
+        let rw = effective.rewrite(planned);
+        let secret = &snapshot.config.secrets[&planned.secret];
+        record.rule = Some(rw.id.clone());
+        record.decision = "rewritten".into();
+        let owned = rewrite::Owned {
+            source: secret.source.clone(),
+            reference: secret.reference.clone(),
+            client: client.clone(),
+            rule: rw.name.clone(),
+            kind: match rw.kind {
+                RewriteKind::Exchange => kanata_secrets::RewriteKind::Exchange,
+                RewriteKind::Sign => kanata_secrets::RewriteKind::Sign,
             },
-            None,
-            started,
-        );
+            placeholders: rewrite::Owned::placeholders_of(&rw.slot, &placeholders),
+            host: host.clone(),
+            allow_private: verdict.allow_private(),
+            method: method.clone(),
+            path_and_query: path_and_query.clone(),
+            headers: headers.clone(),
+            body: match &read {
+                Some(ReadBody::Complete(b, _)) => b.to_vec(),
+                _ => Vec::new(),
+            },
+        };
+        let head_only = parts.method == http::Method::HEAD;
+        match rw.kind {
+            RewriteKind::Exchange => {
+                let guard = match app
+                    .secrets
+                    .lock_exchange(
+                        &owned.source,
+                        &owned.reference,
+                        &owned.client,
+                        app.settings.limits.upstream_timeout.0,
+                    )
+                    .await
+                {
+                    Ok(g) => g,
+                    Err(e) => {
+                        return rewrite_failed(
+                            &ctx,
+                            record,
+                            rewrite::Failure::from_fetch(e),
+                            started,
+                        );
+                    }
+                };
+                return match rewrite::exchange(app.clone(), owned, guard).await {
+                    Ok(answer) => rewritten(&ctx, record, &answer, head_only, started),
+                    Err(failure) => rewrite_failed(&ctx, record, failure, started),
+                };
+            }
+            RewriteKind::Sign => match rewrite::sign(&app, &owned).await {
+                Ok(rewrite::Signed::Answer(answer)) => {
+                    return rewritten(&ctx, record, &answer, head_only, started);
+                }
+                Ok(rewrite::Signed::Send {
+                    path_and_query,
+                    headers,
+                    body,
+                }) => signed = Some((path_and_query, headers, body)),
+                Err(failure) => return rewrite_failed(&ctx, record, failure, started),
+            },
+        }
     }
     record.key_notes = plan
         .key_notes
@@ -281,7 +337,10 @@ pub async fn handle(ctx: Arc<ConnCtx>, mut req: Request<Incoming>) -> Response<B
             record.error = Some(error);
             return refuse(&ctx, record, Blocked::new(reason), None, started);
         }
-        Err(Stop::Answer(answer)) => return answered(&ctx, record, &answer, started),
+        Err(Stop::Answer(answer)) => {
+            let head_only = parts.method == http::Method::HEAD;
+            return answered(&ctx, record, &answer, head_only, started);
+        }
     };
     let mut headers = headers;
     let mut path_and_query = path_and_query;
@@ -289,6 +348,12 @@ pub async fn handle(ctx: Arc<ConnCtx>, mut req: Request<Incoming>) -> Response<B
         (Some(ReadBody::Complete(b, _)), true) => Some(b.to_vec()),
         _ => None,
     };
+    // A sign rule's request as the broker wants it sent.
+    if let Some((p, h, b)) = signed {
+        path_and_query = p;
+        headers = h;
+        body_bytes = Some(b);
+    }
     // The field each item writes: `value` (or the only field) for slots without fields.
     let refs: Vec<Option<&[u8]>> = values
         .iter()
@@ -678,8 +743,9 @@ async fn fetch_values(
     }
 }
 
-/// A response made from a broker's answer. Hop-by-hop and framing headers are kanata's.
-pub fn broker_response(answer: &HttpAnswer) -> Response<Body> {
+/// A response made from a broker's answer. Hop-by-hop and framing headers are kanata's; a
+/// response to `HEAD`, or with status 204 or 304, has no body.
+pub fn broker_response(answer: &HttpAnswer, head_only: bool) -> Response<Body> {
     let mut builder = Response::builder().status(answer.status);
     for (name, value) in &answer.headers {
         let lower = name.as_str();
@@ -693,9 +759,52 @@ pub fn broker_response(answer: &HttpAnswer) -> Response<Body> {
             builder = builder.header(name, value);
         }
     }
+    let empty = head_only || matches!(answer.status, 204 | 304);
     builder
-        .body(body::full(answer.body.clone()))
+        .body(if empty {
+            body::empty()
+        } else {
+            body::full(answer.body.clone())
+        })
         .expect("checked by the provider")
+}
+
+/// Answers the client with the broker's response to an owned request.
+fn rewritten(
+    ctx: &ConnCtx,
+    mut record: RequestRecord,
+    answer: &HttpAnswer,
+    head_only: bool,
+    started: Instant,
+) -> Response<Body> {
+    record.phase = "finished";
+    record.status = Some(answer.status);
+    record.duration_ms = Some(started.elapsed().as_millis() as u64);
+    ctx.app.metrics.request("rewritten", None);
+    ctx.app.logger.request(record);
+    broker_response(answer, head_only)
+}
+
+/// Answers an owned request whose rewrite failed. The broker's message is logged only.
+fn rewrite_failed(
+    ctx: &ConnCtx,
+    mut record: RequestRecord,
+    failure: rewrite::Failure,
+    started: Instant,
+) -> Response<Body> {
+    record.error = Some(failure.error);
+    let rule = record.rule.clone();
+    refuse_with_status(
+        ctx,
+        record,
+        Blocked {
+            reason: failure.reason,
+            rule,
+        },
+        None,
+        started,
+        failure.status,
+    )
 }
 
 /// Answers the client with a source's response instead of sending the request.
@@ -703,6 +812,7 @@ fn answered(
     ctx: &ConnCtx,
     mut record: RequestRecord,
     answer: &HttpAnswer,
+    head_only: bool,
     started: Instant,
 ) -> Response<Body> {
     record.phase = "finished";
@@ -711,16 +821,29 @@ fn answered(
     record.duration_ms = Some(started.elapsed().as_millis() as u64);
     ctx.app.metrics.request("answered", None);
     ctx.app.logger.request(record);
-    broker_response(answer)
+    broker_response(answer, head_only)
 }
 
 /// Answers a refused request with its reason.
 fn refuse(
     ctx: &ConnCtx,
+    record: RequestRecord,
+    blocked: Blocked,
+    hint: Option<&str>,
+    started: Instant,
+) -> Response<Body> {
+    let status = blocked.reason.status();
+    refuse_with_status(ctx, record, blocked, hint, started, status)
+}
+
+/// [`refuse`] with a status other than the reason's own.
+fn refuse_with_status(
+    ctx: &ConnCtx,
     mut record: RequestRecord,
     blocked: Blocked,
     hint: Option<&str>,
     started: Instant,
+    status: u16,
 ) -> Response<Body> {
     let app = &ctx.app;
     record.phase = "blocked";
@@ -729,7 +852,7 @@ fn refuse(
     if blocked.rule.is_some() {
         record.rule = blocked.rule.clone();
     }
-    record.status = Some(blocked.reason.status());
+    record.status = Some(status);
     record.duration_ms = Some(started.elapsed().as_millis() as u64);
     app.metrics
         .request("blocked", Some(blocked.reason.as_str()));
@@ -750,7 +873,7 @@ fn refuse(
         body["hint"] = hint.replace("{host}", &record.host).into();
     }
     app.logger.request(record);
-    let mut response = body::json(blocked.reason.status(), &body);
+    let mut response = body::json(status, &body);
     if let Ok(v) = HeaderValue::from_str(blocked.reason.as_str()) {
         response.headers_mut().insert("x-kanata-reason", v);
     }

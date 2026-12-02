@@ -1,8 +1,17 @@
 # Design: broker protocol v2 and rewrite rules
 
-Status: proposal, not implemented. Nothing in this document describes current behavior unless it
-says so; statements about the current code cite it, with line numbers as of commit `fac2d86`
-(before the prerequisite below).
+Status: implemented, with the differences listed below. Statements about the code cite it with
+line numbers as of commit `fac2d86`, before the implementation; the user documentation
+([configuration.md](../configuration.md), [api.md](../api.md),
+[deployment.md](../deployment.md)) describes the behavior.
+
+Differences from this design in the implementation:
+
+- Compressed upstream responses of exchanges are refused with 502 (`rewrite-failed`) rather than
+  decoded; `accept-encoding: identity` is sent, so only servers that ignore it are affected.
+- Exceeding the rewrite limits is `rate-limited` with status 503, as for broker queries (the
+  outcomes table below says 429).
+- Request records carry the rewrite rule's id in `rule`.
 
 ## Goal
 

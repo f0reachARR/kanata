@@ -113,7 +113,7 @@ allow_refs = ["/agents/"]  # refs secrets of this source may use
 | `aws-ssm` | parameter name, optionally `:<version>` or `:<label>` | `region`, `assume_role` |
 | `aws-secretsmanager` | name or ARN, optionally `#<stage>`; a secret's `field` picks a JSON key | `region`, `assume_role` |
 | `1password-connect` | `op://<vault>/<item>/[<section>/]<field>` | `url` (`https://`, or `http://` to localhost), `token_env` or `token_file` (limited by `secrets.env_refs` and `secrets.file_refs`), `ca` |
-| `grpc` | passed to the broker | `endpoint` (`unix:<path>` or `https://host:port`), `ca`, `cert`, `key` |
+| `grpc` | passed to the broker | `endpoint` (`unix:<path>` or `https://host:port`), `ca`, `cert`, `key`, `rewrite_timeout` (one step of a rewrite, default 10s) |
 | `file` | path (limited by `secrets.file_refs`) | |
 | `env` | variable name (limited by `secrets.env_refs`) | |
 
@@ -261,6 +261,56 @@ or of unknown length and pausing for `limits.body_idle` (a client that streams i
 read: those keys are then missing and the entries without them decide (usually the default),
 and `in = "body"` injection is skipped. Keys choose between secrets; they do not keep a client
 from the other secrets of its profile.
+
+#### Rewrite rules (`rewrite`)
+
+A rewrite rule hands requests to the broker of its slot's secret (a `grpc` source), which
+rewrites them. It is how a client logs in to an OAuth provider by itself while holding only
+placeholders: the broker puts the real tokens into the token request and replaces the tokens in
+the response with the client's placeholders. See [the design](design/broker-v2.md) for the broker's
+side.
+
+```toml
+[rulesets.claude.slots.session]
+fields = { access_token = "sk-ant-oat01-{id}", refresh_token = "sk-ant-ort01-{id}" }
+
+[[rulesets.claude.rewrite]]
+name = "oauth-token"          # passed to the broker
+kind = "exchange"
+slot = "session"
+hosts = ["platform.claude.com"]
+paths = ["/v1/oauth/token", "/v1/oauth/revoke"]
+
+[[rulesets.claude.inject]]
+slot = "session"
+field = "access_token"
+hosts = ["api.anthropic.com"]
+header = "authorization"
+```
+
+| Key | Meaning |
+| --- | --- |
+| `name` | Required; the id is `<ruleset>/rewrite/<name>` |
+| `kind` | Required. `exchange` (credential endpoints: the request and the response are rewritten, one exchange of a client and secret at a time) or `sign` (the request only; the response is streamed as it is) |
+| `slot` | Required. A slot of the same ruleset, assigned one secret without `when` from a `grpc` source |
+| `hosts`, `paths` | The requests the rule owns. No paths: every path |
+| `allow_private` | Copied to the derived allow rule |
+
+A rewrite rule **owns** every request to its hosts and paths, whatever the method or port, on
+either reading of a path with `%2F`. An owned request is rewritten by the broker or refused
+(`rewrite-required`); it is never sent as the client sent it, and inject rules do not apply to it.
+It is refused over plain HTTP, on a port other than 443, in `monitor` mode, without an
+assignment, with `TRACE`, as an upgrade (exchange), and with a body over `limits.body_scan`, still
+streaming or, for an exchange, compressed. An exchange's upstream response is read whole (up to
+`limits.body_scan`; a compressed one is refused with 502) and goes back to the client only as the
+broker rewrote it. An exchange finishes even if the client goes away, and afterwards the client's
+cached values of the secret are dropped, so the next request gets the new token.
+
+With an assignment, a rewrite rule allows its requests (a derived rule for port 443 and every
+method) and makes its slot active; the slot's placeholders may go to the requests it owns.
+Validation refuses a sign rule that may own an exchange's requests, a `passthrough` or `tunnel`
+rule on a rewrite host, and another slot assigned the same source and `ref`; it warns about rewrite
+rules that never own a request (`rewrite-shadowed`) and rewrite rules in monitor profiles.
 
 ### Profiles
 

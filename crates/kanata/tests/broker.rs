@@ -13,10 +13,143 @@ use kanata_secrets::grpc::pb;
 
 const TOKEN: &str = "real-broker-token-5678";
 
-/// A broker that answers by `ref` and records the targets it was asked about.
+/// Tokens a broker stores for a client, bound to the placeholders it returned.
+#[derive(Debug, Clone)]
+struct Login {
+    placeholders: HashMap<String, String>,
+    access: String,
+    refresh: String,
+}
+
+/// A broker that answers by `ref`, records what it was asked, and plays an OAuth broker for
+/// `session`: it stores the tokens of a login or refresh and hands the client placeholders.
 #[derive(Default, Clone)]
 struct Broker {
     seen: Arc<Mutex<Vec<pb::Target>>>,
+    logins: Arc<Mutex<HashMap<String, Login>>>,
+    /// The bodies the upstream token endpoint received (as the IdP saw them).
+    received: Arc<Mutex<Vec<String>>>,
+}
+
+fn form(body: &[u8]) -> HashMap<String, String> {
+    String::from_utf8_lossy(body)
+        .split('&')
+        .filter_map(|p| p.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+fn answer(status: u32, body: serde_json::Value) -> pb::RewriteResponse {
+    pb::RewriteResponse {
+        state: vec![],
+        message: Some(pb::rewrite_response::Message::Response(pb::HttpResponse {
+            status,
+            headers: vec![pb::Header {
+                name: "content-type".into(),
+                value: b"application/json".to_vec(),
+            }],
+            body: body.to_string().into_bytes(),
+        })),
+    }
+}
+
+impl Broker {
+    fn exchange_request(
+        &self,
+        target: &pb::Target,
+        request: pb::HttpRequest,
+    ) -> pb::RewriteResponse {
+        // Only the exact endpoint, as the broker knows it; anything else is refused.
+        if !request.url.ends_with("/oauth/token") || request.method != "POST" {
+            return answer(400, serde_json::json!({"error": "unknown endpoint"}));
+        }
+        let fields = form(&request.body);
+        let body = match fields.get("grant_type").map(String::as_str) {
+            Some("authorization_code") => {
+                format!("grant_type=authorization_code&code={}", fields["code"])
+            }
+            Some("refresh_token") => {
+                let logins = self.logins.lock().unwrap();
+                let Some(login) = logins
+                    .get(&target.client)
+                    .filter(|l| l.placeholders == target.placeholders)
+                    .filter(|l| {
+                        Some(&l.placeholders["refresh_token"]) == fields.get("refresh_token")
+                    })
+                else {
+                    return answer(400, serde_json::json!({"error": "invalid_grant"}));
+                };
+                format!("grant_type=refresh_token&refresh_token={}", login.refresh)
+            }
+            _ => return answer(400, serde_json::json!({"error": "unsupported_grant_type"})),
+        };
+        pb::RewriteResponse {
+            state: b"exchange".to_vec(),
+            message: Some(pb::rewrite_response::Message::Request(pb::HttpRequest {
+                method: request.method,
+                url: request.url,
+                headers: vec![pb::Header {
+                    name: "content-type".into(),
+                    value: b"application/x-www-form-urlencoded".to_vec(),
+                }],
+                body: body.into_bytes(),
+            })),
+        }
+    }
+
+    fn exchange_response(
+        &self,
+        target: &pb::Target,
+        response: pb::HttpResponse,
+    ) -> pb::RewriteResponse {
+        let issued: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        self.received
+            .lock()
+            .unwrap()
+            .push(issued["received"].as_str().unwrap().to_string());
+        self.logins.lock().unwrap().insert(
+            target.client.clone(),
+            Login {
+                placeholders: target.placeholders.clone(),
+                access: issued["access_token"].as_str().unwrap().to_string(),
+                refresh: issued["refresh_token"].as_str().unwrap().to_string(),
+            },
+        );
+        answer(
+            200,
+            serde_json::json!({
+                "access_token": target.placeholders["access_token"],
+                "refresh_token": target.placeholders["refresh_token"],
+                "token_type": "Bearer",
+                "expires_in": issued["expires_in"],
+            }),
+        )
+    }
+
+    /// A sign rule: adds a signature header and a query parameter.
+    fn sign(request: pb::HttpRequest) -> pb::RewriteResponse {
+        if request.url.contains("/signed/refuse") {
+            return answer(403, serde_json::json!({"error": "not this one"}));
+        }
+        let mut headers = request.headers;
+        headers.push(pb::Header {
+            name: "x-signature".into(),
+            value: b"signed-by-broker".to_vec(),
+        });
+        let url = if request.url.contains('?') {
+            format!("{}&sig=1", request.url)
+        } else {
+            format!("{}?sig=1", request.url)
+        };
+        pb::RewriteResponse {
+            state: vec![],
+            message: Some(pb::rewrite_response::Message::Request(pb::HttpRequest {
+                url,
+                headers,
+                ..request
+            })),
+        }
+    }
 }
 
 #[tonic::async_trait]
@@ -35,18 +168,27 @@ impl pb::broker_server::Broker for Broker {
                 }),
                 ..Default::default()
             },
-            // A slot with fields: only the field inject rules use is returned.
-            "session" => pb::Resolution {
-                value: Some(pb::Value {
-                    fields: HashMap::from([(
-                        "access_token".to_string(),
-                        format!("real-access-for-{}", target.placeholders["access_token"])
-                            .into_bytes(),
-                    )]),
-                    expires_at: None,
-                }),
-                ..Default::default()
-            },
+            // A slot with fields: only the field inject rules use is returned; the stored
+            // login's token when there is one for these placeholders.
+            "session" => {
+                let login = self
+                    .logins
+                    .lock()
+                    .unwrap()
+                    .get(&target.client)
+                    .filter(|l| l.placeholders == target.placeholders)
+                    .map(|l| l.access.clone());
+                let access = login.unwrap_or_else(|| {
+                    format!("real-access-for-{}", target.placeholders["access_token"])
+                });
+                pb::Resolution {
+                    value: Some(pb::Value {
+                        fields: HashMap::from([("access_token".to_string(), access.into_bytes())]),
+                        expires_at: None,
+                    }),
+                    ..Default::default()
+                }
+            }
             "expired" => pb::Resolution {
                 response: Some(pb::HttpResponse {
                     status: 401,
@@ -75,9 +217,29 @@ impl pb::broker_server::Broker for Broker {
 
     async fn rewrite(
         &self,
-        _: tonic::Request<pb::RewriteRequest>,
+        request: tonic::Request<pb::RewriteRequest>,
     ) -> Result<tonic::Response<pb::RewriteResponse>, tonic::Status> {
-        Err(tonic::Status::unimplemented("no rewrite"))
+        let call = request.into_inner();
+        let target = call.target.unwrap_or_default();
+        if target.r#ref != "session" {
+            return Err(tonic::Status::unimplemented("no rewrite"));
+        }
+        let answer = match (call.rule.as_str(), call.message) {
+            ("token", Some(pb::rewrite_request::Message::Request(r))) => {
+                assert_eq!(call.kind, pb::Kind::Exchange as i32);
+                self.exchange_request(&target, r)
+            }
+            ("token", Some(pb::rewrite_request::Message::Response(r))) => {
+                assert_eq!(call.state, b"exchange");
+                self.exchange_response(&target, r)
+            }
+            ("signed", Some(pb::rewrite_request::Message::Request(r))) => {
+                assert_eq!(call.kind, pb::Kind::Sign as i32);
+                Self::sign(r)
+            }
+            _ => return Err(tonic::Status::invalid_argument("unexpected")),
+        };
+        Ok(tonic::Response::new(answer))
     }
 }
 
@@ -187,6 +349,20 @@ field = "access_token"
 hosts = ["localhost"]
 paths = ["/v2/**"]
 header = "authorization"
+allow_private = true
+[[rulesets.oauth.rewrite]]
+name = "token"
+kind = "exchange"
+slot = "session"
+hosts = ["localhost"]
+paths = ["/oauth/token"]
+allow_private = true
+[[rulesets.oauth.rewrite]]
+name = "signed"
+kind = "sign"
+slot = "session"
+hosts = ["localhost"]
+paths = ["/signed/**"]
 allow_private = true
 
 [profiles.p]
@@ -355,4 +531,177 @@ async fn injects_one_field_of_a_slot() {
     .await;
     assert_eq!(reply.status, 403);
     assert_eq!(reply.body["reason"], "placeholder-to-unbound-host");
+}
+
+impl Env {
+    async fn https(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> common::Reply {
+        send(
+            self.running.https[0],
+            Some(&self.ca()),
+            "localhost",
+            method,
+            path,
+            headers,
+            body,
+        )
+        .await
+    }
+
+    async fn field(&self, name: &str) -> String {
+        self.placeholders()
+            .await
+            .iter()
+            .find(|p| p["slot"] == "oauth.session" && p["field"] == name)
+            .unwrap()["placeholder"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+}
+
+const FORM: (&str, &str) = ("content-type", "application/x-www-form-urlencoded");
+
+/// A client logs in and refreshes by itself, and only ever holds placeholders.
+#[tokio::test]
+async fn exchanges_tokens_for_placeholders() {
+    let env = start().await;
+    let (access, refresh) = (
+        env.field("access_token").await,
+        env.field("refresh_token").await,
+    );
+
+    // Login: the response carries the client's placeholders, not the issued tokens.
+    let reply = env
+        .https(
+            "POST",
+            "/oauth/token",
+            &[FORM],
+            "grant_type=authorization_code&code=abc",
+        )
+        .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    assert_eq!(reply.body["access_token"], access);
+    assert_eq!(reply.body["refresh_token"], refresh);
+    assert!(!reply.body.to_string().contains("real-"), "{}", reply.body);
+    let issued = env.broker.logins.lock().unwrap()["me"].clone();
+
+    // API calls get the stored access token.
+    let reply = env
+        .https(
+            "GET",
+            "/v2/x",
+            &[("authorization", &format!("Bearer {access}"))],
+            "",
+        )
+        .await;
+    assert_eq!(
+        reply.body["headers"]["authorization"],
+        format!("Bearer {}", issued.access)
+    );
+
+    // Refresh: the IdP gets the real refresh token; the rotated tokens are stored, and the
+    // next API call uses the new access token (the cached one was dropped).
+    let reply = env
+        .https(
+            "POST",
+            "/oauth/token",
+            &[FORM],
+            &format!("grant_type=refresh_token&refresh_token={refresh}"),
+        )
+        .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    assert_eq!(reply.body["refresh_token"], refresh);
+    let received = env.broker.received.lock().unwrap().clone();
+    assert_eq!(
+        received.last().unwrap(),
+        &format!("grant_type=refresh_token&refresh_token={}", issued.refresh)
+    );
+    let rotated = env.broker.logins.lock().unwrap()["me"].clone();
+    assert_ne!(rotated.access, issued.access);
+    let reply = env
+        .https(
+            "GET",
+            "/v2/x",
+            &[("authorization", &format!("Bearer {access}"))],
+            "",
+        )
+        .await;
+    assert_eq!(
+        reply.body["headers"]["authorization"],
+        format!("Bearer {}", rotated.access)
+    );
+
+    // The refresh token's placeholder may go to the token endpoint only.
+    let reply = env
+        .https(
+            "POST",
+            "/v2/x",
+            &[FORM],
+            &format!("refresh_token={refresh}"),
+        )
+        .await;
+    assert_eq!(reply.body["reason"], "placeholder-to-unbound-host");
+
+    let log = std::fs::read_to_string(env.dir.path().join("requests.jsonl")).unwrap();
+    assert!(log.contains("\"decision\":\"rewritten\""), "{log}");
+    assert!(!log.contains("real-access") && !log.contains("real-refresh"));
+}
+
+/// Owned requests the broker does not recognize, or that cannot be rewritten, never reach the
+/// upstream as they are.
+#[tokio::test]
+async fn owned_requests_are_never_sent_as_they_are() {
+    let env = start().await;
+    let before = env.broker.received.lock().unwrap().len();
+    // Another spelling of the endpoint: owned, refused by the broker.
+    let reply = env
+        .https(
+            "POST",
+            "/oauth/%74oken",
+            &[FORM],
+            "grant_type=authorization_code&code=abc",
+        )
+        .await;
+    assert_eq!(reply.status, 400, "{:?}", reply.body);
+    // Another method: owned too.
+    let reply = env.https("GET", "/oauth/token", &[], "").await;
+    assert_eq!(reply.status, 400, "{:?}", reply.body);
+    // A compressed body cannot be rewritten.
+    let reply = env
+        .https(
+            "POST",
+            "/oauth/token",
+            &[FORM, ("content-encoding", "gzip")],
+            "xx",
+        )
+        .await;
+    assert_eq!(reply.status, 403);
+    assert_eq!(reply.body["reason"], "rewrite-required");
+    assert_eq!(env.broker.received.lock().unwrap().len(), before);
+}
+
+/// A sign rule: the broker's request is sent and the response comes back as it is.
+#[tokio::test]
+async fn signs_requests() {
+    let env = start().await;
+    let reply = env.https("POST", "/signed/a?x=1", &[], "payload").await;
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    assert_eq!(reply.body["headers"]["x-signature"], "signed-by-broker");
+    assert!(
+        reply.body["uri"]
+            .as_str()
+            .unwrap()
+            .ends_with("/signed/a?x=1&sig=1")
+    );
+    assert_eq!(reply.body["body"], "payload");
+    // The broker may refuse.
+    let reply = env.https("GET", "/signed/refuse", &[], "").await;
+    assert_eq!(reply.status, 403);
+    assert_eq!(reply.body["error"], "not this one");
 }

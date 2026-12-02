@@ -172,24 +172,46 @@ API, the caller should check:
 
 ## Invariants
 
-1. Real values leave the proxy only in injected requests to upstreams: never in the admin API,
-   logs, metrics, responses to clients, or on disk.
+1. Real values leave the proxy only in injected requests to upstreams, and to brokers in the
+   steps of a rewrite: never in the admin API, logs, metrics, responses to clients, or on disk.
 2. Clients reach neither the admin API, nor the secret sources, nor the proxy host's metadata
    endpoint.
 3. When the configuration cannot be used, the client is unknown, or fetching a value fails, the
    request is stopped (including the proxy's own endpoints and `forward` hosts; only `/ca.pem` is
-   still served). When there is no value or no assignment, it is sent without injecting.
+   still served). When there is no value or no assignment, it is sent without injecting, except a
+   request owned by a rewrite rule, which is refused, and except when a broker answers with a
+   response instead of a value.
 4. A client's placeholders and assignments are never used for another client's requests.
 5. The upstream is chosen by name (SNI, Host, or the fake-ip name), never by the address the
    client dialed.
 6. Injection happens only over decrypted TLS unless a rule says `plaintext = true`.
 7. Upstream connections are not shared between clients.
+8. A request owned by a rewrite rule reaches the upstream only as the broker rewrote it, and the
+   response of an exchange reaches the client only as the broker rewrote it.
 
 ## Not protected
 
 - **Response bodies.** An API that echoes the injected value, or issues credentials (STS, OAuth
-  token exchange), hands an equally strong value to the client. Narrow destinations and the
-  permissions of the assigned credentials.
+  token exchange), hands an equally strong value to the client, unless the endpoint has an
+  `exchange` rewrite rule (responses of `sign` rules are not rewritten). This includes
+  resource-host endpoints that turn a bearer token into another credential. Narrow destinations
+  and the permissions of the assigned credentials.
+- **What the client holds during a login.** With a public OAuth client, the authorization code
+  and its PKCE verifier are in the client, which can send them out through an allowed destination
+  and have them redeemed elsewhere; only a broker that adds a client secret the client does not
+  have (a confidential client) prevents it. Device flows are not supported (the client would
+  hold the real `device_code`), and tokens issued at the authorization endpoint (implicit or
+  hybrid flows) are not seen at all.
+- **Brokers.** Rewriting is as safe as the broker: it must refuse requests it does not recognize
+  (kanata matches owned paths case-insensitively and percent-decoded, the broker gets them as
+  sent), build what it returns from parsed fields rather than replacing placeholders in place,
+  and refuse a credential endpoint as a `sign` rule. When the IdP has rotated the tokens and the
+  response step cannot complete, the new tokens are lost and the client logs in again.
+- **Replaced machines.** Logins stored by a broker are bound to the client's placeholders, which
+  change when the client is deleted and created again. A machine replaced without that keeps the
+  login, and a client that is a range shares one login among its hosts.
+- **Bound tokens.** DPoP, mutual-TLS-bound tokens and `private_key_jwt` with a key held by the
+  client cannot work with rewrite rules.
 - **Exfiltration through allowed destinations.** What can be sent to an allowed destination can
   leave through it.
 - **Where placeholders are sent.** A placeholder sent to a host where it is not injected is
@@ -212,7 +234,10 @@ API, the caller should check:
 
 ## Not implemented yet
 
-- Signing (`sign`, AWS SigV4) and rewrite rules: see [the design](design/broker-v2.md).
+- Built-in signing (AWS SigV4): a broker can sign through a `sign` rewrite rule.
+- Device flows and several logins at one token endpoint (see
+  [the design](design/broker-v2.md#not-supported-yet)); decoding compressed responses of
+  exchanges (they are refused).
 - Per-caller permissions on the admin API (read only or changes, per certificate name), PROXY
   protocol, per-profile CAs.
 - Stores shared by several proxies (the interface allows it; only SQLite exists).

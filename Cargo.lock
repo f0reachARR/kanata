@@ -1606,6 +1606,7 @@ dependencies = [
  "tracing-subscriber",
  "webpki-roots",
  "x509-parser",
+ "zeroize",
 ]
 
 [[package]]
