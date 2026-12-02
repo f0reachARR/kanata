@@ -1418,9 +1418,15 @@ fn check_effective(
 
 /// Warnings about a change from `old` to `new` (`nested-client-delete`).
 pub fn diff_warnings(old: &Config, new: &Config, report: &mut Report) {
-    for removed in old.clients.iter().filter(|c| new.client(&c.name).is_none()) {
-        // A source inside another range falls back to the outer client.
-        for source in removed.source.iter() {
+    for before in &old.clients {
+        let after = new.client(&before.name);
+        // Ranges the client loses: all of them when it is removed.
+        let lost = before
+            .source
+            .iter()
+            .filter(|r| !after.is_some_and(|a| a.source.iter().any(|n| n == *r)));
+        for source in lost {
+            // A source inside another range falls back to the client of the longest one.
             let outer = new
                 .clients
                 .iter()
@@ -1434,18 +1440,25 @@ pub fn diff_warnings(old: &Config, new: &Config, report: &mut Report) {
                     Some((c, len))
                 })
                 .max_by_key(|(_, len)| *len);
-            if let Some((outer, _)) = outer {
-                report.warn(
-                    Issue::new(
-                        "nested-client-delete",
-                        format!(
-                            "after removing client {:?}, its addresses {} fall to client {:?}",
-                            removed.name, source, outer.name
-                        ),
-                    )
-                    .resource(format!("clients.{}", removed.name)),
-                );
+            let Some((outer, _)) = outer else { continue };
+            if outer.name == before.name {
+                continue;
             }
+            let message = if after.is_some() {
+                format!(
+                    "after removing {source} from client {:?}, those addresses fall to client {:?}",
+                    before.name, outer.name
+                )
+            } else {
+                format!(
+                    "after removing client {:?}, its addresses {source} fall to client {:?}",
+                    before.name, outer.name
+                )
+            };
+            report.warn(
+                Issue::new("nested-client-delete", message)
+                    .resource(format!("clients.{}", before.name)),
+            );
         }
     }
 }
@@ -1900,5 +1913,28 @@ action = "tunnel"
         ));
         assert!(snap.is_none());
         assert!(codes(&report.errors).contains(&"duplicate-source"));
+    }
+
+    #[test]
+    fn removing_a_nested_range_from_a_kept_client_warns() {
+        let text = |a: &str| {
+            format!(
+                "api_version = \"v1\"\n[profiles.p]\nrulesets = []\n\
+                 [[clients]]\nname = \"a\"\nsource = {a}\nprofile = \"p\"\n\
+                 [[clients]]\nname = \"b\"\nsource = \"10.0.0.0/16\"\nprofile = \"p\"\n"
+            )
+        };
+        let (old, _) = ok(&text("[\"10.0.1.4\", \"10.9.0.4\"]"));
+        let (new, _) = ok(&text("\"10.9.0.4\""));
+        let mut report = Report::default();
+        diff_warnings(&old.config, &new.config, &mut report);
+        assert_eq!(codes(&report.warnings), ["nested-client-delete"]);
+        assert!(report.warnings[0].message.contains("fall to client \"b\""));
+        // Ranges kept, or covered by the client's own wider range, do not warn.
+        let (wide, _) = ok(&text("[\"10.0.1.0/24\", \"10.0.1.4\", \"10.9.0.4\"]"));
+        let (narrowed, _) = ok(&text("[\"10.0.1.0/24\", \"10.9.0.4\"]"));
+        let mut report = Report::default();
+        diff_warnings(&wide.config, &narrowed.config, &mut report);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
     }
 }
