@@ -52,6 +52,9 @@ pub async fn start(settings: Settings) -> Result<Running> {
     source::startup(&app).await?;
 
     tokio::spawn(app.clone().expire_clients());
+    if app.settings.default_profile.is_some() {
+        tokio::spawn(app.clone().release_defaults());
+    }
     if app.settings.mode == ConfigMode::Static {
         tokio::spawn(source::watch_file(app.clone()));
     }

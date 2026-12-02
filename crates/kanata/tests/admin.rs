@@ -986,3 +986,57 @@ env_refs = ["{env_refs}"]
         .expect("started with a file that does not validate");
     assert!(error.to_string().contains("is not valid"), "{error:#}");
 }
+
+/// The state of `default_profile` clients (one per source address) is released once idle.
+#[tokio::test]
+async fn releases_idle_default_clients() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    std::fs::write(&config, CONFIG).unwrap();
+    let settings: Settings = toml::from_str(&format!(
+        r#"
+state_dir = "{dir}/state"
+mode = "static"
+config_file = "{config}"
+default_profile = "p"
+[listen]
+http = ["127.0.0.1:0"]
+interception = "none"
+[admin]
+socket = "{dir}/admin.sock"
+"#,
+        dir = dir.path().display(),
+        config = config.display(),
+    ))
+    .unwrap();
+    let running = server::start(settings).await.unwrap();
+    let app = &running.app;
+    // A request from 127.0.0.2, which is no client.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.2:0".parse().unwrap()).unwrap();
+    let mut conn = socket.connect(running.http[0]).await.unwrap();
+    conn.write_all(b"GET /v1/whoami HTTP/1.1\r\nHost: proxy.internal\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut reply = String::new();
+    conn.read_to_string(&mut reply).await.unwrap();
+    assert!(reply.contains("~127.0.0.2"), "{reply}");
+    drop(conn);
+    let name = "~127.0.0.2";
+    let logged = || !app.logger.recent(Some(name), None, 10).is_empty();
+    for _ in 0..50 {
+        if logged() && app.conns.count() == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(logged());
+    // Not idle long enough yet.
+    let long = std::time::Duration::from_secs(3600);
+    assert!(app.release_idle_defaults(long).await.is_empty());
+    assert!(logged());
+    let released = app.release_idle_defaults(std::time::Duration::ZERO).await;
+    assert_eq!(released, [name]);
+    assert!(!logged());
+}

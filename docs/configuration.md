@@ -263,7 +263,9 @@ expires_at = "2026-12-31T00:00:00Z"
 
 `source` is an IP address or a CIDR range, or a list of them. The longest matching range wins;
 two clients cannot have the same range. Sources matching no client are refused unless
-`default_profile` is set (each address is then its own client).
+`default_profile` is set (each address is then its own client, `~<address>`). The state of such
+a client (recent log records, placeholders, fake-ip addresses) is released after 24 hours with
+no connection and no DNS query; it then gets new placeholders.
 
 A machine with both IPv4 and IPv6 addresses is one client with both
 (`source = ["10.250.0.4", "fd00:250::4"]`). With `dns.range6`, a client may ask for an AAAA

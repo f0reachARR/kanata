@@ -432,6 +432,7 @@ pub async fn answer(
             return None;
         }
     };
+    app.conns.touch(&client);
     let mut response = Message::response(request.metadata.id, request.metadata.op_code);
     response.metadata.recursion_desired = request.metadata.recursion_desired;
     response.metadata.recursion_available = true;
