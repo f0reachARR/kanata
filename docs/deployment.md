@@ -106,7 +106,8 @@ API, the caller should check:
 2. Clients reach neither the admin API, nor the secret sources, nor the proxy host's metadata
    endpoint.
 3. When the configuration cannot be used, the client is unknown, or fetching a value fails, the
-   request is stopped. When there is no value or no assignment, it is sent without injecting.
+   request is stopped (including the proxy's own endpoints and `forward` hosts; only `/ca.pem` is
+   still served). When there is no value or no assignment, it is sent without injecting.
 4. A client's placeholders and assignments are never used for another client's requests.
 5. The upstream is chosen by name (SNI, Host, or the fake-ip name), never by the address the
    client dialed.

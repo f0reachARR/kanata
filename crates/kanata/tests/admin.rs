@@ -561,6 +561,13 @@ async fn unusable_configuration_stops_open_connections() {
         second.is_empty() || second.contains("store-unavailable"),
         "{second}"
     );
+    // The proxy's own endpoints are refused too, except the CA certificate.
+    let http = env.running.http[0];
+    let get = |path: &'static str| common::send(http, None, "proxy.internal", "GET", path, &[], "");
+    let reply = get("/v1/placeholders").await;
+    assert_eq!(reply.status, 503, "{}", reply.body);
+    assert_eq!(reply.body["reason"], "store-unavailable");
+    assert_eq!(get("/ca.pem").await.status, 200);
 }
 
 async fn read_once(conn: &mut tokio::net::TcpStream) -> String {

@@ -77,16 +77,10 @@ pub async fn handle(ctx: Arc<ConnCtx>, mut req: Request<Incoming>) -> Response<B
         ..Default::default()
     };
 
-    // The proxy's own names.
-    if let Some(forward) = app.settings.forward.iter().find(|f| f.host == host) {
-        let forward = forward.clone();
-        return crate::internal::forward(&ctx, req, &forward, record, started).await;
-    }
-    if app.settings.is_internal_host(&host) {
-        return crate::internal::handle(&ctx, req, record, started).await;
-    }
+    let internal = app.settings.is_internal_host(&host);
     // Checked for every request: a kept-alive connection may outlive a usable configuration.
-    if !app.config_ok() {
+    // Only the CA certificate is served without one (it does not depend on the client).
+    if !app.config_ok() && !(internal && req.uri().path() == "/ca.pem") {
         return refuse(
             &ctx,
             record,
@@ -96,6 +90,14 @@ pub async fn handle(ctx: Arc<ConnCtx>, mut req: Request<Incoming>) -> Response<B
         );
     }
 
+    // The proxy's own names.
+    if let Some(forward) = app.settings.forward.iter().find(|f| f.host == host) {
+        let forward = forward.clone();
+        return crate::internal::forward(&ctx, req, &forward, record, started).await;
+    }
+    if internal {
+        return crate::internal::handle(&ctx, req, record, started).await;
+    }
     if let Some(blocked) = &ctx.blocked {
         return refuse(&ctx, record, blocked.clone(), None, started);
     }
