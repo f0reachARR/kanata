@@ -27,7 +27,15 @@ pub struct GrpcProvider {
     channel: Channel,
     timeout: Duration,
     rewrite_timeout: Duration,
+    /// The largest gRPC message, either way: a body plus room for headers and `state`.
+    max_message: usize,
 }
+
+/// The most a broker may keep in `state` between the steps of an exchange.
+pub const MAX_STATE: usize = 64 * 1024;
+
+/// tonic's default message limit.
+const DEFAULT_MESSAGE: usize = 4 * 1024 * 1024;
 
 /// Mutual TLS files for an `https://` endpoint.
 #[derive(Debug, Clone, Default)]
@@ -79,7 +87,20 @@ impl GrpcProvider {
             channel,
             timeout,
             rewrite_timeout,
+            max_message: DEFAULT_MESSAGE,
         })
+    }
+
+    /// Lets messages carry bodies up to `limit` (with room for headers and `state`).
+    pub fn with_body_limit(mut self, limit: usize) -> Self {
+        self.max_message = DEFAULT_MESSAGE.max(limit.saturating_add(1024 * 1024));
+        self
+    }
+
+    fn client(&self) -> BrokerClient<Channel> {
+        BrokerClient::new(self.channel.clone())
+            .max_decoding_message_size(self.max_message)
+            .max_encoding_message_size(self.max_message)
     }
 }
 
@@ -226,7 +247,8 @@ impl Provider for GrpcProvider {
             message: Some(message),
         });
         request.set_timeout(self.rewrite_timeout);
-        let answer = BrokerClient::new(self.channel.clone())
+        let answer = self
+            .client()
             .rewrite(request)
             .await
             .map_err(fetch_error)?
@@ -244,10 +266,13 @@ impl Provider for GrpcProvider {
                 ));
             }
         };
-        Ok(RewriteAnswer {
-            state: zeroize::Zeroizing::new(answer.state),
-            message,
-        })
+        let state = zeroize::Zeroizing::new(answer.state);
+        if state.len() > MAX_STATE {
+            return Err(FetchError::Failed(format!(
+                "the broker's state is larger than {MAX_STATE} bytes"
+            )));
+        }
+        Ok(RewriteAnswer { state, message })
     }
 
     async fn resolve(&self, request: &ResolveRequest) -> Result<(Answer, CacheHint), FetchError> {
@@ -258,7 +283,8 @@ impl Provider for GrpcProvider {
             placeholders: request.placeholders.clone().into_iter().collect(),
         });
         message.set_timeout(self.timeout);
-        let resolution = BrokerClient::new(self.channel.clone())
+        let resolution = self
+            .client()
             .resolve(message)
             .await
             .map_err(fetch_error)?

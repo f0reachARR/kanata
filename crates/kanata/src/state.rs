@@ -142,6 +142,7 @@ impl App {
         let build_ctx = BuildContext {
             file_base: None,
             file_refs: settings.secrets.file_refs.iter().map(Into::into).collect(),
+            body_limit: settings.limits.body_scan,
         };
         let mut tls_server = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),

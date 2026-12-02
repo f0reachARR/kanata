@@ -92,8 +92,9 @@ pub struct ResolveRequest {
     pub placeholders: BTreeMap<String, String>,
 }
 
-/// An answer to send to the client instead of a value (from a broker).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// An answer to send to the client instead of a value (from a broker). Bodies may carry real
+/// tokens: `Debug` shows only their sizes.
+#[derive(Clone, PartialEq, Eq)]
 pub struct HttpAnswer {
     pub status: u16,
     pub headers: Vec<(String, Vec<u8>)>,
@@ -116,8 +117,9 @@ pub enum RewriteKind {
     Sign,
 }
 
-/// A request as handed to a broker, or as the broker wants it sent.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A request as handed to a broker, or as the broker wants it sent. `Debug` shows no header
+/// values or body.
+#[derive(Clone, PartialEq, Eq)]
 pub struct HttpRequestMessage {
     pub method: String,
     /// `https://host/path?query`.
@@ -134,7 +136,6 @@ pub enum RewriteMessage {
 }
 
 /// One step of a rewrite: the request step (empty `state`) or an exchange's response step.
-#[derive(Debug)]
 pub struct RewriteCall {
     pub reference: String,
     pub client: String,
@@ -149,10 +150,57 @@ pub struct RewriteCall {
 }
 
 /// A broker's answer to a rewrite step.
-#[derive(Debug)]
 pub struct RewriteAnswer {
     pub state: Zeroizing<Vec<u8>>,
     pub message: RewriteMessage,
+}
+
+impl fmt::Debug for RewriteCall {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RewriteCall")
+            .field("reference", &self.reference)
+            .field("client", &self.client)
+            .field("rule", &self.rule)
+            .field("kind", &self.kind)
+            .field("state_len", &self.state.len())
+            .field("message", &self.message)
+            .finish()
+    }
+}
+
+impl fmt::Debug for RewriteAnswer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RewriteAnswer")
+            .field("state_len", &self.state.len())
+            .field("message", &self.message)
+            .finish()
+    }
+}
+
+impl fmt::Debug for HttpAnswer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpAnswer")
+            .field("status", &self.status)
+            .field(
+                "headers",
+                &self.headers.iter().map(|(n, _)| n).collect::<Vec<_>>(),
+            )
+            .field("body_len", &self.body.len())
+            .finish()
+    }
+}
+
+impl fmt::Debug for HttpRequestMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpRequestMessage")
+            .field("method", &self.method)
+            .field(
+                "headers",
+                &self.headers.iter().map(|(n, _)| n).collect::<Vec<_>>(),
+            )
+            .field("body_len", &self.body.len())
+            .finish()
+    }
 }
 
 /// A provider's answer.

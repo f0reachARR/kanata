@@ -9,9 +9,10 @@ Differences from this design in the implementation:
 
 - Compressed upstream responses of exchanges are refused with 502 (`rewrite-failed`) rather than
   decoded; `accept-encoding: identity` is sent, so only servers that ignore it are affected.
-- Exceeding the rewrite limits is `rate-limited` with status 503, as for broker queries (the
-  outcomes table below says 429).
 - Request records carry the rewrite rule's id in `rule`.
+- Not covered by tests yet: a client disconnecting during an exchange, shutdown during an
+  exchange, HTTP/2 and WebSocket through a sign rule, and a deleted and re-created client (the
+  broker side of the binding is the broker's).
 
 ## Goal
 
@@ -325,7 +326,7 @@ reach it are bounded by the rewrite rate limit.
 | --- | --- | --- | --- |
 | Owned request over plain HTTP, on a port other than 443, in monitor mode, with `TRACE`, with an upgrade (exchange), or without an assignment while another rule allows it | 403 | `rewrite-required` | `blocked` |
 | Owned request whose body is too large, still streaming, or (exchange) has `content-encoding` | 403 | `rewrite-required` | `blocked` |
-| Rewrite rate or concurrency limit exceeded | 429 | `rate-limited` | `blocked` |
+| Rewrite rate or concurrency limit exceeded | 503 | `rate-limited` | `blocked` |
 | Too many waiters for an exchange's lock, or a waiter's timeout | 503 | `rewrite-busy` | `blocked` |
 | Broker error, invalid answer, unreadable upstream response, 101 from an exchange's upstream | 502 | `rewrite-failed` | `blocked` |
 | Broker or upstream timeout | 504 | `rewrite-failed` | `blocked` |

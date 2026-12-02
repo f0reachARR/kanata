@@ -64,10 +64,27 @@ impl Broker {
             return answer(400, serde_json::json!({"error": "unknown endpoint"}));
         }
         let fields = form(&request.body);
+        let code = fields.get("code").cloned().unwrap_or_default();
+        // An answer with neither a request nor a response (an invalid answer).
+        if code.starts_with("fail-request") {
+            return pb::RewriteResponse {
+                state: vec![],
+                message: None,
+            };
+        }
+        if code.starts_with("bad-path") {
+            return pb::RewriteResponse {
+                state: b"exchange".to_vec(),
+                message: Some(pb::rewrite_response::Message::Request(pb::HttpRequest {
+                    method: request.method,
+                    url: request.url.replace("/oauth/token", "/oauth/other"),
+                    headers: vec![],
+                    body: request.body,
+                })),
+            };
+        }
         let body = match fields.get("grant_type").map(String::as_str) {
-            Some("authorization_code") => {
-                format!("grant_type=authorization_code&code={}", fields["code"])
-            }
+            Some("authorization_code") => format!("grant_type=authorization_code&code={code}"),
             Some("refresh_token") => {
                 let logins = self.logins.lock().unwrap();
                 let Some(login) = logins
@@ -103,6 +120,17 @@ impl Broker {
         response: pb::HttpResponse,
     ) -> pb::RewriteResponse {
         let issued: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        // Fails after the IdP issued tokens.
+        if issued["received"]
+            .as_str()
+            .unwrap()
+            .contains("fail-response")
+        {
+            return pb::RewriteResponse {
+                state: vec![],
+                message: None,
+            };
+        }
         self.received
             .lock()
             .unwrap()
@@ -658,17 +686,17 @@ async fn exchanges_tokens_for_placeholders() {
 #[tokio::test]
 async fn owned_requests_are_never_sent_as_they_are() {
     let env = start().await;
-    let before = env.broker.received.lock().unwrap().len();
     // Another spelling of the endpoint: owned, refused by the broker.
     let reply = env
         .https(
             "POST",
             "/oauth/%74oken",
             &[FORM],
-            "grant_type=authorization_code&code=abc",
+            "grant_type=authorization_code&code=spelled-1",
         )
         .await;
     assert_eq!(reply.status, 400, "{:?}", reply.body);
+    assert_eq!(token_hits("spelled-1"), 0);
     // Another method: owned too.
     let reply = env.https("GET", "/oauth/token", &[], "").await;
     assert_eq!(reply.status, 400, "{:?}", reply.body);
@@ -678,12 +706,12 @@ async fn owned_requests_are_never_sent_as_they_are() {
             "POST",
             "/oauth/token",
             &[FORM, ("content-encoding", "gzip")],
-            "xx",
+            "code=gzipped-1",
         )
         .await;
     assert_eq!(reply.status, 403);
     assert_eq!(reply.body["reason"], "rewrite-required");
-    assert_eq!(env.broker.received.lock().unwrap().len(), before);
+    assert_eq!(token_hits("gzipped-1"), 0);
 }
 
 /// A sign rule: the broker's request is sent and the response comes back as it is.
@@ -704,4 +732,85 @@ async fn signs_requests() {
     let reply = env.https("GET", "/signed/refuse", &[], "").await;
     assert_eq!(reply.status, 403);
     assert_eq!(reply.body["error"], "not this one");
+}
+
+fn token_hits(code: &str) -> usize {
+    common::TOKEN_HITS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|b| b.contains(code))
+        .count()
+}
+
+/// Whatever goes wrong in an exchange, the client never gets the upstream's response, and the
+/// request is never sent unrewritten.
+#[tokio::test]
+async fn exchanges_fail_closed() {
+    let env = start().await;
+    let login = |code: &'static str| {
+        let env = &env;
+        async move {
+            env.https(
+                "POST",
+                "/oauth/token",
+                &[FORM],
+                &format!("grant_type=authorization_code&code={code}"),
+            )
+            .await
+        }
+    };
+    // The request step fails: nothing reaches the upstream.
+    let reply = login("fail-request-1").await;
+    assert_eq!(reply.status, 502, "{:?}", reply.body);
+    assert_eq!(reply.body["reason"], "rewrite-failed");
+    assert_eq!(token_hits("fail-request-1"), 0);
+    // The broker changes the path: refused before sending.
+    let reply = login("bad-path-1").await;
+    assert_eq!(reply.status, 502, "{:?}", reply.body);
+    assert_eq!(token_hits("bad-path-1"), 0);
+    // The response step fails after the IdP issued tokens: they do not reach the client.
+    let reply = login("fail-response-1").await;
+    assert_eq!(reply.status, 502, "{:?}", reply.body);
+    assert_eq!(token_hits("fail-response-1"), 1);
+    assert!(!reply.body.to_string().contains("real-"), "{}", reply.body);
+    // A compressed response from the IdP is refused.
+    let reply = login("compress-1").await;
+    assert_eq!(reply.status, 502, "{:?}", reply.body);
+    assert_eq!(token_hits("compress-1"), 1);
+    assert!(!reply.body.to_string().contains("real-"), "{}", reply.body);
+}
+
+/// Two refreshes at once run one after the other: the second uses the rotated refresh token.
+#[tokio::test]
+async fn concurrent_refreshes_are_serialized() {
+    let env = start().await;
+    let refresh = env.field("refresh_token").await;
+    let reply = env
+        .https(
+            "POST",
+            "/oauth/token",
+            &[FORM],
+            "grant_type=authorization_code&code=abc",
+        )
+        .await;
+    assert_eq!(reply.status, 200);
+    let body = format!("grant_type=refresh_token&refresh_token={refresh}");
+    let (a, b) = tokio::join!(
+        env.https("POST", "/oauth/token", &[FORM], &body),
+        env.https("POST", "/oauth/token", &[FORM], &body),
+    );
+    assert_eq!(
+        (a.status, b.status),
+        (200, 200),
+        "{:?} {:?}",
+        a.body,
+        b.body
+    );
+    let received = env.broker.received.lock().unwrap().clone();
+    let sent: Vec<&String> = received.iter().rev().take(2).collect();
+    assert_ne!(
+        sent[0], sent[1],
+        "both refreshes sent the same refresh token"
+    );
 }
