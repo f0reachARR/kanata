@@ -128,6 +128,16 @@ API, the caller should check:
   control, and it does not need to be: placeholders are worthless outside the proxy.
 - **Values in memory.** Values are wiped when dropped, but network buffers are not; this keeps
   values in memory briefly, it is not a guarantee.
+- **Addresses the proxy host gains later.** The proxy reads its own addresses at start. An
+  address added afterwards (a tap or veth per new VM, for example) is only private, so an
+  `allow_private` rule matching it reaches the proxy host. Restart the proxy after adding
+  interfaces, or keep `allow_private` rules to exact hosts.
+- **Files changed while they are read.** `file` sources and token files are checked against
+  `secrets.file_refs` after resolving symbolic links, and then read by their path. Someone who
+  can write to an allowed directory can swap a link in between, so only the proxy's user and root
+  should be able to write there. The `ca`, `cert` and `key` files and `unix:` endpoints of `grpc`
+  and `1password-connect` sources are not limited by `file_refs`; they come from the
+  configuration, so whoever may change secret sources decides them.
 
 ## Not implemented yet
 

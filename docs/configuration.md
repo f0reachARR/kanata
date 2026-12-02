@@ -225,6 +225,12 @@ Sources are tried in order: `query.<name>`, `header.<name>`, `host`, and `body_j
 are tried in order and the first whose `when` matches wins; when none matches, nothing is
 injected. With a `grpc` source, the keys are passed to the broker.
 
+`body_json` keys need the whole body. A body that is larger than `limits.body_scan`, compressed,
+or of unknown length and pausing for `limits.body_idle` (a client that streams its upload) is not
+read: those keys are then missing and the entries without them decide (usually the default),
+and `in = "body"` injection is skipped. Keys choose between secrets; they do not keep a client
+from the other secrets of its profile.
+
 ### Profiles
 
 ```toml
