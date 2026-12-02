@@ -37,7 +37,8 @@ Clients' packets always go through chains that end with drop: anything from a cl
 proxy does not handle is dropped, whatever else is configured. Before those chains, the rules
 accept clients' replies to connections opened by the host or forwarded from elsewhere (health
 checks, SSH into a VM, published ports): only the reply direction, so a connection a client
-opened itself, even before the rules were loaded, is still dropped. The client chains also
+opened itself, even before the rules were loaded, is still dropped. The host's own traffic on
+the loopback interface is accepted first, also to its own address inside a client range. The client chains also
 accept IPv6 neighbour discovery and ICMP errors about connections, and drop router
 advertisements and redirects, so that a client cannot become the host's router. Those come from
 link-local addresses, which only `--interface` recognizes as a client's. With `--source` alone:

@@ -5,6 +5,7 @@
 # - replies from the client to connections the proxy host opened (input) and to connections
 #   from the other network (forward, as for a published port);
 # - a connection the client opened before the rules were loaded is cut;
+# - the host reaches its own address inside a client range;
 # - an IPv6 client reaches the proxy (neighbour discovery) with `dns.range6`, reaches nothing else
 #   of the router over its link-local address, and cannot become the router's default router.
 #
@@ -203,4 +204,11 @@ for match in "--interface kq0" "--source 10.97.0.2/32 --source fd00:97::2/128"; 
         echo "ok: $combo"
     done
 done
+
+# The host reaches its own address inside a client range.
+combo="--source 10.97.0.0/24"
+"$KANATA" nft-rules -s "$WORK/kanata.toml" --source 10.97.0.0/24 | in_router nft -f -
+body=$(in_router curl -s --max-time 5 http://10.97.0.1:9997/) || true
+[[ "$body" == "hello" ]] || fail "the host to its own address: $body"
+echo "ok: $combo"
 echo OK

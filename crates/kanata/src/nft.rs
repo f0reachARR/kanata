@@ -251,9 +251,9 @@ pub fn generate(input: &Input<'_>) -> Result<String> {
         out,
         "    type filter hook input priority filter; policy {policy};"
     );
-    if drop_policy {
-        let _ = writeln!(out, "    iif lo accept");
-    }
+    // The host's own traffic, also to its own address inside a client range (a client cannot
+    // send on the loopback interface).
+    let _ = writeln!(out, "    iif lo accept");
     // Replies from clients to connections the host opened (health checks, SSH into a VM). Only
     // the reply direction: a connection a client opened before these rules stays cut.
     let _ = writeln!(
@@ -411,6 +411,11 @@ listen = ["0.0.0.0:5353"]
         assert!(script.contains("tcp dport { 5353, 8000, 8080, 8443 } accept"));
         assert!(script.contains("ip saddr @clients4 jump from_client_input"));
         assert!(script.contains("type filter hook input priority filter; policy accept;"));
+        // The host's own traffic comes first, also with the accept policy.
+        let input = &script[script.find("chain input {").unwrap()..];
+        assert!(
+            input.find("iif lo accept").unwrap() < input.find("jump from_client_input").unwrap()
+        );
         // With the accept policy, only clients' replies are accepted by state, before the client
         // chains: a connection a client opened itself still goes through them.
         assert!(!script.contains("    ct state established"));
