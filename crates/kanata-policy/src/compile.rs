@@ -1441,6 +1441,14 @@ pub fn diff_warnings(
             .iter()
             .filter(|r| !after.is_some_and(|a| a.source.iter().any(|n| n == *r)));
         for source in lost {
+            // A range another client now has as it is (a rename) moved deliberately.
+            if new
+                .clients
+                .iter()
+                .any(|c| c.name != before.name && c.source.iter().any(|r| r == source))
+            {
+                continue;
+            }
             // A source inside another range falls back to the client of the longest one.
             let outer = new
                 .clients
@@ -2021,6 +2029,18 @@ action = "tunnel"
         let (narrowed, _) = ok(&text("[\"10.0.1.0/24\", \"10.9.0.4\"]"));
         let mut report = Report::default();
         diff_warnings(&wide.config, &narrowed.config, None, &mut report);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        // A range moved as it is to another client (a rename) does not warn.
+        let renamed = |name: &str| {
+            format!(
+                "api_version = \"v1\"\n[profiles.p]\nrulesets = []\n\
+                 [[clients]]\nname = \"{name}\"\nsource = \"10.9.0.4\"\nprofile = \"p\"\n"
+            )
+        };
+        let (old, _) = ok(&renamed("a"));
+        let (new, _) = ok(&renamed("c"));
+        let mut report = Report::default();
+        diff_warnings(&old.config, &new.config, Some("p"), &mut report);
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
         // Addresses in no other client fall to default_profile.
         let (old, _) = ok(&text("[\"10.9.0.4\", \"10.8.0.4\"]"));
