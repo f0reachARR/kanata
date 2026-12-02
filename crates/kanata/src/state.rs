@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use arc_swap::ArcSwap;
@@ -285,6 +285,8 @@ impl App {
 
     /// Follows the store's events forever.
     pub async fn watch_store(self: Arc<Self>) {
+        // When watching started failing, to say how long the configuration may have been stale.
+        let mut failing_since: Option<Instant> = None;
         loop {
             let after = self.seen.load(Ordering::Acquire);
             // While the configuration is not usable (a store error, for example), try again
@@ -302,6 +304,12 @@ impl App {
             };
             match watched {
                 Ok(events) => {
+                    if let Some(since) = failing_since.take() {
+                        tracing::info!(
+                            failed_for_s = since.elapsed().as_secs(),
+                            "watching the store works again"
+                        );
+                    }
                     for (seq, event) in events {
                         match event {
                             Event::Config => self.apply_generation(seq).await,
@@ -314,7 +322,15 @@ impl App {
                     }
                 }
                 Err(error) => {
-                    tracing::error!("watching the store failed: {error}");
+                    // The configuration in use is kept: changes made meanwhile are not seen.
+                    let since = *failing_since.get_or_insert_with(Instant::now);
+                    tracing::error!(
+                        generation = self.generation(),
+                        failing_for_s = since.elapsed().as_secs(),
+                        "watching the store failed; still using generation {}, which may be \
+                         stale: {error}",
+                        self.generation()
+                    );
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
             }
