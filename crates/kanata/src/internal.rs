@@ -106,6 +106,7 @@ pub async fn handle(
 
 /// The refusal for a connection whose client cannot use the proxy's endpoints.
 fn refused(record: &mut RequestRecord, reason: BlockReason) -> Response<Body> {
+    record.phase = "blocked";
     record.decision = "blocked".into();
     record.reason = Some(reason.as_str().into());
     let mut response = body::json(
