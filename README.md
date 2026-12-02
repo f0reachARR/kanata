@@ -138,4 +138,5 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 sudo -v && tests/netns/run.sh   # real interception in a network namespace (needs root)
+tests/netns/policy-drop.sh && tests/netns/replies.sh   # the generated nftables rules (needs root)
 ```

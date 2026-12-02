@@ -203,6 +203,15 @@ pub fn generate(input: &Input<'_>) -> Result<String> {
     if interception == Interception::Tproxy {
         let _ = writeln!(out, "    meta mark {TPROXY_MARK:#x} accept");
     }
+    // Neighbour discovery (IPv6 has no ARP), and ICMP errors about connections (path MTU).
+    let _ = writeln!(
+        out,
+        "    icmpv6 type {{ nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert }} accept"
+    );
+    let _ = writeln!(
+        out,
+        "    ct state related meta l4proto {{ icmp, ipv6-icmp }} accept"
+    );
     let _ = writeln!(out, "    drop");
     let _ = writeln!(out, "  }}");
     let _ = writeln!(out, "  chain from_client_forward {{");
@@ -227,6 +236,12 @@ pub fn generate(input: &Input<'_>) -> Result<String> {
     if drop_policy {
         let _ = writeln!(out, "    iif lo accept");
     }
+    // Replies from clients to connections the host opened (health checks, SSH into a VM). Only
+    // the reply direction: a connection a client opened before these rules stays cut.
+    let _ = writeln!(
+        out,
+        "    ct direction reply ct state established,related accept"
+    );
     if !ifaces.is_empty() && s.dns.range6.is_none() {
         let _ = writeln!(out, "    iifname @client_ifaces meta nfproto ipv6 drop");
     }
@@ -253,6 +268,11 @@ pub fn generate(input: &Input<'_>) -> Result<String> {
     let _ = writeln!(
         out,
         "    type filter hook forward priority filter; policy {policy};"
+    );
+    // Replies from clients to connections opened from elsewhere (published ports).
+    let _ = writeln!(
+        out,
+        "    ct direction reply ct state established,related accept"
     );
     for f in ["ip", "ip6"] {
         let _ = writeln!(out, "    {} jump from_client_forward", from(f));
@@ -382,7 +402,15 @@ listen = ["0.0.0.0:5353"]
         assert!(script.contains("tcp dport { 5353, 8000, 8080, 8443 } accept"));
         assert!(script.contains("ip saddr @clients4 jump from_client_input"));
         assert!(script.contains("type filter hook input priority filter; policy accept;"));
-        assert!(!script.contains("ct state established"));
+        // With the accept policy, only clients' replies are accepted by state, before the client
+        // chains: a connection a client opened itself still goes through them.
+        assert!(!script.contains("    ct state established"));
+        let input = &script[script.find("chain input {").unwrap()..];
+        let reply = input
+            .find("ct direction reply ct state established,related accept")
+            .unwrap();
+        assert!(reply < input.find("jump from_client_input").unwrap());
+        assert!(script.contains("nd-neighbor-solicit"));
         assert!(script.contains("iifname @client_ifaces meta nfproto ipv6 drop"));
         assert!(routes(&s).is_empty());
     }

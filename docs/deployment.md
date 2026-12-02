@@ -25,8 +25,12 @@ allows the resolver.
 ### Default policy
 
 Clients' packets always go through chains that end with drop: anything from a client that the
-proxy does not handle is dropped, whatever else is configured. `--policy` decides the host's other
-traffic:
+proxy does not handle is dropped, whatever else is configured. Before those chains, the rules
+accept clients' replies to connections opened by the host or forwarded from elsewhere (health
+checks, SSH into a VM, published ports): only the reply direction, so a connection a client
+opened itself, even before the rules were loaded, is still dropped. The client chains also
+accept IPv6 neighbour discovery and ICMP errors about connections. `--policy` decides the host's
+other traffic:
 
 - `accept` (default): the base chains accept the host's other traffic. Use it on hosts that also
   run other services or firewalls.
@@ -40,7 +44,8 @@ traffic:
 kanata nft-rules -s kanata.toml --policy drop --allow-input 22 | sudo nft -f -
 ```
 
-`tests/netns/policy-drop.sh` runs the proxy in its own namespace with `--policy drop`.
+`tests/netns/policy-drop.sh` runs the proxy in its own namespace with `--policy drop`, and
+`tests/netns/replies.sh` checks replies, cut connections and IPv6 clients for each policy.
 
 When interception is missing, clients' traffic leaves without the proxy and the proxy cannot
 notice. Check it when setting up:

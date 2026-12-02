@@ -10,6 +10,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 tests/netns/run.sh        # real interception in a network namespace; needs root, not in CI
+tests/netns/policy-drop.sh tests/netns/replies.sh   # the generated rules; needs root
 ```
 
 If you change the configuration types, regenerate the schema; a test fails when it is stale:
