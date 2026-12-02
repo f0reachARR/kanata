@@ -132,6 +132,16 @@ pub fn generate(input: &Input<'_>) -> Result<String> {
     } else {
         vec!["ip"]
     };
+    // What to intercept per family: the client sources, and everything arriving on the client
+    // interfaces.
+    let intercepted = |family: &str| -> Vec<String> {
+        let mut out = vec![from(family).to_string()];
+        if !ifaces.is_empty() {
+            let nfproto = if family == "ip" { "ipv4" } else { "ipv6" };
+            out.push(format!("iifname @client_ifaces meta nfproto {nfproto}"));
+        }
+        out
+    };
 
     // DNS and TCP to the proxy.
     let _ = writeln!(out, "  chain prerouting_nat {{");
@@ -139,23 +149,22 @@ pub fn generate(input: &Input<'_>) -> Result<String> {
         out,
         "    type nat hook prerouting priority dstnat; policy accept;"
     );
-    for f in &families {
+    for m in families.iter().flat_map(|f| intercepted(f)) {
         if let Some(dns) = dns {
             let _ = writeln!(
                 out,
-                "    {} meta l4proto {{ udp, tcp }} th dport 53 redirect to :{dns}",
-                from(f)
+                "    {m} meta l4proto {{ udp, tcp }} th dport 53 redirect to :{dns}"
             );
         }
         if interception == Interception::Redirect {
             if let Some(p) = http {
-                let _ = writeln!(out, "    {} tcp dport 80 redirect to :{p}", from(f));
+                let _ = writeln!(out, "    {m} tcp dport 80 redirect to :{p}");
             }
             if let Some(p) = https {
-                let _ = writeln!(out, "    {} tcp dport 443 redirect to :{p}", from(f));
+                let _ = writeln!(out, "    {m} tcp dport 443 redirect to :{p}");
             }
             if let Some(p) = transparent {
-                let _ = writeln!(out, "    {} meta l4proto tcp redirect to :{p}", from(f));
+                let _ = writeln!(out, "    {m} meta l4proto tcp redirect to :{p}");
             }
         }
     }
@@ -168,11 +177,12 @@ pub fn generate(input: &Input<'_>) -> Result<String> {
             "    type filter hook prerouting priority mangle; policy accept;"
         );
         for f in &families {
-            let _ = writeln!(
-                out,
-                "    {} meta l4proto tcp tproxy {f} to :{p} meta mark set {TPROXY_MARK:#x} accept",
-                from(f)
-            );
+            for m in intercepted(f) {
+                let _ = writeln!(
+                    out,
+                    "    {m} meta l4proto tcp tproxy {f} to :{p} meta mark set {TPROXY_MARK:#x} accept"
+                );
+            }
         }
         let _ = writeln!(out, "  }}");
     }
@@ -423,6 +433,17 @@ listen = ["0.0.0.0:5353"]
         assert!(merged.contains("elements = { fd00::1/128 }"), "{merged}");
         assert!(script.contains("ip saddr @clients4 tcp dport 80 redirect to :8080"));
         assert!(script.contains("ip saddr @clients4 meta l4proto tcp redirect to :8000"));
+        // Everything arriving on the client interfaces is intercepted too.
+        assert!(
+            script.contains(
+                "iifname @client_ifaces meta nfproto ipv4 tcp dport 443 redirect to :8443"
+            )
+        );
+        assert!(script.contains(
+            "iifname @client_ifaces meta nfproto ipv4 meta l4proto { udp, tcp } th dport 53 redirect to :5353"
+        ));
+        // IPv6 only with dns.range6.
+        assert!(!script.contains("meta nfproto ipv6 tcp"));
         assert!(script.contains("th dport 53 redirect to :5353"));
         assert!(script.contains("tcp dport { 5353, 8000, 8080, 8443 } accept"));
         assert!(script.contains("ip saddr @clients4 jump from_client_input"));

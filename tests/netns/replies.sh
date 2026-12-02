@@ -131,6 +131,10 @@ socket = "$WORK/admin.sock"
 file = "$WORK/requests.jsonl"
 audit = "$WORK/audit.jsonl"
 TOML
+# For --interface: settings without a configuration file, so that no client sources are known
+# (as in managed mode) and only the interface tells clients apart.
+sed -e 's/^mode = "static"/mode = "managed"/' -e '/^config_file = /d' "$WORK/kanata.toml" \
+    >"$WORK/interface-only.toml"
 in_router "$KANATA" run -s "$WORK/kanata.toml" 2>"$WORK/kanata.log" &
 for _ in $(seq 50); do sudo test -S "$WORK/admin.sock" && break; sleep 0.1; done
 
@@ -150,8 +154,10 @@ for match in "--interface kq0" "--source 10.97.0.2/32 --source fd00:97::2/128"; 
         early=$!
         for _ in $(seq 50); do [[ -e "$WORK/ready" ]] && break; sleep 0.1; done
         [[ -e "$WORK/ready" ]] || fail "the early connection did not open: $(cat "$WORK/early.out")"
+        settings="$WORK/kanata.toml"
+        [[ "$match" == --interface* ]] && settings="$WORK/interface-only.toml"
         # shellcheck disable=SC2086
-        "$KANATA" nft-rules -s "$WORK/kanata.toml" $match --policy "$policy" | in_router nft -f -
+        "$KANATA" nft-rules -s "$settings" $match --policy "$policy" | in_router nft -f -
         touch "$WORK/go"
         wait "$early" || true
         [[ "$(cat "$WORK/early.out")" == "cut" ]] || fail "early connection: $(cat "$WORK/early.out")"
