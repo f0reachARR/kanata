@@ -7,7 +7,7 @@ use std::time::Instant;
 use http::{HeaderValue, Request, Response};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
-use kanata_policy::{ClientMatch, Effective};
+use kanata_policy::{BlockReason, ClientMatch, Effective};
 
 use crate::body;
 use crate::handler::bytes_response;
@@ -20,9 +20,10 @@ use crate::upstream::Body;
 /// The header with the client's name on forwarded requests. A value sent by the client is removed.
 pub const CLIENT_HEADER: &str = "x-proxy-client";
 
-fn current(ctx: &ConnCtx) -> Option<(String, Arc<Effective>)> {
-    if ctx.blocked.is_some() {
-        return None;
+/// The client of the connection, or why it is refused.
+fn current(ctx: &ConnCtx) -> Result<(String, Arc<Effective>), BlockReason> {
+    if let Some(blocked) = &ctx.blocked {
+        return Err(blocked.reason);
     }
     let snapshot = ctx.app.snapshot();
     let matched = snapshot.client_for(ctx.source, now_unix());
@@ -30,9 +31,13 @@ fn current(ctx: &ConnCtx) -> Option<(String, Arc<Effective>)> {
         ClientMatch::Client(_) | ClientMatch::Default { .. }
             if matched.name() == ctx.client.as_deref() =>
         {
-            Some((matched.name()?.to_string(), matched.effective()?.clone()))
+            match (matched.name(), matched.effective()) {
+                (Some(name), Some(e)) => Ok((name.to_string(), e.clone())),
+                _ => Err(BlockReason::ClientUnknown),
+            }
         }
-        _ => None,
+        ClientMatch::Expired(_) => Err(BlockReason::ClientExpired),
+        _ => Err(BlockReason::ClientUnknown),
     }
 }
 
@@ -51,7 +56,7 @@ pub async fn handle(
             bytes_response("application/x-pem-file", app.ca.published_pem.clone())
         }
         ("GET", "/v1/whoami") => match current(ctx) {
-            Some((client, effective)) => body::json(
+            Ok((client, effective)) => body::json(
                 200,
                 &serde_json::json!({
                     "client": client,
@@ -60,10 +65,10 @@ pub async fn handle(
                     "source": ctx.source.to_string(),
                 }),
             ),
-            None => unknown(),
+            Err(reason) => refused(&mut record, reason),
         },
         ("GET", "/v1/placeholders") => match current(ctx) {
-            Some((client, effective)) => match app.placeholders_for(&client, &effective).await {
+            Ok((client, effective)) => match app.placeholders_for(&client, &effective).await {
                 Ok(list) => {
                     let items: Vec<serde_json::Value> = effective
                         .slots
@@ -89,7 +94,7 @@ pub async fn handle(
                     )
                 }
             },
-            None => unknown(),
+            Err(reason) => refused(&mut record, reason),
         },
         _ => body::json(404, &serde_json::json!({ "error": "no such endpoint" })),
     };
@@ -99,11 +104,18 @@ pub async fn handle(
     response
 }
 
-fn unknown() -> Response<Body> {
-    body::json(
-        403,
-        &serde_json::json!({ "error": "blocked by kanata", "reason": "client-unknown" }),
-    )
+/// The refusal for a connection whose client cannot use the proxy's endpoints.
+fn refused(record: &mut RequestRecord, reason: BlockReason) -> Response<Body> {
+    record.decision = "blocked".into();
+    record.reason = Some(reason.as_str().into());
+    let mut response = body::json(
+        reason.status(),
+        &serde_json::json!({ "error": "blocked by kanata", "reason": reason.as_str() }),
+    );
+    response
+        .headers_mut()
+        .insert("x-kanata-reason", HeaderValue::from_static(reason.as_str()));
+    response
 }
 
 /// Forwards a request to the server configured for an internal host name, with the client's name.
@@ -117,10 +129,15 @@ pub async fn forward(
     let app = &ctx.app;
     record.decision = "internal".into();
     record.phase = "finished";
-    let Some((client, _)) = current(ctx) else {
-        record.status = Some(403);
-        app.logger.request(record);
-        return unknown();
+    let (client, _) = match current(ctx) {
+        Ok(c) => c,
+        Err(reason) => {
+            let response = refused(&mut record, reason);
+            record.status = Some(response.status().as_u16());
+            record.duration_ms = Some(started.elapsed().as_millis() as u64);
+            app.logger.request(record);
+            return response;
+        }
     };
     let (mut parts, incoming) = req.into_parts();
     // Remove anything the target might read as the client header (servers that turn `_` into
