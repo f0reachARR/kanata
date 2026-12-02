@@ -68,6 +68,53 @@ curl http://proxy.internal/v1/whoami
 
 `tests/netns/run.sh` sets up a client in a network namespace and checks the whole path.
 
+## Two network interfaces (AWS and similar)
+
+On a cloud network, the proxy host can stand between clients and the outside with two network
+interfaces: one where clients' traffic arrives, one that leaves. The example uses AWS; other
+clouds with routes to a network interface work the same way.
+
+```text
+clients' subnet (route 0.0.0.0/0 → ENI A)        egress subnet (route 0.0.0.0/0 → NAT or IGW)
+  client instances ──────────▶ ENI A (ens6) ┌────────┐ ENI B (ens5) ──────────▶ outside
+                                10.0.1.10   │ kanata │  10.0.2.10
+                                            └────────┘
+```
+
+- **Interfaces.** Attach ENI B, in the egress subnet, as the primary interface (device index 0):
+  the host's default route, and with it every connection kanata opens (upstreams, secret
+  sources), uses ENI B. Attach ENI A, in the clients' subnet, as a second interface. Turn off
+  the source/destination check on ENI A only: it receives packets addressed to the outside.
+  Keep the check on for the clients, so that AWS drops packets whose source is not the client's
+  own address. This, with one client per address, is what makes source addresses trustworthy.
+- **Routes.** The clients' subnet routes `0.0.0.0/0` to ENI A. The egress subnet routes
+  `0.0.0.0/0` to a NAT gateway (or an internet gateway, with a public address on ENI B).
+- **Rules.** Redirect interception with ENI A as the client interface. Every TCP connection and
+  DNS query arriving on it is redirected to kanata, so the host forwards nothing and
+  `net.ipv4.ip_forward` can stay off.
+
+  ```sh
+  kanata nft-rules -s /etc/kanata/kanata.toml --interface ens6 | sudo nft -f -
+  ```
+
+  The listeners must accept connections on ENI A's address (`0.0.0.0` or `10.0.1.10`).
+- **DNS.** Traffic inside the VPC (addresses in the VPC's range) follows the VPC's local route
+  and does not reach ENI A. That includes the Amazon-provided resolver. Point the clients at
+  kanata instead, with a DHCP option set or the clients' own resolver settings, and listen on ENI
+  A's address on port 53 (`dns.listen = ["10.0.1.10:53"]`, which needs `CAP_NET_BIND_SERVICE`).
+  With `fake-ip`, a client that still asks the VPC resolver gets real addresses, and its
+  connections to them are refused (`direct-ip`).
+- **What does not go through kanata.** Anything within the VPC's range (other instances, VPC
+  endpoints) and each client's own instance metadata service stay reachable from the clients.
+  Limit the former with security groups and network ACLs, or put clients in a VPC of their own.
+  Give client instances no instance profile.
+- **Security groups.** ENI A: inbound from the clients' subnet for all TCP (every port is
+  intercepted) and UDP 53. ENI B: no inbound; outbound to the upstreams and secret sources.
+  Bind `admin.listen` and `admin.metrics` to ENI B's address or loopback; the generated rules
+  also drop clients' connections to them.
+- **IPv6.** Set `dns.range6`, route `::/0` of the clients' subnet to ENI A too, and give the
+  clients IPv6 addresses in their `source`.
+
 ## Trusting source addresses
 
 Clients are recognized by source address only. This is safe only when the network prevents
