@@ -21,18 +21,20 @@ pub async fn sync_file(app: &App) -> Result<()> {
         .with_context(|| format!("read {}", path.display()))?;
     let config =
         Config::from_toml(&text).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
-    if let Some(current) = app.store.current().await?
-        && Config::from_json(current.config.as_bytes()).ok().as_ref() == Some(&config)
-    {
-        return Ok(());
-    }
+    // An unchanged file is still validated: the settings it is checked against may have changed
+    // since it was stored.
+    let unchanged = app
+        .store
+        .current()
+        .await?
+        .is_some_and(|c| Config::from_json(c.config.as_bytes()).ok().as_ref() == Some(&config));
     match app
         .commit(
             config,
             None,
             "file",
             &format!("load {}", path.display()),
-            false,
+            unchanged,
         )
         .await
     {
