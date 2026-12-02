@@ -191,13 +191,24 @@ pub async fn handle(ctx: Arc<ConnCtx>, mut req: Request<Incoming>) -> Response<B
             incoming,
             app.settings.limits.body_scan,
             app.settings.limits.body_idle.0,
+            app.settings.limits.idle_timeout.0,
         )
         .await
         {
             Ok(r) => (Some(r), None),
             Err(error) => {
                 record.error = Some(format!("read the request body: {error}"));
-                return error_response(&ctx, record, 400, "cannot read the request body", started);
+                let status = match error {
+                    body::ReadError::Stalled => 408,
+                    body::ReadError::Body(_) => 400,
+                };
+                return error_response(
+                    &ctx,
+                    record,
+                    status,
+                    "cannot read the request body",
+                    started,
+                );
             }
         }
     } else {

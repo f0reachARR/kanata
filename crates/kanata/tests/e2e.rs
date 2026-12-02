@@ -542,6 +542,17 @@ async fn times_out_slow_peers() {
         .unwrap_or(0);
     let out = String::from_utf8_lossy(&buf[..n]);
     assert!(n == 0 || out.starts_with("HTTP/1.1 408"), "{out}");
+    // A body with a length that stops arriving (the body is read to look for placeholders).
+    let mut conn = tokio::net::TcpStream::connect(env.http()).await.unwrap();
+    conn.write_all(b"POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 100\r\n\r\nabc")
+        .await
+        .unwrap();
+    let n = tokio::time::timeout(std::time::Duration::from_secs(8), conn.read(&mut buf))
+        .await
+        .expect("the connection stayed open")
+        .unwrap_or(0);
+    let out = String::from_utf8_lossy(&buf[..n]);
+    assert!(out.starts_with("HTTP/1.1 408"), "{out}");
     // A TLS handshake that never ends.
     let mut conn = tokio::net::TcpStream::connect(env.https()).await.unwrap();
     // A ClientHello needs more than this.

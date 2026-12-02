@@ -41,16 +41,28 @@ pub enum ReadBody {
     TooLarge(Vec<Bytes>, Incoming),
 }
 
+/// Why a body could not be read.
+#[derive(Debug, thiserror::Error)]
+pub enum ReadError {
+    #[error("{0}")]
+    Body(#[from] hyper::Error),
+    /// A body with a length stopped arriving before its end.
+    #[error("the body stopped arriving before its end")]
+    Stalled,
+}
+
 /// Reads a body up to `limit` bytes (including bodies of unknown size).
 ///
-/// A body that stops arriving for `idle` while not finished (a streaming request, where the
-/// client waits for the response before sending more) is not inspected either: what was read and
-/// the rest are forwarded as is.
+/// A body of unknown length that stops arriving for `idle` while not finished (a streaming
+/// request, where the client waits for the response before sending more) is not inspected
+/// either: what was read and the rest are forwarded as is. A body with a length is read to its
+/// end, and fails when nothing arrives for `stall`.
 pub async fn read_limited(
     mut body: Incoming,
     limit: usize,
     idle: std::time::Duration,
-) -> Result<ReadBody, hyper::Error> {
+    stall: std::time::Duration,
+) -> Result<ReadBody, ReadError> {
     if body.is_end_stream() {
         return Ok(ReadBody::Empty);
     }
@@ -71,7 +83,9 @@ pub async fn read_limited(
                 Err(_) => return Ok(ReadBody::TooLarge(chunks, body)),
             }
         } else {
-            body.frame().await
+            tokio::time::timeout(stall, body.frame())
+                .await
+                .map_err(|_| ReadError::Stalled)?
         };
         let Some(frame) = next else { break };
         match frame?.into_data() {
