@@ -132,6 +132,9 @@ pub trait Store: Send + Sync + 'static {
     /// Drops a client's placeholders and `fake-ip` assignments.
     async fn purge_client(&self, client: &str) -> Result<()>;
 
+    /// The clients that have placeholders or `fake-ip` assignments.
+    async fn clients_with_state(&self) -> Result<Vec<String>>;
+
     /// Returns the address for `(client, name)`, assigning `candidate` if there is none. Fails
     /// with [`Error::Duplicate`] when `candidate` is used by another name of the client.
     async fn fake_ip_get_or_assign(

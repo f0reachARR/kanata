@@ -637,6 +637,69 @@ async fn repairs_an_unusable_stored_configuration() {
     assert!(config.profiles.contains_key("p"));
 }
 
+/// Replacing a stored configuration that cannot be read purges the clients the new one does not
+/// keep at the same addresses, as any other change would.
+#[tokio::test]
+async fn replacing_an_unreadable_configuration_purges_clients() {
+    let env = start("managed").await;
+    let app = &env.running.app;
+    let current = app.store.current().await.unwrap().unwrap();
+    let mut value: serde_json::Value = serde_json::from_str(&current.config).unwrap();
+    // Read by a newer version: a field this one does not know.
+    value["future"] = json!(true);
+    value["clients"] = json!([
+        { "name": "me", "source": "127.0.0.1/32", "profile": "p" },
+        { "name": "moved", "source": "10.9.0.1/32", "profile": "p" },
+        { "name": "gone", "source": "10.9.0.2/32", "profile": "p" },
+    ]);
+    let g = app
+        .store
+        .commit(
+            current.generation,
+            kanata_store::NewCommit {
+                config: value.to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    for client in ["me", "moved", "gone"] {
+        let key = kanata_store::PlaceholderKey {
+            client: client.into(),
+            slot: "key.k".into(),
+            field: String::new(),
+        };
+        app.store
+            .placeholder_get_or_create(&key, &format!("k-{client}-0123456789abcdef"))
+            .await
+            .unwrap();
+    }
+    for _ in 0..50 {
+        if !app.config_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(!app.config_ok());
+    let mut config: serde_json::Value = serde_json::from_str(&current.config).unwrap();
+    config["clients"] = json!([
+        { "name": "me", "source": "127.0.0.1/32", "profile": "p" },
+        { "name": "moved", "source": "10.9.0.9/32", "profile": "p" },
+    ]);
+    let reply = env
+        .admin
+        .request(
+            "PUT",
+            "/v1/config",
+            &[("if-match", format!("\"{g}\""))],
+            Some(config),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(app.store.clients_with_state().await.unwrap(), ["me"]);
+}
+
 /// A client that loses one of its ranges is purged: all its connections close, including those
 /// from the ranges it keeps.
 #[tokio::test]

@@ -90,6 +90,8 @@ pub struct Base {
     pub config: Option<Arc<Config>>,
     /// The compiled form, when it is the one in use.
     pub snapshot: Option<Arc<Snapshot>>,
+    /// The stored text, when it cannot be read as a configuration.
+    pub unreadable: Option<String>,
 }
 
 impl Base {
@@ -477,6 +479,13 @@ impl App {
         }
         // Without If-Match, the change is made against the configuration it was computed from.
         let base = expected.unwrap_or(current.generation);
+        let purge_clients = match &current.unreadable {
+            None => purged_clients(old, &config),
+            Some(text) => self
+                .purged_from_unreadable(text, &config)
+                .await
+                .map_err(CommitError::Store)?,
+        };
         let json = serde_json::to_string(&config).map_err(|e| CommitError::Store(e.to_string()))?;
         let generation = self
             .store
@@ -486,7 +495,7 @@ impl App {
                     config: json,
                     actor: actor.to_string(),
                     change: change.to_string(),
-                    purge_clients: purged_clients(old, &config),
+                    purge_clients,
                 },
             )
             .await
@@ -508,6 +517,50 @@ impl App {
         })
     }
 
+    /// The clients to purge when replacing a stored configuration that cannot be read: every
+    /// client with state that the new configuration does not keep at the same addresses. The
+    /// old clients' names and sources are read leniently from the text; a client whose old
+    /// source cannot be read is purged.
+    async fn purged_from_unreadable(
+        &self,
+        text: &str,
+        new: &Config,
+    ) -> Result<Vec<String>, String> {
+        let mut old: HashMap<String, Option<kanata_policy::Sources>> = HashMap::new();
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(text)
+            && let Some(clients) = value.get("clients").and_then(|c| c.as_array())
+        {
+            for c in clients {
+                if let Some(name) = c.get("name").and_then(|n| n.as_str()) {
+                    let source = c
+                        .get("source")
+                        .and_then(|s| serde_json::from_value(s.clone()).ok());
+                    old.insert(name.to_string(), source);
+                }
+            }
+        }
+        let mut names: Vec<String> = self
+            .store
+            .clients_with_state()
+            .await
+            .map_err(|e| e.to_string())?;
+        names.extend(old.keys().cloned());
+        names.sort();
+        names.dedup();
+        Ok(names
+            .into_iter()
+            // A default client (`~<ip>`) is its address: its state stays its own.
+            .filter(|name| !name.starts_with('~'))
+            .filter(|name| {
+                let kept = match (new.client(name), old.get(name)) {
+                    (Some(n), Some(Some(before))) => n.source.includes(before),
+                    _ => false,
+                };
+                !kept
+            })
+            .collect())
+    }
+
     /// The configuration changes are made against: the one in use, or, while it is not usable
     /// (stale, or empty after a restart), the store's, so that it can be repaired.
     pub async fn base(&self) -> Result<Base, String> {
@@ -517,18 +570,24 @@ impl App {
                 generation: snapshot.generation,
                 config: Some(snapshot.config.clone()),
                 snapshot: Some(snapshot),
+                unreadable: None,
             });
         }
         match self.store.current().await {
-            Ok(Some(c)) => Ok(Base {
-                generation: c.generation,
-                config: Config::from_json(c.config.as_bytes()).ok().map(Arc::new),
-                snapshot: None,
-            }),
+            Ok(Some(c)) => {
+                let config = Config::from_json(c.config.as_bytes()).ok().map(Arc::new);
+                Ok(Base {
+                    generation: c.generation,
+                    unreadable: config.is_none().then_some(c.config),
+                    config,
+                    snapshot: None,
+                })
+            }
             Ok(None) => Ok(Base {
                 generation: 0,
                 config: Some(Arc::new(Config::default())),
                 snapshot: None,
+                unreadable: None,
             }),
             Err(e) => Err(e.to_string()),
         }

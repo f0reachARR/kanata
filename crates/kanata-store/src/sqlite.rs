@@ -391,6 +391,21 @@ impl Store for SqliteStore {
         .await
     }
 
+    async fn clients_with_state(&self) -> Result<Vec<String>> {
+        self.with(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT client FROM placeholders UNION SELECT client FROM fake_ips ORDER BY 1",
+                )
+                .map_err(backend)?;
+            stmt.query_map([], |r| r.get(0))
+                .map_err(backend)?
+                .collect::<rusqlite::Result<Vec<String>>>()
+                .map_err(backend)
+        })
+        .await
+    }
+
     async fn fake_ip_get_or_assign(
         &self,
         client: &str,
@@ -702,7 +717,9 @@ mod tests {
         );
         store.fake_ip_touch(&[("c1".into(), a, 10)]).await.unwrap();
         assert_eq!(store.fake_ips("c1").await.unwrap()[0].last_used, 10);
+        assert_eq!(store.clients_with_state().await.unwrap(), ["c1", "c2"]);
         store.purge_client("c1").await.unwrap();
+        assert_eq!(store.clients_with_state().await.unwrap(), ["c2"]);
         assert!(store.fake_ips("c1").await.unwrap().is_empty());
     }
 
