@@ -83,14 +83,15 @@ pub fn generate(input: &Input<'_>) -> Result<String> {
     if interception == Interception::Tproxy && transparent.is_none() {
         bail!("tproxy needs a listen.transparent listener");
     }
-    let v4: Vec<String> = input
-        .sources
+    // Interval sets refuse overlapping elements, and client ranges may nest (the longest match
+    // wins): merge them first.
+    let sources = IpNet::aggregate(&input.sources);
+    let v4: Vec<String> = sources
         .iter()
         .filter(|n| matches!(n, IpNet::V4(_)))
         .map(|n| n.to_string())
         .collect();
-    let v6: Vec<String> = input
-        .sources
+    let v6: Vec<String> = sources
         .iter()
         .filter(|n| matches!(n, IpNet::V6(_)))
         .map(|n| n.to_string())
@@ -401,6 +402,25 @@ listen = ["0.0.0.0:5353"]
         })
         .unwrap();
         assert!(script.contains("elements = { 10.250.0.0/16 }"));
+        // Nested and adjacent ranges are merged.
+        let merged = generate(&Input {
+            settings: &s,
+            sources: [
+                "10.250.0.0/16",
+                "10.250.0.4/30",
+                "10.251.0.0/16",
+                "fd00::1/128",
+            ]
+            .iter()
+            .map(|n| n.parse().unwrap())
+            .collect(),
+            interfaces: vec![],
+            policy: Policy::Accept,
+            allow_input: vec![],
+        })
+        .unwrap();
+        assert!(merged.contains("elements = { 10.250.0.0/15 }"), "{merged}");
+        assert!(merged.contains("elements = { fd00::1/128 }"), "{merged}");
         assert!(script.contains("ip saddr @clients4 tcp dport 80 redirect to :8080"));
         assert!(script.contains("ip saddr @clients4 meta l4proto tcp redirect to :8000"));
         assert!(script.contains("th dport 53 redirect to :5353"));
