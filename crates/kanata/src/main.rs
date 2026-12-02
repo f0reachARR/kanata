@@ -137,7 +137,8 @@ enum Command {
         /// Print the routing commands TPROXY needs instead.
         #[arg(long)]
         routes: bool,
-        /// Check that the generated rules are loaded (needs nft and CAP_NET_ADMIN).
+        /// Check that the generated rules (and the TPROXY routes) are loaded, element for element
+        /// (needs nft, unshare and root).
         #[arg(long)]
         check: bool,
         /// The policy for the host's other traffic: `drop` only on a host or namespace dedicated
@@ -327,7 +328,7 @@ fn nft_rules(
         print!("{script}");
         return Ok(true);
     }
-    let problems = kanata::nft::check(&script)?;
+    let problems = kanata::nft::check(&script, &settings)?;
     for p in &problems {
         eprintln!("problem: {p}");
     }

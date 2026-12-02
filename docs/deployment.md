@@ -66,7 +66,10 @@ kanata nft-rules -s kanata.toml --policy drop --allow-input 22 | sudo nft -f -
 `tests/netns/replies.sh` checks replies, cut connections and IPv6 clients for each policy.
 
 When interception is missing, clients' traffic leaves without the proxy and the proxy cannot
-notice. Check it when setting up:
+notice. Check it when setting up, and after changing clients' sources: `--check` (with the same
+options as when generating) compares the loaded table with the generated rules, sets and ports
+included, and the `TPROXY` routes. It loads the generated rules into a scratch network namespace
+to compare them in the form `nft` prints, so it needs root and `unshare`.
 
 ```sh
 sudo kanata nft-rules -s /etc/kanata/kanata.toml --check
