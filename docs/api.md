@@ -2,7 +2,10 @@
 
 The admin API listens on a Unix socket (`admin.socket`, mode 600) and, optionally, over TCP with
 mutual TLS (`admin.listen`): every caller must present a certificate signed by `admin.client_ca`.
-Clients of the proxy cannot reach either (the generated nftables rules drop them). Every caller
+The generated nftables rules keep clients from both, and from `admin.metrics`; with
+`listen.interception = "none"` there are no generated rules, so bind `admin.metrics` to loopback
+or to an address of an interface clients cannot reach (kanata warns when it listens on every
+interface). Every caller
 may read and change everything for now; per-caller permissions are not implemented.
 Authentication and authorization of people (who may change which ruleset) belong to the caller
 in front of the API; kanata records the caller of every change in the audit log

@@ -398,6 +398,24 @@ impl Settings {
         Ok(())
     }
 
+    /// Settings that work but are probably a mistake, logged at start.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        // Without interception there are no generated rules to keep clients from the plain-HTTP
+        // metrics listener (admin.listen needs a client certificate anyway).
+        if self.listen.interception == Interception::None
+            && let Some(addr) = self.admin.metrics
+            && addr.ip().is_unspecified()
+        {
+            out.push(format!(
+                "admin.metrics listens on every interface ({addr}) and listen.interception is \
+                 \"none\", so no generated rules keep clients from it: bind it to loopback or to \
+                 an address of an interface clients cannot reach"
+            ));
+        }
+        out
+    }
+
     /// Whether `host` (normalized) is one of the proxy's own names.
     pub fn is_internal_host(&self, host: &str) -> bool {
         host == self.internal_host || self.internal_host_aliases.iter().any(|a| a == host)
@@ -458,6 +476,23 @@ to = "unix:/run/chloe/ask.sock"
         assert!(s.is_internal_host("ca.chloe.internal"));
         assert!(!s.policy_settings().interception);
         assert!(toml::from_str::<Settings>("state_dir = \"/x\"\nfoo = 1").is_err());
+    }
+
+    #[test]
+    fn warns_about_open_metrics_without_interception() {
+        let with = |interception: &str, metrics: &str| -> Vec<String> {
+            toml::from_str::<Settings>(&format!(
+                "state_dir = \"/x\"\n[listen]\ninterception = \"{interception}\"\n\
+                 [admin]\nmetrics = \"{metrics}\""
+            ))
+            .unwrap()
+            .warnings()
+        };
+        assert_eq!(with("none", "0.0.0.0:9090").len(), 1);
+        assert_eq!(with("none", "[::]:9090").len(), 1);
+        assert!(with("none", "127.0.0.1:9090").is_empty());
+        assert!(with("none", "10.0.0.1:9090").is_empty());
+        assert!(with("redirect", "0.0.0.0:9090").is_empty());
     }
 }
 

@@ -74,6 +74,9 @@ pub async fn start(settings: Settings) -> Result<Running> {
             tokio::spawn(proxy::serve(app.clone(), listener, kind));
         }
     }
+    for warning in app.settings.warnings() {
+        tracing::warn!("{warning}");
+    }
     let mut metrics = None;
     if let Some(addr) = app.settings.admin.metrics {
         let listener = tokio::net::TcpListener::bind(addr)

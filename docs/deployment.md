@@ -11,7 +11,9 @@ nftables rules for the settings; the operator (or the caller that creates client
 - **tproxy**: the proxy host is the clients' gateway and `TPROXY` delivers connections to
   `listen.transparent`. Also apply `kanata nft-rules --routes`. Needs `CAP_NET_ADMIN`.
 - **none**: no interception. Clients reach the listeners directly, for example because the
-  fake-ip range is routed to the proxy host. Only ports 80 and 443 are known.
+  fake-ip range is routed to the proxy host. Only ports 80 and 443 are known. `kanata nft-rules`
+  generates nothing in this mode: keep clients from the proxy host's other services yourself, and
+  bind `admin.metrics` to loopback or to an interface clients cannot reach.
 
 Listening on ports 80 and 443 directly needs `CAP_NET_BIND_SERVICE`.
 
