@@ -168,6 +168,9 @@ pub struct CompiledInject {
     pub index: usize,
     /// `<ruleset>.<slot>`.
     pub slot: String,
+    /// The slot's field to inject (empty for slots without fields).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub field: String,
     pub hosts: Vec<String>,
     pub ports: Vec<u16>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -224,10 +227,27 @@ pub struct ActiveSlot {
     pub key: String,
     pub ruleset: String,
     pub slot: String,
-    pub placeholder: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hints: Option<serde_json::Value>,
     pub assignment: Vec<AssignmentEntry>,
+}
+
+impl ActiveSlot {
+    /// The placeholder formats by field (the empty field for a slot without fields).
+    pub fn formats(&self) -> Vec<(&str, &str)> {
+        match &self.placeholder {
+            Some(format) => vec![("", format.as_str())],
+            None => self
+                .fields
+                .iter()
+                .map(|(f, p)| (f.as_str(), p.as_str()))
+                .collect(),
+        }
+    }
 }
 
 /// What applies to one client.
@@ -703,17 +723,41 @@ fn validate_ruleset(
         if !valid_name(slot_name) {
             report.error(invalid_name(&format!("{res}.slots.{slot_name}"), slot_name));
         }
-        if !valid_placeholder_format(&slot.placeholder) {
+        let slot_res = format!("{res}.slots.{slot_name}");
+        if slot.placeholder.is_some() == !slot.fields.is_empty() {
             report.error(
                 Issue::new(
-                    "invalid-placeholder",
-                    format!(
-                        "placeholder {:?} must contain {{id}} once and otherwise only printable ASCII without spaces or braces",
-                        slot.placeholder
-                    ),
+                    "invalid-slot",
+                    "a slot has either `placeholder` or `fields` (one or more)",
                 )
-                .resource(format!("{res}.slots.{slot_name}")),
+                .resource(&slot_res),
             );
+        }
+        for (field, _) in slot.formats() {
+            if !field.is_empty() && (!valid_name(field) || field == "value") {
+                report.error(
+                    Issue::new(
+                        "invalid-slot",
+                        format!(
+                            "field name {field:?} must be lowercase letters, digits, - or _, and not \"value\""
+                        ),
+                    )
+                    .resource(&slot_res),
+                );
+            }
+        }
+        for (_, format) in slot.formats() {
+            if !valid_placeholder_format(format) {
+                report.error(
+                    Issue::new(
+                        "invalid-placeholder",
+                        format!(
+                            "placeholder {format:?} must contain {{id}} once and otherwise only printable ASCII without spaces or braces"
+                        ),
+                    )
+                    .resource(&slot_res),
+                );
+            }
         }
     }
     let mut seen_names = BTreeSet::new();
@@ -883,12 +927,26 @@ fn validate_ruleset(
         let err = |code: &'static str, msg: &str, report: &mut Report| {
             report.error(Issue::new(code, msg).resource(&res).rule(&id));
         };
-        if !ruleset.slots.contains_key(&rule.slot) {
-            err(
+        match (ruleset.slots.get(&rule.slot), &rule.field) {
+            (None, _) => err(
                 "unknown-reference",
                 &format!("no slot named {:?} in this ruleset", rule.slot),
                 report,
-            );
+            ),
+            (Some(slot), None) if !slot.fields.is_empty() => err(
+                "missing-field",
+                &format!(
+                    "slot {:?} has fields: name the one to inject with `field`",
+                    rule.slot
+                ),
+                report,
+            ),
+            (Some(slot), Some(field)) if !slot.fields.contains_key(field) => err(
+                "unknown-reference",
+                &format!("slot {:?} has no field {field:?}", rule.slot),
+                report,
+            ),
+            _ => {}
         }
         match rule.location {
             InjectIn::Header => {
@@ -1199,6 +1257,7 @@ fn build_effective(
                 ruleset: rs_name.clone(),
                 index,
                 slot: slot_key.clone(),
+                field: rule.field.clone().unwrap_or_default(),
                 hosts,
                 ports,
                 methods,
@@ -1236,6 +1295,7 @@ fn build_effective(
                     ruleset: rs_name.clone(),
                     slot: rule.slot.clone(),
                     placeholder: slot.placeholder.clone(),
+                    fields: slot.fields.clone(),
                     hints: slot.hints.clone(),
                     assignment: assignment.0.clone(),
                 });
@@ -1604,6 +1664,78 @@ profile = "bare"
             snap.client_for("192.0.2.1".parse().unwrap(), 0),
             ClientMatch::Unknown
         ));
+    }
+
+    #[test]
+    fn slots_with_fields() {
+        let text = r#"
+api_version = "v1"
+[secret_sources.b]
+type = "grpc"
+endpoint = "unix:/run/broker.sock"
+[secrets.s]
+source = "b"
+ref = "s"
+[rulesets.a.slots.session]
+fields = { access_token = "at-{id}", refresh_token = "rt-{id}" }
+[[rulesets.a.inject]]
+slot = "session"
+field = "access_token"
+hosts = ["api.example.com"]
+header = "authorization"
+[profiles.p]
+rulesets = ["a"]
+secrets = { "a.session" = "s" }
+[[clients]]
+name = "c"
+source = "10.0.0.1"
+profile = "p"
+"#;
+        let (snap, _) = ok(text);
+        let e = &snap.client("c").unwrap().effective;
+        assert_eq!(e.injects[0].field, "access_token");
+        assert_eq!(
+            e.slots[0].formats(),
+            [("access_token", "at-{id}"), ("refresh_token", "rt-{id}")]
+        );
+        // A slot with fields needs `field` on its inject rules, and an existing one.
+        for (from, to, code) in [
+            ("field = \"access_token\"\n", "", "missing-field"),
+            (
+                "field = \"access_token\"",
+                "field = \"other\"",
+                "unknown-reference",
+            ),
+            // Either a placeholder or fields.
+            (
+                "[rulesets.a.slots.session]\n",
+                "[rulesets.a.slots.session]\nplaceholder = \"x-{id}\"\n",
+                "invalid-slot",
+            ),
+            // `value` is reserved for slots without fields.
+            (
+                "refresh_token = \"rt-{id}\"",
+                "value = \"rt-{id}\"",
+                "invalid-slot",
+            ),
+            ("rt-{id}", "rt", "invalid-placeholder"),
+        ] {
+            let (snap, report) = compile_toml(&text.replacen(from, to, 1));
+            assert!(snap.is_none(), "{code}");
+            assert!(
+                codes(&report.errors).contains(&code),
+                "{code}: {:?}",
+                report.errors
+            );
+        }
+        // A field on a slot without fields.
+        let plain = text.replace(
+            "fields = { access_token = \"at-{id}\", refresh_token = \"rt-{id}\" }",
+            "placeholder = \"p-{id}\"",
+        );
+        let (snap, report) = compile_toml(&plain);
+        assert!(snap.is_none());
+        assert!(codes(&report.errors).contains(&"unknown-reference"));
     }
 
     #[test]

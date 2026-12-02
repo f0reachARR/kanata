@@ -167,6 +167,23 @@ hosts = ["api.github.com"]
 header = "authorization"                 # "Bearer <placeholder>" works: the placeholder is replaced
 ```
 
+A slot has either one `placeholder`, or `fields`: named parts of one value, each with its own
+placeholder, for example an access and a refresh token. Field names are lowercase letters, digits,
+`-` or `_`, and not `value` (the name a slot without fields uses). Inject rules of such a slot
+name the `field` they write, and a field's placeholder may only go where an inject rule of that
+field goes. With a `grpc` source, the field names are those of the broker's value.
+
+```toml
+[rulesets.claude.slots.session]
+fields = { access_token = "sk-ant-oat01-{id}", refresh_token = "sk-ant-ort01-{id}" }
+
+[[rulesets.claude.inject]]
+slot = "session"
+field = "access_token"
+hosts = ["api.anthropic.com"]
+header = "authorization"
+```
+
 #### Traffic rules (`rules`)
 
 | Key | Meaning |
@@ -187,6 +204,7 @@ Rules are evaluated in order; the first match decides; nothing matching is block
 | Key | Meaning |
 | --- | --- |
 | `slot` | Required. A slot of the same ruleset |
+| `field` | For slots with fields (required there): the field to write |
 | `hosts`, `ports`, `methods`, `paths` | Where to inject. Ports default to 443 (TLS only) |
 | `query` | Conditions on query values (`{ service = "git-upload-pack" }`, `*` allowed) |
 | `in` | `header` (default), `query` or `body` |

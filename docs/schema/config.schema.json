@@ -248,8 +248,18 @@
       "type": "object",
       "properties": {
         "placeholder": {
-          "description": "The placeholder format. `{id}` is replaced with random characters.",
-          "type": "string"
+          "description": "The placeholder format. `{id}` is replaced with random characters. Either this or\n`fields`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fields": {
+          "description": "Named fields, each with its own placeholder format (for values with several parts, such\nas an access and a refresh token). The names are a contract with `grpc` brokers.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
         },
         "hints": {
           "description": "Opaque hints returned to callers (environment variable names, file paths). The proxy does\nnot interpret them."
@@ -261,10 +271,7 @@
           ]
         }
       },
-      "additionalProperties": false,
-      "required": [
-        "placeholder"
-      ]
+      "additionalProperties": false
     },
     "Rule": {
       "description": "A traffic rule. Rules are evaluated in order and the first match decides.",
@@ -367,6 +374,13 @@
         },
         "slot": {
           "type": "string"
+        },
+        "field": {
+          "description": "The field of the slot to inject (required for slots with fields).",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "hosts": {
           "type": "array",

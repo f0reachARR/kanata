@@ -68,18 +68,24 @@ pub async fn handle(
         ("GET", "/v1/placeholders") => match current(ctx) {
             Ok((client, effective)) => match app.placeholders_for(&client, &effective).await {
                 Ok(list) => {
+                    // One entry per field; `field` only for slots with fields.
                     let items: Vec<serde_json::Value> = effective
                         .slots
                         .iter()
-                        .filter_map(|slot| {
-                            let p = list.iter().find(|p| p.slot == slot.key)?;
-                            Some(serde_json::json!({
-                                "slot": slot.key,
-                                "ruleset": slot.ruleset,
-                                "name": slot.slot,
-                                "placeholder": p.value,
-                                "hints": slot.hints,
-                            }))
+                        .flat_map(|slot| {
+                            list.iter().filter(|p| p.slot == slot.key).map(|p| {
+                                let mut item = serde_json::json!({
+                                    "slot": slot.key,
+                                    "ruleset": slot.ruleset,
+                                    "name": slot.slot,
+                                    "placeholder": p.value,
+                                    "hints": slot.hints,
+                                });
+                                if !p.field.is_empty() {
+                                    item["field"] = p.field.clone().into();
+                                }
+                                item
+                            })
                         })
                         .collect();
                     body::json(200, &serde_json::json!({ "placeholders": items }))

@@ -232,14 +232,35 @@ pub struct Ruleset {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Slot {
-    /// The placeholder format. `{id}` is replaced with random characters.
-    pub placeholder: String,
+    /// The placeholder format. `{id}` is replaced with random characters. Either this or
+    /// `fields`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    /// Named fields, each with its own placeholder format (for values with several parts, such
+    /// as an access and a refresh token). The names are a contract with `grpc` brokers.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, String>,
     /// Opaque hints returned to callers (environment variable names, file paths). The proxy does
     /// not interpret them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hints: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+}
+
+impl Slot {
+    /// The placeholder formats by field: one with the empty field name for a slot without
+    /// fields.
+    pub fn formats(&self) -> Vec<(&str, &str)> {
+        match &self.placeholder {
+            Some(format) => vec![("", format.as_str())],
+            None => self
+                .fields
+                .iter()
+                .map(|(f, p)| (f.as_str(), p.as_str()))
+                .collect(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -334,6 +355,9 @@ pub struct InjectRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub slot: String,
+    /// The field of the slot to inject (required for slots with fields).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
     pub hosts: Vec<String>,
     /// Empty means 443 (or 80 and 443 with `plaintext`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

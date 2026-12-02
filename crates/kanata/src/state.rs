@@ -752,11 +752,15 @@ impl Placeholders {
         client: &str,
         effective: &Effective,
     ) -> Result<Arc<Vec<Placeholder>>> {
+        let issued =
+            |list: &[Placeholder], slot: &kanata_policy::compile::ActiveSlot, field: &str| {
+                list.iter().any(|p| p.slot == slot.key && p.field == field)
+            };
         if let Some(list) = self.map.read().expect("lock").get(client)
             && effective
                 .slots
                 .iter()
-                .all(|s| list.iter().any(|p| p.slot == s.key))
+                .all(|s| s.formats().iter().all(|(f, _)| issued(list, s, f)))
         {
             return Ok(list.clone());
         }
@@ -768,27 +772,30 @@ impl Placeholders {
             .map(|l| l.as_ref().clone())
             .unwrap_or_default();
         for slot in &effective.slots {
-            if list.iter().any(|p| p.slot == slot.key) {
-                continue;
-            }
-            let key = PlaceholderKey {
-                client: client.to_string(),
-                slot: slot.key.clone(),
-                field: String::new(),
-            };
-            let mut attempts = 0;
-            let value = loop {
-                let candidate = slot.placeholder.replacen("{id}", &random_id(), 1);
-                match store.placeholder_get_or_create(&key, &candidate).await {
-                    Ok(v) => break v,
-                    Err(kanata_store::Error::Duplicate) if attempts < 5 => attempts += 1,
-                    Err(e) => return Err(e.into()),
+            for (field, format) in slot.formats() {
+                if issued(&list, slot, field) {
+                    continue;
                 }
-            };
-            list.push(Placeholder {
-                slot: slot.key.clone(),
-                value,
-            });
+                let key = PlaceholderKey {
+                    client: client.to_string(),
+                    slot: slot.key.clone(),
+                    field: field.to_string(),
+                };
+                let mut attempts = 0;
+                let value = loop {
+                    let candidate = format.replacen("{id}", &random_id(), 1);
+                    match store.placeholder_get_or_create(&key, &candidate).await {
+                        Ok(v) => break v,
+                        Err(kanata_store::Error::Duplicate) if attempts < 5 => attempts += 1,
+                        Err(e) => return Err(e.into()),
+                    }
+                };
+                list.push(Placeholder {
+                    slot: slot.key.clone(),
+                    field: field.to_string(),
+                    value,
+                });
+            }
         }
         let list = Arc::new(list);
         self.map

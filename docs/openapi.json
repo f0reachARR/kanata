@@ -1202,8 +1202,18 @@
         "additionalProperties": false,
         "properties": {
           "placeholder": {
-            "type": "string",
-            "description": "The placeholder format. `{id}` is replaced with random characters."
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The placeholder format. `{id}` is replaced with random characters. Either this or\n`fields`."
+          },
+          "fields": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Named fields, each with its own placeholder format (for values with several parts, such\nas an access and a refresh token). The names are a contract with `grpc` brokers."
           },
           "hints": {
             "description": "Opaque hints returned to callers (environment variable names, file paths). The proxy does\nnot interpret them."
@@ -1215,9 +1225,6 @@
             ]
           }
         },
-        "required": [
-          "placeholder"
-        ],
         "description": "A frame for a secret: what the placeholder looks like and hints for the client side."
       },
       "Rule": {
@@ -1321,6 +1328,13 @@
           },
           "slot": {
             "type": "string"
+          },
+          "field": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The field of the slot to inject (required for slots with fields)."
           },
           "hosts": {
             "type": "array",

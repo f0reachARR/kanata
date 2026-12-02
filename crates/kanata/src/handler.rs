@@ -275,16 +275,28 @@ pub async fn handle(ctx: Arc<ConnCtx>, mut req: Request<Incoming>) -> Response<B
         (Some(ReadBody::Complete(b, _)), true) => Some(b.to_vec()),
         _ => None,
     };
+    // The field each item writes: `value` (or the only field) for slots without fields.
     let refs: Vec<Option<&[u8]>> = values
         .iter()
-        .map(|v| v.as_ref().and_then(|v| v.primary()))
+        .zip(&plan.items)
+        .map(|(v, item)| {
+            v.as_ref().and_then(|v| match item.field.as_str() {
+                "" => v.primary(),
+                field => v.fields.get(field).map(|b| b.expose()),
+            })
+        })
         .collect();
-    if values
+    if let Some(item) = values
         .iter()
         .zip(&refs)
-        .any(|(v, r)| v.is_some() && r.is_none())
+        .zip(&plan.items)
+        .find(|((v, r), _)| v.is_some() && r.is_none())
+        .map(|(_, item)| item)
     {
-        record.error = Some("the value has no `value` field".into());
+        record.error = Some(match item.field.as_str() {
+            "" => "the value has no `value` field".to_string(),
+            field => format!("the value has no field {field:?}"),
+        });
         return refuse(
             &ctx,
             record,
@@ -559,7 +571,14 @@ async fn fetch_values(
                     placeholders: placeholders
                         .iter()
                         .filter(|p| p.slot == item.slot)
-                        .map(|p| ("value".to_string(), p.value.clone()))
+                        .map(|p| {
+                            let field = if p.field.is_empty() {
+                                "value"
+                            } else {
+                                &p.field
+                            };
+                            (field.to_string(), p.value.clone())
+                        })
                         .collect(),
                 },
             )

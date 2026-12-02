@@ -167,6 +167,9 @@ pub enum Body<'a> {
 pub struct Placeholder {
     /// `<ruleset>.<slot>`.
     pub slot: String,
+    /// The slot's field (empty for slots without fields).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub field: String,
     pub value: String,
 }
 
@@ -202,6 +205,9 @@ pub struct PlanItem {
     #[serde(skip)]
     pub inject_index: usize,
     pub slot: String,
+    /// The slot's field whose value is written (empty for slots without fields).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub field: String,
     /// The secret chosen by the assignment.
     pub secret: String,
     /// The index of the assignment entry that matched.
@@ -465,10 +471,11 @@ impl Effective {
             if !(in_headers || in_url || in_body) {
                 continue;
             }
-            let bound = self
-                .injects
-                .iter()
-                .any(|i| i.slot == ph.slot && crate::host::host_matches(&host, &i.hosts));
+            let bound = self.injects.iter().any(|i| {
+                i.slot == ph.slot
+                    && i.field == ph.field
+                    && crate::host::host_matches(&host, &i.hosts)
+            });
             if !bound {
                 let rule = self
                     .injects
@@ -520,7 +527,7 @@ impl Effective {
             };
             let placeholder = placeholders
                 .iter()
-                .find(|p| p.slot == inject.slot)
+                .find(|p| p.slot == inject.slot && p.field == inject.field)
                 .map(|p| p.value.as_str());
             let mut targets: Vec<Target> = Vec::new();
             match (inject.location, inject.mode) {
@@ -632,6 +639,7 @@ impl Effective {
                     inject: inject.id.clone(),
                     inject_index,
                     slot: inject.slot.clone(),
+                    field: inject.field.clone(),
                     secret: entry.secret.clone(),
                     entry: entry_index,
                     keys: keys.clone(),

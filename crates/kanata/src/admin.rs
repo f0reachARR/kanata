@@ -883,6 +883,7 @@ async fn evaluate(State(app): State<Arc<App>>, Json(input): Json<EvalInput>) -> 
             .into_iter()
             .map(|(k, v)| Placeholder {
                 slot: k.slot,
+                field: k.field,
                 value: v,
             })
             .collect(),
@@ -1015,24 +1016,28 @@ async fn register_placeholder(
         }
         Some(_) => {}
     }
-    // Slots with several fields are not supported yet: every placeholder is for the whole slot.
-    if !input.field.is_empty() {
-        return error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "field must be empty: slots with fields are not supported",
-        );
-    }
     let Some((ruleset, slot)) = input.slot.split_once('.') else {
         return error(StatusCode::BAD_REQUEST, "slot must be <ruleset>.<slot>");
     };
-    let Some(format) = snapshot
+    let Some(slot) = snapshot
         .config
         .rulesets
         .get(ruleset)
         .and_then(|r| r.slots.get(slot))
-        .map(|s| s.placeholder.clone())
     else {
         return error(StatusCode::NOT_FOUND, format!("no slot {}", input.slot));
+    };
+    // `field` is empty for a slot without fields, and one of its fields otherwise.
+    let Some(format) = slot
+        .formats()
+        .into_iter()
+        .find(|(f, _)| *f == input.field)
+        .map(|(_, p)| p.to_string())
+    else {
+        return error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("slot {} has no field {:?}", input.slot, input.field),
+        );
     };
     if let Err(message) = check_registered(&format, &input.placeholder) {
         return error(StatusCode::UNPROCESSABLE_ENTITY, message);

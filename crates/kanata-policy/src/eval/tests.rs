@@ -160,6 +160,7 @@ fn placeholders() -> Vec<Placeholder> {
     .into_iter()
     .map(|(slot, value)| Placeholder {
         slot: slot.into(),
+        field: String::new(),
         value: value.into(),
     })
     .collect()
@@ -696,6 +697,7 @@ profile = "p"
     // Injection only when both readings fit the inject rule (the host is allowed anyway here).
     let placeholders = [Placeholder {
         slot: "r.k".into(),
+        field: String::new(),
         value: "k-AAAAAAAAAAAAAAAA".into(),
     }];
     let plan = |path: &str| {
@@ -707,4 +709,71 @@ profile = "p"
     };
     assert_eq!(plan("/set/a"), Ok(1));
     assert_eq!(plan("/set/a%2Fb"), Ok(0));
+}
+
+/// A slot with fields: each inject rule replaces its own field's placeholder, and a field's
+/// placeholder is bound only where an inject rule of that field goes.
+#[test]
+fn fields_are_injected_and_bound_separately() {
+    let config = Config::from_toml(
+        r#"
+api_version = "v1"
+[secret_sources.b]
+type = "grpc"
+endpoint = "unix:/run/broker.sock"
+[secrets.s]
+source = "b"
+ref = "s"
+[rulesets.a.slots.session]
+fields = { access_token = "at-{id}", refresh_token = "rt-{id}" }
+[[rulesets.a.inject]]
+slot = "session"
+field = "access_token"
+hosts = ["api.example.com"]
+header = "authorization"
+[profiles.p]
+rulesets = ["a"]
+secrets = { "a.session" = "s" }
+[[clients]]
+name = "c"
+source = "10.0.0.1"
+profile = "p"
+"#,
+    )
+    .unwrap();
+    let (snap, report) = compile(&config, &Settings::default());
+    assert!(report.is_ok(), "{report:?}");
+    let effective = snap.unwrap().clients[0].effective.clone();
+    let plan = |req: &Req, placeholders: &[Placeholder]| {
+        let head = req.head();
+        let verdict = effective.check(&head).map_err(|b| b.reason)?;
+        effective
+            .plan(&head, &verdict, req.body(), placeholders)
+            .map_err(|b| b.reason)
+    };
+    let placeholders = [
+        Placeholder {
+            slot: "a.session".into(),
+            field: "access_token".into(),
+            value: "at-AAAAAAAAAAAAAAAA".into(),
+        },
+        Placeholder {
+            slot: "a.session".into(),
+            field: "refresh_token".into(),
+            value: "rt-BBBBBBBBBBBBBBBB".into(),
+        },
+    ];
+    let req = Req::https("api.example.com", "/v1/x")
+        .header("authorization", "Bearer at-AAAAAAAAAAAAAAAA");
+    let planned = plan(&req, &placeholders).unwrap();
+    assert_eq!(planned.items.len(), 1);
+    assert_eq!(planned.items[0].field, "access_token");
+    assert_eq!(planned.items[0].placeholder, "at-AAAAAAAAAAAAAAAA");
+    // The refresh token's placeholder has no inject rule there: it is not to be sent.
+    let req = Req::https("api.example.com", "/v1/x")
+        .header("authorization", "Bearer rt-BBBBBBBBBBBBBBBB");
+    assert_eq!(
+        plan(&req, &placeholders),
+        Err(BlockReason::PlaceholderToUnboundHost)
+    );
 }

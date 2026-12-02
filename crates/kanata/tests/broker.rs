@@ -35,6 +35,18 @@ impl pb::broker_server::Broker for Broker {
                 }),
                 ..Default::default()
             },
+            // A slot with fields: only the field inject rules use is returned.
+            "session" => pb::Resolution {
+                value: Some(pb::Value {
+                    fields: HashMap::from([(
+                        "access_token".to_string(),
+                        format!("real-access-for-{}", target.placeholders["access_token"])
+                            .into_bytes(),
+                    )]),
+                    expires_at: None,
+                }),
+                ..Default::default()
+            },
             "expired" => pb::Resolution {
                 response: Some(pb::HttpResponse {
                     status: 401,
@@ -93,6 +105,20 @@ impl Env {
         self.dir.path().join("state/ca.pem")
     }
 
+    async fn placeholders(&self) -> Vec<serde_json::Value> {
+        let reply = send(
+            self.running.http[0],
+            None,
+            "proxy.internal",
+            "GET",
+            "/v1/placeholders",
+            &[],
+            "",
+        )
+        .await;
+        reply.body["placeholders"].as_array().unwrap().clone()
+    }
+
     async fn placeholder(&self, slot: &str) -> String {
         let reply = send(
             self.running.http[0],
@@ -149,11 +175,26 @@ paths = ["/old/**"]
 header = "authorization"
 allow_private = true
 
+[secrets.session]
+source = "broker"
+ref = "session"
+
+[rulesets.oauth.slots.session]
+fields = { access_token = "at-{id}", refresh_token = "rt-{id}" }
+[[rulesets.oauth.inject]]
+slot = "session"
+field = "access_token"
+hosts = ["localhost"]
+paths = ["/v2/**"]
+header = "authorization"
+allow_private = true
+
 [profiles.p]
-rulesets = ["api", "old"]
+rulesets = ["api", "old", "oauth"]
 [profiles.p.secrets]
 "api.token" = "token"
 "old.token" = "expired"
+"oauth.session" = "session"
 
 [[clients]]
 name = "me"
@@ -257,4 +298,61 @@ async fn answers_with_the_broker_response() {
     assert!(reply.body.get("headers").is_none(), "{:?}", reply.body);
     let log = std::fs::read_to_string(env.dir.path().join("requests.jsonl")).unwrap();
     assert!(log.contains("\"decision\":\"answered\""), "{log}");
+}
+
+#[tokio::test]
+async fn injects_one_field_of_a_slot() {
+    let env = start().await;
+    let list = env.placeholders().await;
+    let field = |name: &str| {
+        list.iter()
+            .find(|p| p["slot"] == "oauth.session" && p["field"] == name)
+            .unwrap()["placeholder"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let (access, refresh) = (field("access_token"), field("refresh_token"));
+    assert!(access.starts_with("at-") && refresh.starts_with("rt-"));
+    // Slots without fields keep their entry without `field`.
+    assert!(
+        list.iter()
+            .find(|p| p["slot"] == "api.token")
+            .unwrap()
+            .get("field")
+            .is_none()
+    );
+    let reply = send(
+        env.running.https[0],
+        Some(&env.ca()),
+        "localhost",
+        "GET",
+        "/v2/x",
+        &[("authorization", &format!("Bearer {access}"))],
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    assert_eq!(
+        reply.body["headers"]["authorization"],
+        format!("Bearer real-access-for-{access}")
+    );
+    // The broker got both placeholders of the slot.
+    let seen = env.broker.seen.lock().unwrap().clone();
+    let target = seen.iter().find(|t| t.r#ref == "session").unwrap();
+    assert_eq!(target.placeholders["access_token"], access);
+    assert_eq!(target.placeholders["refresh_token"], refresh);
+    // The refresh token's placeholder has no inject rule: it is not sent anywhere.
+    let reply = send(
+        env.running.https[0],
+        Some(&env.ca()),
+        "localhost",
+        "GET",
+        "/v2/x",
+        &[("authorization", &format!("Bearer {refresh}"))],
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, 403);
+    assert_eq!(reply.body["reason"], "placeholder-to-unbound-host");
 }
