@@ -445,9 +445,10 @@ pub async fn answer(
         (Some(c), Some(e)) => (c.to_string(), e.clone()),
         _ => {
             app.metrics.dns("refused");
-            // Logged within the same rate as a client's queries, per source: anything that
-            // reaches the listener could otherwise grow the log at packet rate.
-            if !limiter.allow(&format!("?{source}"), app.settings.dns.rate_per_client) {
+            // Logged within the rate of one client's queries, shared by every unknown source:
+            // anything that reaches the listener (with any source address, over UDP) could
+            // otherwise grow the log at packet rate.
+            if !limiter.allow("?", app.settings.dns.rate_per_client) {
                 return None;
             }
             app.logger.log(Event::Dns(Box::new(DnsRecord {

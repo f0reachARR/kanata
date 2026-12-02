@@ -150,7 +150,7 @@ audit = "{dir}/audit.jsonl"
     assert!(log.contains("\"kind\":\"tunnel\""));
 }
 
-/// Queries from sources that are no client are logged at most at the client query rate.
+/// Queries from sources that are no client are logged at most at one client's query rate.
 #[tokio::test]
 async fn limits_logs_of_unknown_sources() {
     let dir = tempfile::tempdir().unwrap();
@@ -180,8 +180,9 @@ file = "{dir}/requests.jsonl"
     .unwrap();
     let running = server::start(settings).await.unwrap();
     let dns = running.dns[0];
-    // 127.0.0.2 is no client.
+    // 127.0.0.2 and 127.0.0.3 are no clients; they share one limit.
     let socket = tokio::net::UdpSocket::bind("127.0.0.2:0").await.unwrap();
+    let other = tokio::net::UdpSocket::bind("127.0.0.3:0").await.unwrap();
     let mut query = Message::new(7, MessageType::Query, OpCode::Query);
     query.queries.push(Query::query(
         Name::from_ascii("web.example.").unwrap(),
@@ -190,6 +191,7 @@ file = "{dir}/requests.jsonl"
     let query = query.to_vec().unwrap();
     for _ in 0..50 {
         socket.send_to(&query, dns).await.unwrap();
+        other.send_to(&query, dns).await.unwrap();
     }
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     let log = std::fs::read_to_string(dir.path().join("requests.jsonl")).unwrap_or_default();
