@@ -92,13 +92,8 @@ pub async fn start(settings: Settings) -> Result<Running> {
             tokio::spawn(fake.clone().flush_loop());
         }
         for addr in &app.settings.dns.listen {
-            let udp = tokio::net::UdpSocket::bind(addr)
-                .await
-                .with_context(|| format!("bind DNS {addr}"))?;
+            let (udp, tcp) = bind_dns(*addr).await?;
             let local = udp.local_addr()?;
-            let tcp = tokio::net::TcpListener::bind(local)
-                .await
-                .with_context(|| format!("bind DNS {local}/tcp"))?;
             tracing::info!(addr = %local, mode = ?app.settings.dns.mode, "serving DNS");
             dns_addrs.push(local);
             tokio::spawn(dns::serve_udp(app.clone(), udp));
@@ -121,4 +116,26 @@ pub async fn start(settings: Settings) -> Result<Running> {
         dns: dns_addrs,
         admin_tls,
     })
+}
+
+/// Binds DNS over UDP and TCP on the same address. With port 0, the port the system picks for UDP
+/// may be taken for TCP: another pair is tried.
+async fn bind_dns(
+    addr: std::net::SocketAddr,
+) -> Result<(tokio::net::UdpSocket, tokio::net::TcpListener)> {
+    let mut attempts = 0;
+    loop {
+        let udp = tokio::net::UdpSocket::bind(addr)
+            .await
+            .with_context(|| format!("bind DNS {addr}"))?;
+        let local = udp.local_addr()?;
+        match tokio::net::TcpListener::bind(local).await {
+            Ok(tcp) => return Ok((udp, tcp)),
+            Err(e) if addr.port() == 0 && attempts < 10 => {
+                tracing::debug!(%local, "port taken for TCP, trying another: {e}");
+                attempts += 1;
+            }
+            Err(e) => return Err(e).with_context(|| format!("bind DNS {local}/tcp")),
+        }
+    }
 }
