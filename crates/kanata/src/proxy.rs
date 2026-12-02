@@ -293,6 +293,11 @@ async fn handle(
         pool: Pool::default(),
     });
     let guard = app.conns.register(client, source, ConnKind::Http);
+    // Accepted while the configuration was not usable, and it recovered before the connection
+    // was registered: the recovery could not close it, so it is closed here.
+    if outage.is_some_and(|r| r != app.recoveries()) {
+        return Ok(());
+    }
     let io = Prefixed::new(Bytes::from(buf), stream);
     let activity = Arc::new(Activity::new());
     let service = {
