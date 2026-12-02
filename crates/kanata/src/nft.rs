@@ -264,7 +264,16 @@ pub fn generate(input: &Input<'_>) -> Result<String> {
     for f in ["ip", "ip6"] {
         let _ = writeln!(out, "    {} jump from_client_input", from(f));
     }
-    if !ifaces.is_empty() {
+    if ifaces.is_empty() {
+        // Without client interfaces, a client's IPv6 link-local address is in no client set.
+        // Every host has one, so TCP from any link-local address is treated as a client's (only
+        // the listeners). ICMPv6 and UDP are not: the network's router advertisements and DHCPv6
+        // replies come from link-local addresses too.
+        let _ = writeln!(
+            out,
+            "    ip6 saddr fe80::/10 meta l4proto tcp jump from_client_input"
+        );
+    } else {
         let _ = writeln!(out, "    iifname @client_ifaces jump from_client_input");
     }
     if drop_policy {
@@ -431,6 +440,9 @@ listen = ["0.0.0.0:5353"]
         .unwrap();
         assert!(merged.contains("elements = { 10.250.0.0/15 }"), "{merged}");
         assert!(merged.contains("elements = { fd00::1/128 }"), "{merged}");
+        // Without interfaces, TCP from link-local addresses (in no client set) is a client's.
+        assert!(merged.contains("ip6 saddr fe80::/10 meta l4proto tcp jump from_client_input"));
+        assert!(!script.contains("fe80::/10"));
         assert!(script.contains("ip saddr @clients4 tcp dport 80 redirect to :8080"));
         assert!(script.contains("ip saddr @clients4 meta l4proto tcp redirect to :8000"));
         // Everything arriving on the client interfaces is intercepted too.

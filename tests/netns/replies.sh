@@ -5,8 +5,8 @@
 # - replies from the client to connections the proxy host opened (input) and to connections
 #   from the other network (forward, as for a published port);
 # - a connection the client opened before the rules were loaded is cut;
-# - an IPv6 client reaches the proxy (neighbour discovery) with `dns.range6`, and cannot become
-#   the router's default router.
+# - an IPv6 client reaches the proxy (neighbour discovery) with `dns.range6`, reaches nothing else
+#   of the router over its link-local address, and cannot become the router's default router.
 #
 # Every combination of `--interface`/`--source` and `--policy accept`/`drop` is run. Nothing
 # outside the namespaces is changed. Needs root (sudo), nftables, iproute2, curl and python3.
@@ -74,6 +74,8 @@ socketserver.ThreadingTCPServer.allow_reuse_address = True
 socketserver.ThreadingTCPServer(("10.97.0.1", 9998), Echo).serve_forever()
 PY
 in_router python3 "$WORK/echo.py" >/dev/null 2>&1 &
+# A service of the router on every address (like admin.metrics on [::]).
+in_router python3 -m http.server 9997 --bind :: --directory "$WORK/www" >/dev/null 2>&1 &
 cat >"$WORK/early.py" <<'PY'
 # Opens a connection, waits for the rules, and tells whether the connection still works.
 import os, socket, sys, time
@@ -102,6 +104,15 @@ s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_IF, idx)
 s.sendto(struct.pack("!BBHBBHII", 134, 0, 0, 64, 0, 1800, 0, 0), ("ff02::1", 0, 0, idx))
 PY
 for _ in $(seq 50); do in_router curl -s -o /dev/null http://10.97.0.2:8009/ && break; sleep 0.1; done
+linklocal=$(in_router ip -6 -o addr show dev kq0 scope link | awk '{print $4}' | cut -d/ -f1)
+for _ in $(seq 50); do
+    in_client curl -s -o /dev/null "http://[$linklocal%kq1]:9997/" && break
+    sleep 0.1
+done
+in_client curl -s -o /dev/null "http://[$linklocal%kq1]:9997/" || {
+    echo "the router's link-local service is not reachable before the rules"
+    exit 1
+}
 
 cat >"$WORK/config.toml" <<TOML
 api_version = "v1"
@@ -184,9 +195,11 @@ for match in "--interface kq0" "--source 10.97.0.2/32 --source fd00:97::2/128"; 
             route=$(in_router ip -6 route show default)
             [[ -z "$route" ]] || fail "a client's router advertisement was accepted: $route"
         fi
-        # And nothing else of the router.
+        # And nothing else of the router, also over its IPv6 link-local address.
         in_client curl -s --max-time 3 -o /dev/null http://10.97.0.1:9998/ \
             && fail "the client reached the echo service"
+        in_client curl -s --max-time 3 -o /dev/null "http://[$linklocal%kq1]:9997/" \
+            && fail "the client reached a service over the link-local address"
         echo "ok: $combo"
     done
 done

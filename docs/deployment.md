@@ -38,9 +38,17 @@ checks, SSH into a VM, published ports): only the reply direction, so a connecti
 opened itself, even before the rules were loaded, is still dropped. The client chains also
 accept IPv6 neighbour discovery and ICMP errors about connections, and drop router
 advertisements and redirects, so that a client cannot become the host's router. Those come from
-link-local addresses, which only `--interface` recognizes as a client's: with `--source` alone,
-turn off `net.ipv6.conf.<interface>.accept_ra` on the interfaces clients arrive on. `--policy` decides the host's
-other traffic:
+link-local addresses, which only `--interface` recognizes as a client's. With `--source` alone:
+
+- turn off `net.ipv6.conf.<interface>.accept_ra` on the interfaces clients arrive on;
+- TCP from any IPv6 link-local address is treated as a client's (it reaches only the listeners),
+  since every client has one; this also applies to the host's other neighbours, for example SSH
+  over a link-local address;
+- UDP and ICMPv6 from link-local addresses, and IPv6 addresses a client configures itself outside
+  the listed sources, are not recognized as a client's.
+
+Prefer `--interface` where clients arrive on interfaces of their own. `--policy` decides the
+host's other traffic:
 
 - `accept` (default): the base chains accept the host's other traffic. Use it on hosts that also
   run other services or firewalls.

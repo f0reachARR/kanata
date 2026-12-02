@@ -2,7 +2,8 @@
 
 The admin API listens on a Unix socket (`admin.socket`, mode 600) and, optionally, over TCP with
 mutual TLS (`admin.listen`): every caller must present a certificate signed by `admin.client_ca`.
-The generated nftables rules keep clients from both, and from `admin.metrics`; with
+The generated nftables rules keep clients from both, and from `admin.metrics` (with `--source`
+alone, see [the limits](deployment.md#default-policy) for IPv6); with
 `listen.interception = "none"` there are no generated rules, so bind `admin.metrics` to loopback
 or to an address of an interface clients cannot reach (kanata warns when it listens on every
 interface). Every caller
