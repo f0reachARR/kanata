@@ -203,10 +203,15 @@ pub fn generate(input: &Input<'_>) -> Result<String> {
     if interception == Interception::Tproxy {
         let _ = writeln!(out, "    meta mark {TPROXY_MARK:#x} accept");
     }
-    // Neighbour discovery (IPv6 has no ARP), and ICMP errors about connections (path MTU).
+    // Neighbour discovery (IPv6 has no ARP), and ICMP errors about connections (path MTU). A
+    // client must never become the host's router: its advertisements and redirects are dropped.
     let _ = writeln!(
         out,
-        "    icmpv6 type {{ nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert }} accept"
+        "    icmpv6 type {{ nd-router-advert, nd-redirect }} drop"
+    );
+    let _ = writeln!(
+        out,
+        "    icmpv6 type {{ nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert }} accept"
     );
     let _ = writeln!(
         out,
@@ -411,6 +416,15 @@ listen = ["0.0.0.0:5353"]
             .unwrap();
         assert!(reply < input.find("jump from_client_input").unwrap());
         assert!(script.contains("nd-neighbor-solicit"));
+        // Router advertisements from clients are dropped before anything accepts ICMPv6.
+        let chain = &script[script.find("chain from_client_input {").unwrap()..];
+        let ra = chain
+            .find("icmpv6 type { nd-router-advert, nd-redirect } drop")
+            .unwrap();
+        assert!(ra < chain.find("nd-neighbor-solicit").unwrap());
+        assert!(ra < chain.find("ct state related").unwrap());
+        let after = ra + chain[ra..].find('\n').unwrap();
+        assert!(!chain[after..].contains("nd-router-advert"));
         assert!(script.contains("iifname @client_ifaces meta nfproto ipv6 drop"));
         assert!(routes(&s).is_empty());
     }

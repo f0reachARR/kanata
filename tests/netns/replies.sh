@@ -5,7 +5,8 @@
 # - replies from the client to connections the proxy host opened (input) and to connections
 #   from the other network (forward, as for a published port);
 # - a connection the client opened before the rules were loaded is cut;
-# - an IPv6 client reaches the proxy (neighbour discovery) with `dns.range6`.
+# - an IPv6 client reaches the proxy (neighbour discovery) with `dns.range6`, and cannot become
+#   the router's default router.
 #
 # Every combination of `--interface`/`--source` and `--policy accept`/`drop` is run. Nothing
 # outside the namespaces is changed. Needs root (sudo), nftables, iproute2, curl and python3.
@@ -90,6 +91,16 @@ try:
 except OSError:
     print("cut")
 PY
+cat >"$WORK/ra.py" <<'PY'
+# Sends one IPv6 router advertisement on the interface: a client trying to become the router.
+import socket, struct, sys
+idx = socket.if_nametoindex(sys.argv[1])
+s = socket.socket(socket.AF_INET6, socket.SOCK_RAW, socket.IPPROTO_ICMPV6)
+s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_HOPS, 255)
+s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_IF, idx)
+# Type 134, code 0, checksum (filled in by the kernel), hop limit, flags, router lifetime 1800s.
+s.sendto(struct.pack("!BBHBBHII", 134, 0, 0, 64, 0, 1800, 0, 0), ("ff02::1", 0, 0, idx))
+PY
 for _ in $(seq 50); do in_router curl -s -o /dev/null http://10.97.0.2:8009/ && break; sleep 0.1; done
 
 cat >"$WORK/config.toml" <<TOML
@@ -156,6 +167,17 @@ for match in "--interface kq0" "--source 10.97.0.2/32 --source fd00:97::2/128"; 
         [[ "$body" == *'"client":"ns"'* ]] || fail "IPv4 whoami: $body"
         body=$(in_client curl -6 -s --max-time 10 http://proxy.internal/v1/whoami) || true
         [[ "$body" == *'"client":"ns"'* ]] || fail "IPv6 whoami: $body"
+        # A client cannot become the router's IPv6 default router. Advertisements come from
+        # link-local addresses, so only --interface can tell they are from a client (with
+        # --source, accept_ra must be off on the clients' interfaces).
+        if [[ "$match" == --interface* ]]; then
+            for _ in 1 2 3; do
+                in_client python3 "$WORK/ra.py" kq1
+                sleep 1
+            done
+            route=$(in_router ip -6 route show default)
+            [[ -z "$route" ]] || fail "a client's router advertisement was accepted: $route"
+        fi
         # And nothing else of the router.
         in_client curl -s --max-time 3 -o /dev/null http://10.97.0.1:9998/ \
             && fail "the client reached the echo service"

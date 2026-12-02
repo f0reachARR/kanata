@@ -31,7 +31,10 @@ proxy does not handle is dropped, whatever else is configured. Before those chai
 accept clients' replies to connections opened by the host or forwarded from elsewhere (health
 checks, SSH into a VM, published ports): only the reply direction, so a connection a client
 opened itself, even before the rules were loaded, is still dropped. The client chains also
-accept IPv6 neighbour discovery and ICMP errors about connections. `--policy` decides the host's
+accept IPv6 neighbour discovery and ICMP errors about connections, and drop router
+advertisements and redirects, so that a client cannot become the host's router. Those come from
+link-local addresses, which only `--interface` recognizes as a client's: with `--source` alone,
+turn off `net.ipv6.conf.<interface>.accept_ra` on the interfaces clients arrive on. `--policy` decides the host's
 other traffic:
 
 - `accept` (default): the base chains accept the host's other traffic. Use it on hosts that also
