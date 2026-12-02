@@ -163,11 +163,19 @@ impl Default for Secrets {
     }
 }
 
+/// Longer than anything is kept: times further away are cut to this.
+const FOREVER: Duration = Duration::from_secs(100 * 365 * 86_400);
+
+/// `t + d`, with `d` cut to [`FOREVER`] so that it cannot overflow.
+fn later(t: Instant, d: Duration) -> Instant {
+    t + d.min(FOREVER)
+}
+
 fn to_instant(t: SystemTime) -> Instant {
     let now_sys = SystemTime::now();
     let now = Instant::now();
     match t.duration_since(now_sys) {
-        Ok(ahead) => now + ahead,
+        Ok(ahead) => later(now, ahead),
         Err(e) => now.checked_sub(e.duration()).unwrap_or(now),
     }
 }
@@ -359,7 +367,7 @@ impl Inner {
                 if usable
                     && let (Cached::Value(_), Some(max_stale)) =
                         (&entry.cached, source.settings.max_stale)
-                    && now < entry.fresh_until + max_stale
+                    && now < later(entry.fresh_until, max_stale)
                 {
                     stale = Some(entry.cached.clone());
                 }
@@ -494,7 +502,7 @@ impl Inner {
             s.fetches += 1;
             if !matches!(cached, Cached::Error(_)) {
                 s.last_success = Some(SystemTime::now());
-                s.cached_until = (!ttl.is_zero()).then(|| to_system(now + ttl));
+                s.cached_until = (!ttl.is_zero()).then(|| to_system(later(now, ttl)));
             }
         }
         if !ttl.is_zero() && self.epoch.load(Ordering::Acquire) == epoch {
@@ -513,7 +521,7 @@ impl Inner {
                     cache.remove(&oldest);
                 }
             }
-            cache.retain(|_, e| e.fresh_until + Duration::from_secs(3600) > now);
+            cache.retain(|_, e| later(e.fresh_until, Duration::from_secs(3600)) > now);
             cache.insert(
                 key.clone(),
                 Entry {
@@ -521,9 +529,9 @@ impl Inner {
                     secret: request.secret.clone(),
                     client,
                     stored: now,
-                    fresh_until: now + ttl,
+                    fresh_until: later(now, ttl),
                     // Fetch again in the background in the last fifth of the lifetime.
-                    refresh_after: now + ttl.mul_f64(0.8),
+                    refresh_after: later(now, ttl.min(FOREVER).mul_f64(0.8)),
                     hard_until,
                 },
             );
@@ -629,6 +637,14 @@ fn finish(cached: Cached, from_cache: bool) -> Result<Fetched, FetchError> {
 
 #[cfg(test)]
 mod tests {
+
+    /// Times far away (a provider's expiry, a long lifetime) do not overflow.
+    #[test]
+    fn far_times_do_not_overflow() {
+        let far = SystemTime::UNIX_EPOCH + Duration::from_secs(u64::MAX / 4);
+        assert!(to_instant(far) > Instant::now());
+        assert!(later(Instant::now(), Duration::MAX) > Instant::now());
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use async_trait::async_trait;

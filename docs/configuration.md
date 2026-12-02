@@ -93,7 +93,8 @@ configuration is kept; at startup it stops the proxy.
 
 ## Resources
 
-Resource names use lower-case letters, digits, `-` and `_`, up to 63 characters.
+Resource names use lower-case letters, digits, `-` and `_`, up to 63 characters. Durations, here
+and in the settings, are written like `500ms`, `30s`, `5m`, `1h30m` or `2d`, up to `3650d`.
 
 ### Secret sources
 

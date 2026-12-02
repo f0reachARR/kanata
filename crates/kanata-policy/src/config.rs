@@ -649,11 +649,16 @@ pub fn parse_rfc3339(text: &str) -> Option<i64> {
     Some(days * 86400 + hour * 3600 + min * 60 + sec - offset)
 }
 
-/// A duration written as text: `500ms`, `30s`, `5m`, `1h`, or combinations like `1h30m`.
+/// A duration written as text: `500ms`, `30s`, `5m`, `1h`, or combinations like `1h30m`; at most
+/// [`DurationStr::MAX`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DurationStr(pub Duration);
 
 impl DurationStr {
+    /// The longest duration accepted (10 years): longer ones are certainly mistakes, and adding
+    /// them to the current time could overflow.
+    pub const MAX: Duration = Duration::from_secs(3650 * 86_400);
+
     pub fn parse(text: &str) -> Option<Self> {
         let mut total = Duration::ZERO;
         let mut rest = text.trim();
@@ -679,7 +684,7 @@ impl DurationStr {
             rest = &rest[unit..];
             total = total.checked_add(d)?;
         }
-        Some(Self(total))
+        (total <= Self::MAX).then_some(Self(total))
     }
 }
 
@@ -710,8 +715,11 @@ impl Serialize for DurationStr {
 impl<'de> Deserialize<'de> for DurationStr {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let text = String::deserialize(d)?;
-        Self::parse(&text)
-            .ok_or_else(|| serde::de::Error::custom(format!("invalid duration {text:?}")))
+        Self::parse(&text).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "invalid duration {text:?} (for example 30s, 5m or 1h30m; at most 3650d)"
+            ))
+        })
     }
 }
 
@@ -911,6 +919,9 @@ profile = "p"
         assert_eq!(DurationStr::parse("250ms").unwrap().to_string(), "250ms");
         assert_eq!(DurationStr::parse("120s").unwrap().to_string(), "2m");
         assert!(DurationStr::parse("5").is_none());
+        assert_eq!(DurationStr::parse("3650d").unwrap().0, DurationStr::MAX);
+        assert!(DurationStr::parse("3651d").is_none());
+        assert!(DurationStr::parse("18446744073709551615s").is_none());
         assert!(DurationStr::parse("m").is_none());
     }
 
