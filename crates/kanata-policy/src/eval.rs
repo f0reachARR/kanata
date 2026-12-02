@@ -721,12 +721,22 @@ fn extract_key(
 /// The value of a top-level key of a JSON object. Duplicate keys (after unescaping) are an error,
 /// because servers disagree on which one wins.
 pub fn json_top_level(body: &[u8], key: &str) -> Result<serde_json::Value, &'static str> {
+    let raw = json_top_level_raw(body, key)?;
+    serde_json::from_str(raw.get()).map_err(|_| "invalid-json")
+}
+
+/// Like [`json_top_level`], but the value as it is written in `body` (a slice of it).
+fn json_top_level_raw<'b>(
+    body: &'b [u8],
+    key: &str,
+) -> Result<&'b serde_json::value::RawValue, &'static str> {
     use serde::de::{Deserializer as _, IgnoredAny, MapAccess, Visitor};
+    use serde_json::value::RawValue;
 
     struct Find<'k>(&'k str);
 
     impl<'de> Visitor<'de> for Find<'_> {
-        type Value = Result<serde_json::Value, &'static str>;
+        type Value = Result<&'de RawValue, &'static str>;
 
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("a JSON object")
@@ -741,7 +751,7 @@ pub fn json_top_level(body: &[u8], key: &str) -> Result<serde_json::Value, &'sta
                         duplicate = true;
                         map.next_value::<IgnoredAny>()?;
                     } else {
-                        found = Some(map.next_value::<serde_json::Value>()?);
+                        found = Some(map.next_value::<&'de RawValue>()?);
                     }
                 } else {
                     map.next_value::<IgnoredAny>()?;
@@ -895,13 +905,18 @@ pub fn apply(
             Target::BodyJson { param } => {
                 let real = std::str::from_utf8(value)
                     .map_err(|_| ApplyError::InvalidValue(item.secret.clone()))?;
+                // Only the value's own bytes are replaced: the rest of the body is sent as written
+                // (re-serializing would change numbers, escapes and duplicate keys).
                 if let Some(body) = body.as_deref_mut()
-                    && let Ok(serde_json::Value::Object(mut map)) =
-                        serde_json::from_slice::<serde_json::Value>(body)
-                    && let Some(serde_json::Value::String(s)) = map.get_mut(param)
+                    && let Ok(raw) = json_top_level_raw(body, param)
+                    && let Ok(serde_json::Value::String(s)) =
+                        serde_json::from_str::<serde_json::Value>(raw.get())
                 {
-                    *s = s.replace(&item.placeholder, real);
-                    *body = serde_json::to_vec(&map).unwrap_or_default();
+                    let start = raw.get().as_ptr() as usize - body.as_ptr() as usize;
+                    let end = start + raw.get().len();
+                    let new = serde_json::to_vec(&s.replace(&item.placeholder, real))
+                        .expect("a string serializes");
+                    body.splice(start..end, new);
                 }
             }
         }

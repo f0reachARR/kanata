@@ -94,14 +94,23 @@ slot = "other"
 hosts = ["fixed.example.com"]
 header = "x-other"
 
+[rulesets.body.slots.key]
+placeholder = "body-{id}"
+[[rulesets.body.inject]]
+slot = "key"
+hosts = ["body.example.com"]
+in = "body"
+param = "token"
+
 [profiles.p]
-rulesets = ["guard", "anthropic", "github", "kintone", "maps", "fixed"]
+rulesets = ["guard", "anthropic", "github", "kintone", "maps", "fixed", "body"]
 [profiles.p.secrets]
 "anthropic.api_key" = "anthropic"
 "github.token" = "gh"
 "maps.key" = "maps"
 "fixed.key" = "fixed"
 "fixed.other" = "maps"
+"body.key" = "maps"
 "kintone.token" = [
   { when = { app = "12" }, secret = "k12" },
   { when = { app = "34" }, secret = "k34" },
@@ -146,6 +155,7 @@ fn placeholders() -> Vec<Placeholder> {
         ("maps.key", "maps-DDDDDDDDDDDDDDDD"),
         ("fixed.key", "fixed-EEEEEEEEEEEEEEEE"),
         ("fixed.other", "other-FFFFFFFFFFFFFFFF"),
+        ("body.key", "body-GGGGGGGGGGGGGGGG"),
     ]
     .into_iter()
     .map(|(slot, value)| Placeholder {
@@ -570,4 +580,21 @@ fn monitor_mode_keeps_other_ports_enforced() {
     req.port = 80;
     req.host = "evil.example".into();
     assert!(e.check(&req.head()).unwrap().monitored.is_some());
+}
+
+/// JSON injection replaces only the value: the rest of the body is sent as written.
+#[test]
+fn json_injection_keeps_the_rest_of_the_body() {
+    let e = effective("c");
+    let mut req = Req::https("body.example.com", "/").method("POST").json(
+        r#"{"big": 123456789012345678901234567890, "x": 1.10, "e": 1E2, "s": "\u0041",
+ "token": "Bearer body-GGGGGGGGGGGGGGGG", "d": 1, "d": 2}"#,
+    );
+    let plan = req.inject(&e);
+    assert_eq!(plan.items.len(), 1);
+    assert_eq!(
+        String::from_utf8(req.body.unwrap()).unwrap(),
+        r#"{"big": 123456789012345678901234567890, "x": 1.10, "e": 1E2, "s": "\u0041",
+ "token": "Bearer real-maps", "d": 1, "d": 2}"#
+    );
 }
