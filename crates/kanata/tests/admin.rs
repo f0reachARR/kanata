@@ -637,6 +637,45 @@ async fn repairs_an_unusable_stored_configuration() {
     assert!(config.profiles.contains_key("p"));
 }
 
+/// A client that loses one of its ranges is purged: all its connections close, including those
+/// from the ranges it keeps.
+#[tokio::test]
+async fn removing_a_range_closes_the_clients_connections() {
+    use tokio::io::AsyncWriteExt as _;
+    let env = start("managed").await;
+    let admin = &env.admin;
+    let reply = admin
+        .request(
+            "PUT",
+            "/v1/clients/me",
+            &[],
+            Some(json!({ "name": "me", "source": ["127.0.0.1", "10.9.9.9"], "profile": "p" })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let mut conn = tokio::net::TcpStream::connect(env.running.http[0])
+        .await
+        .unwrap();
+    let request = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    conn.write_all(request).await.unwrap();
+    let first = read_once(&mut conn).await;
+    assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+    let reply = admin
+        .request(
+            "PUT",
+            "/v1/clients/me",
+            &[],
+            Some(json!({ "name": "me", "source": "127.0.0.1", "profile": "p" })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let _ = conn.write_all(request).await;
+    let second = read_once(&mut conn).await;
+    assert!(second.is_empty(), "{second}");
+}
+
 /// A connection opened while the configuration is unusable is not refused for good once it is
 /// usable again: it is closed, so that the client reconnects and is decided afresh.
 #[tokio::test]

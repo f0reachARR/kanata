@@ -311,11 +311,22 @@ impl App {
         for client in affected_clients(&old, &new) {
             self.secrets.drop_client(&client);
         }
+        // Clients removed or that lost a range: their placeholders are gone, and so are all their
+        // connections (not only those from the removed range), like a client created afresh.
         for client in purged_clients(&old.config, &new.config) {
             self.placeholders.forget(&client);
             self.logger.forget(&client);
             if let Some(f) = &self.fake_ip {
                 f.forget(&client);
+            }
+            let closed = self.conns.cancel_client(&client);
+            if closed > 0 {
+                tracing::info!(
+                    generation,
+                    client = %client,
+                    connections = closed,
+                    "closed the connections of a removed or re-addressed client"
+                );
             }
         }
         // Connections that the new configuration no longer allows.
@@ -807,6 +818,19 @@ impl Registry {
             *out.entry(kind).or_default() += 1;
         }
         out
+    }
+
+    /// Cancels every connection of a client. Returns how many.
+    pub fn cancel_client(&self, client: &str) -> usize {
+        let conns = self.conns.lock().expect("lock");
+        let mut cut = 0;
+        for c in conns.values() {
+            if !c.cancel.is_cancelled() && c.client.as_deref() == Some(client) {
+                c.cancel.cancel();
+                cut += 1;
+            }
+        }
+        cut
     }
 
     /// Cancels the connections the snapshot no longer allows. Returns how many.
