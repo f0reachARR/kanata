@@ -214,6 +214,11 @@ async fn proxies_and_injects() {
     assert_eq!(reply.status, 200);
     assert_eq!(reply.body["body"], "hello");
 
+    // The Host sent upstream is the name the rules decided on, without the default port.
+    let reply = send(env.http(), None, "127.0.0.1:80", "GET", "/echo", &[], "").await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.body["headers"]["host"], "127.0.0.1");
+
     // Logs never contain the real value.
     let log = std::fs::read_to_string(env.dir.path().join("requests.jsonl")).unwrap();
     assert!(log.contains("\"client\":\"me\""));

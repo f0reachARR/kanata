@@ -343,7 +343,7 @@ pub async fn handle(ctx: Arc<ConnCtx>, mut req: Request<Incoming>) -> Response<B
         };
         builder = builder.header(n, v);
     }
-    builder = builder.header(http::header::HOST, host_raw.as_str());
+    builder = builder.header(http::header::HOST, upstream_host(&host, ctx.port, ctx.tls));
     let upstream_body = match (body_bytes, read, passthrough) {
         (Some(changed), _, _) => {
             builder = builder.header(http::header::CONTENT_LENGTH, changed.len());
@@ -656,6 +656,21 @@ fn refuse(
         response.headers_mut().insert("x-kanata-reason", v);
     }
     response
+}
+
+/// The Host sent upstream: the name the rules decided on, with the port the connection goes to
+/// unless it is the default for the scheme.
+fn upstream_host(host: &str, port: u16, tls: bool) -> String {
+    let name = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    if port == if tls { 443 } else { 80 } {
+        name
+    } else {
+        format!("{name}:{port}")
+    }
 }
 
 fn error_response(
