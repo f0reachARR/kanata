@@ -124,7 +124,8 @@ impl OnePasswordProvider {
         }
     }
 
-    /// The id of a vault or item by name (by id when nothing has the name).
+    /// The id of a vault or item by name (by id when nothing has the name). Ids found by name are
+    /// remembered; the fallback is not, so that an item created later is found.
     async fn id(
         &self,
         cache_key: String,
@@ -141,17 +142,19 @@ impl OnePasswordProvider {
                 &[("filter", format!("{attribute} eq \"{}\"", quote(name)))],
             )
             .await?;
-        let id = match found.as_slice() {
-            [one] => one.id.clone(),
-            [] => name.to_string(),
-            _ => {
-                return Err(FetchError::Failed(format!(
-                    "several {attribute}s are named {name:?}"
-                )));
+        match found.as_slice() {
+            [one] => {
+                self.ids
+                    .lock()
+                    .expect("lock")
+                    .insert(cache_key, one.id.clone());
+                Ok(one.id.clone())
             }
-        };
-        self.ids.lock().expect("lock").insert(cache_key, id.clone());
-        Ok(id)
+            [] => Ok(name.to_string()),
+            _ => Err(FetchError::Failed(format!(
+                "several {attribute}s are named {name:?}"
+            ))),
+        }
     }
 }
 
@@ -161,6 +164,21 @@ impl Provider for OnePasswordProvider {
         let r = parse_ref(&request.reference).ok_or_else(|| {
             FetchError::Failed("the ref must be op://<vault>/<item>/[<section>/]<field>".into())
         })?;
+        let result = self.resolve_ref(&r).await;
+        if result.is_err() {
+            // The vault or item may have been deleted and created again with another id.
+            let mut ids = self.ids.lock().expect("lock");
+            let vault = ids
+                .remove(&format!("v/{}", r.vault))
+                .unwrap_or_else(|| r.vault.to_string());
+            ids.remove(&format!("i/{vault}/{}", r.item));
+        }
+        result
+    }
+}
+
+impl OnePasswordProvider {
+    async fn resolve_ref(&self, r: &OpRef<'_>) -> Result<(Answer, CacheHint), FetchError> {
         let vault = self
             .id(format!("v/{}", r.vault), "/v1/vaults", "name", r.vault)
             .await?;
@@ -223,6 +241,8 @@ mod tests {
         assert!(parse_ref("dev/github/token").is_none());
     }
 
+    static CHANGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
     async fn connect(
         req: hyper::Request<hyper::body::Incoming>,
     ) -> Result<hyper::Response<Full<Bytes>>, Infallible> {
@@ -233,13 +253,29 @@ mod tests {
             .unwrap_or_default();
         let path = req.uri().path().to_string();
         let query = req.uri().query().unwrap_or_default().to_string();
+        let changed = CHANGED.load(std::sync::atomic::Ordering::SeqCst);
         let (status, body) = if auth != "Bearer test-token" {
             (401, serde_json::json!({}))
         } else {
             match path.as_str() {
                 "/v1/vaults" if query.contains("dev") => (200, serde_json::json!([{ "id": "v1" }])),
-                "/v1/vaults/v1/items" if query.contains("github") => {
-                    (200, serde_json::json!([{ "id": "i1" }]))
+                // After the change, "github" was deleted and created again as i3, and "later"
+                // was created.
+                "/v1/vaults/v1/items" if query.contains("github") => (
+                    200,
+                    serde_json::json!([{ "id": if changed { "i3" } else { "i1" } }]),
+                ),
+                "/v1/vaults/v1/items" if query.contains("later") && changed => {
+                    (200, serde_json::json!([{ "id": "i2" }]))
+                }
+                "/v1/vaults/v1/items/i2" | "/v1/vaults/v1/items/i3" if changed => (
+                    200,
+                    serde_json::json!({ "fields": [{ "id": "a", "label": "token", "value": "new" }]}),
+                ),
+                p if p.starts_with("/v1/vaults/v1/items/")
+                    && (changed || p != "/v1/vaults/v1/items/i1") =>
+                {
+                    (404, serde_json::json!({}))
                 }
                 "/v1/vaults/v1/items/i1" => (
                     200,
@@ -319,6 +355,33 @@ mod tests {
                 .unwrap_err(),
             FetchError::NotFound
         );
+        // Items created, or deleted and created again, after the first lookup.
+        assert_eq!(
+            provider
+                .resolve(&request("op://dev/later/token"))
+                .await
+                .unwrap_err(),
+            FetchError::NotFound
+        );
+        // github's id (i1) is remembered.
+        provider
+            .resolve(&request("op://dev/github/token"))
+            .await
+            .unwrap();
+        CHANGED.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            provider
+                .resolve(&request("op://dev/github/token"))
+                .await
+                .is_err()
+        );
+        for item in ["later", "github"] {
+            let answer = provider
+                .resolve(&request(&format!("op://dev/{item}/token")))
+                .await
+                .unwrap();
+            assert_eq!(value(answer.0), "new", "{item}");
+        }
         let wrong =
             OnePasswordProvider::new(&format!("http://{addr}"), "bad".into(), None).unwrap();
         assert_eq!(
