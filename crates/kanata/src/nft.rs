@@ -72,7 +72,9 @@ pub fn generate(input: &Input<'_>) -> Result<String> {
         bail!("listen.interception is \"none\": there is nothing to redirect");
     }
     if input.sources.is_empty() && input.interfaces.is_empty() {
-        bail!("no client sources: give --source (or clients in the configuration) or --interface");
+        bail!(
+            "no client sources: give --source or --interface (or, in static mode, clients in the configuration file)"
+        );
     }
     let http = port(&s.listen.http);
     let https = port(&s.listen.https);

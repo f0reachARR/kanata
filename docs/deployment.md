@@ -18,10 +18,11 @@ clients) adapts and applies them, and keeps them up to date when clients' source
 
 Listening on ports 80 and 443 directly needs `CAP_NET_BIND_SERVICE`.
 
-`kanata nft-rules` tells clients' traffic apart by source address (`--source`, or the clients of
-the configuration file) and by interface (`--interface`): everything arriving on a client
-interface is intercepted and filtered as a client's, whatever its source. With clients managed
-through the API and no configuration file, give `--interface` (sources change at run time).
+`kanata nft-rules` tells clients' traffic apart by source address (`--source`, or in static mode
+the clients of the configuration file) and by interface (`--interface`): everything arriving on a
+client interface is intercepted and filtered as a client's, whatever its source. In managed mode
+the clients are in the store and change at run time, so give `--interface` (or `--source` with
+ranges that cover every client).
 
 All TCP from clients goes to the proxy whatever the port: ports and `tunnel` rules change at run
 time, so nftables does not decide them. The generated rules drop UDP other than DNS (QUIC

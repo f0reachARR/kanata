@@ -128,7 +128,7 @@ enum Command {
             default_value = "/etc/kanata/kanata.toml"
         )]
         settings: PathBuf,
-        /// Client source ranges (default: the clients of the configuration file).
+        /// Client source ranges (default in static mode: the clients of the configuration file).
         #[arg(long)]
         source: Vec<ipnet::IpNet>,
         /// Interfaces clients arrive on.
@@ -294,7 +294,10 @@ fn nft_rules(
         print!("{}", kanata::nft::routes(&settings));
         return Ok(true);
     }
+    // In managed mode the configuration file only seeds an empty store: clients created through
+    // the API are not in it, so sources must be given.
     if sources.is_empty()
+        && settings.mode == kanata::settings::ConfigMode::Static
         && let Some(file) = &settings.config_file
     {
         sources = cli::read_config(file)?
