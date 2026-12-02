@@ -127,6 +127,9 @@ struct Entry {
     refresh_after: Instant,
     /// Never served after this (the value's own expiry).
     hard_until: Option<Instant>,
+    /// Dropped from the cache after this: an hour after `fresh_until`, or longer when the
+    /// source's `max_stale` is.
+    keep_until: Instant,
 }
 
 struct Bucket {
@@ -521,7 +524,12 @@ impl Inner {
                     cache.remove(&oldest);
                 }
             }
-            cache.retain(|_, e| later(e.fresh_until, Duration::from_secs(3600)) > now);
+            cache.retain(|_, e| e.keep_until > now);
+            let fresh_until = later(now, ttl);
+            let keep = settings
+                .max_stale
+                .unwrap_or_default()
+                .max(Duration::from_secs(3600));
             cache.insert(
                 key.clone(),
                 Entry {
@@ -529,7 +537,8 @@ impl Inner {
                     secret: request.secret.clone(),
                     client,
                     stored: now,
-                    fresh_until: later(now, ttl),
+                    fresh_until,
+                    keep_until: later(fresh_until, keep),
                     // Fetch again in the background in the last fifth of the lifetime.
                     refresh_after: later(now, ttl.min(FOREVER).mul_f64(0.8)),
                     hard_until,
@@ -820,6 +829,25 @@ mod tests {
         tokio::time::advance(Duration::from_secs(60)).await;
         assert!(s.get("src", &req("k")).await.is_err());
         assert!(s.status()["s-k"].last_error.is_some());
+    }
+
+    /// A `max_stale` longer than an hour keeps the entry that long.
+    #[tokio::test(start_paused = true)]
+    async fn keeps_entries_for_long_max_stale() {
+        let fake = Fake::new(false);
+        let s = secrets(
+            &fake,
+            SourceSettings {
+                max_stale: Some(Duration::from_secs(3 * 3600)),
+                ..Default::default()
+            },
+        );
+        s.get("src", &req("k")).await.unwrap();
+        tokio::time::advance(Duration::from_secs(2 * 3600)).await;
+        // Storing another value drops old entries.
+        s.get("src", &req("other")).await.unwrap();
+        *fake.fail.lock().unwrap() = true;
+        assert_eq!(value(&s.get("src", &req("k")).await.unwrap()), "v0");
     }
 
     #[tokio::test(start_paused = true)]
