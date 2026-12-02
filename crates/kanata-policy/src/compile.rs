@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use crate::config::{
     Action, Assignment, AssignmentEntry, Config, InjectFormat, InjectIn, InjectMode, OnUnscannable,
-    ProfileMode, Rule, SourceType, Sources,
+    ProfileMode, RewriteKind, Rule, SourceType, Sources,
 };
 use crate::host::{host_pattern_covers, hosts_overlap, valid_host_pattern};
 use crate::issue::{Issue, Report};
@@ -220,6 +220,50 @@ impl CompiledInject {
     }
 }
 
+/// A rewrite rule in effect for a client. It owns the requests to its hosts and paths.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CompiledRewrite {
+    /// `<ruleset>/rewrite/<name>`.
+    pub id: String,
+    pub ruleset: String,
+    pub name: String,
+    pub kind: RewriteKind,
+    /// `<ruleset>.<slot>`.
+    pub slot: String,
+    pub hosts: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    /// Empty when the slot has no secret: owned requests are then refused.
+    pub assignment: Vec<AssignmentEntry>,
+    #[serde(skip)]
+    pub path_patterns: Vec<Vec<String>>,
+}
+
+impl CompiledRewrite {
+    /// Whether the rule owns a request to `host` with one of these path readings (any reading:
+    /// missing the rule would send the request unrewritten).
+    pub fn owns(&self, host: &str, readings: &[Vec<String>]) -> bool {
+        crate::host::host_matches(host, &self.hosts)
+            && readings
+                .iter()
+                .any(|p| path::matches_any(&self.path_patterns, p))
+    }
+
+    fn may_overlap(&self, other: &CompiledRewrite) -> bool {
+        self.hosts
+            .iter()
+            .any(|a| other.hosts.iter().any(|b| hosts_overlap(a, b)))
+            && path::pattern_sets_may_intersect(&self.path_patterns, &other.path_patterns)
+    }
+
+    fn covered_by(&self, other: &CompiledRewrite) -> bool {
+        self.hosts
+            .iter()
+            .all(|h| other.hosts.iter().any(|o| host_pattern_covers(o, h)))
+            && path::patterns_cover(&other.path_patterns, &self.path_patterns)
+    }
+}
+
 /// A slot in effect for a client: placeholders are issued for these.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ActiveSlot {
@@ -260,6 +304,9 @@ pub struct Effective {
     pub rulesets: Vec<String>,
     pub rules: Vec<CompiledRule>,
     pub injects: Vec<CompiledInject>,
+    /// Rewrite rules, in order; also those whose slot has no assignment (they refuse).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rewrites: Vec<CompiledRewrite>,
     pub slots: Vec<ActiveSlot>,
 }
 
@@ -892,6 +939,33 @@ fn validate_ruleset(
         }
     }
     let mut slot_keys: BTreeMap<&str, (BTreeSet<&String>, String)> = BTreeMap::new();
+    let mut rewrite_names = BTreeSet::new();
+    for rule in &ruleset.rewrite {
+        let id = format!("{name}/rewrite/{}", rule.name);
+        if !valid_name(&rule.name) {
+            report.error(invalid_name(&res, &rule.name).rule(&id));
+        } else if !rewrite_names.insert(rule.name.as_str()) {
+            report.error(
+                Issue::new(
+                    "duplicate-name",
+                    format!("two rewrite rules are named {:?}", rule.name),
+                )
+                .resource(&res)
+                .rule(&id),
+            );
+        }
+        common(&id, &rule.hosts, &[], &rule.paths, &[], report);
+        if !ruleset.slots.contains_key(&rule.slot) {
+            report.error(
+                Issue::new(
+                    "unknown-reference",
+                    format!("no slot named {:?} in this ruleset", rule.slot),
+                )
+                .resource(&res)
+                .rule(&id),
+            );
+        }
+    }
     for (index, rule) in ruleset.inject.iter().enumerate() {
         let id = rule_id(name, "inject", rule.name.as_deref(), index);
         if let Some(rule_name) = &rule.name {
@@ -1184,6 +1258,7 @@ fn build_effective(
     let profile = &config.profiles[profile_name];
     let mut rules = Vec::new();
     let mut injects = Vec::new();
+    let mut rewrites = Vec::new();
     let mut slots = Vec::new();
     for rs_name in rulesets {
         let rs = &config.rulesets[rs_name];
@@ -1301,6 +1376,69 @@ fn build_effective(
                 });
             }
         }
+        // Rewrite rules own their requests with or without an assignment; with one they also
+        // allow them (port 443, every method) and make the slot active.
+        for rule in &rs.rewrite {
+            let slot_key = format!("{rs_name}.{}", rule.slot);
+            let assignment = secrets
+                .get(&slot_key)
+                .map(|a| a.0.clone())
+                .unwrap_or_default();
+            let id = format!("{rs_name}/rewrite/{}", rule.name);
+            let hosts: Vec<String> = rule.hosts.iter().map(|h| h.to_ascii_lowercase()).collect();
+            let path_patterns: Vec<Vec<String>> =
+                rule.paths.iter().map(|p| path::pattern(p)).collect();
+            if !assignment.is_empty() {
+                match derived.iter_mut().find(|d| {
+                    d.hosts == hosts
+                        && d.ports == [443]
+                        && d.methods.is_empty()
+                        && d.paths == rule.paths
+                        && d.allow_private == rule.allow_private
+                }) {
+                    Some(existing) => existing.derived_from.push(id.clone()),
+                    None => derived.push(CompiledRule {
+                        id: format!("{id}/allow"),
+                        ruleset: rs_name.clone(),
+                        index: None,
+                        derived_from: vec![id.clone()],
+                        hosts: hosts.clone(),
+                        ports: vec![443],
+                        methods: vec![],
+                        paths: rule.paths.clone(),
+                        action: Action::Allow,
+                        allow_private: rule.allow_private,
+                        on_unscannable: OnUnscannable::Allow,
+                        shadowed: false,
+                        path_patterns: path_patterns.clone(),
+                    }),
+                }
+                if !slots.iter().any(|s: &ActiveSlot| s.key == slot_key)
+                    && let Some(slot) = rs.slots.get(&rule.slot)
+                {
+                    slots.push(ActiveSlot {
+                        key: slot_key.clone(),
+                        ruleset: rs_name.clone(),
+                        slot: rule.slot.clone(),
+                        placeholder: slot.placeholder.clone(),
+                        fields: slot.fields.clone(),
+                        hints: slot.hints.clone(),
+                        assignment: assignment.clone(),
+                    });
+                }
+            }
+            rewrites.push(CompiledRewrite {
+                id,
+                ruleset: rs_name.clone(),
+                name: rule.name.clone(),
+                kind: rule.kind,
+                slot: slot_key,
+                hosts,
+                paths: rule.paths.clone(),
+                assignment,
+                path_patterns,
+            });
+        }
         rules.extend(derived);
     }
     // Mark rules hidden by an earlier rule.
@@ -1315,6 +1453,7 @@ fn build_effective(
         rulesets: rulesets.to_vec(),
         rules,
         injects,
+        rewrites,
         slots,
     }
 }
@@ -1423,6 +1562,7 @@ fn check_effective(
             }
         }
     }
+    check_rewrites(effective, config, report, &scope);
     // Slots used by inject rules but without an assignment.
     for rs_name in &effective.rulesets {
         let rs = &config.rulesets[rs_name];
@@ -1438,6 +1578,144 @@ fn check_effective(
                 ));
             }
         }
+    }
+}
+
+/// Checks of rewrite rules on one client's (or profile's) effective rules.
+fn check_rewrites(
+    effective: &Effective,
+    config: &Config,
+    report: &mut Report,
+    scope: &dyn Fn(Issue) -> Issue,
+) {
+    let rewrites = &effective.rewrites;
+    for (j, rw) in rewrites.iter().enumerate() {
+        // One secret without conditions, from a broker: the broker binds logins to one target.
+        if !rw.assignment.is_empty() {
+            let single = rw.assignment.len() == 1 && rw.assignment[0].when.is_empty();
+            let grpc = rw.assignment.iter().all(|e| {
+                config
+                    .secrets
+                    .get(&e.secret)
+                    .and_then(|s| config.secret_sources.get(&s.source))
+                    .is_some_and(|src| src.kind == SourceType::Grpc)
+            });
+            if !single || !grpc {
+                report.error(scope(
+                    Issue::new(
+                        "rewrite-assignment",
+                        format!(
+                            "slot {} has rewrite rules: assign it one secret, without `when`, from a grpc source",
+                            rw.slot
+                        ),
+                    )
+                    .rule(&rw.id),
+                ));
+            }
+        }
+        // Passthrough and tunnel rules would relay owned requests without reading them.
+        for rule in &effective.rules {
+            if rule.action.is_connection_level()
+                && rule
+                    .hosts
+                    .iter()
+                    .any(|a| rw.hosts.iter().any(|b| hosts_overlap(a, b)))
+            {
+                report.error(scope(
+                    Issue::new(
+                        "connection-rule-overlap",
+                        format!(
+                            "{} rule {} overlaps rewrite rule {}",
+                            rule.action.as_str(),
+                            rule.id,
+                            rw.id
+                        ),
+                    )
+                    .rule(&rule.id)
+                    .related(&rw.id),
+                ));
+            }
+        }
+        for earlier in &rewrites[..j] {
+            if !rw.may_overlap(earlier) {
+                continue;
+            }
+            if rw.kind != earlier.kind {
+                // A sign rule would let an exchange's response through unrewritten.
+                report.error(scope(
+                    Issue::new(
+                        "rewrite-kind-overlap",
+                        format!(
+                            "{} rule {} and {} rule {} may own the same requests",
+                            earlier.kind.as_str(),
+                            earlier.id,
+                            rw.kind.as_str(),
+                            rw.id
+                        ),
+                    )
+                    .rule(&rw.id)
+                    .related(&earlier.id),
+                ));
+            } else if rw.covered_by(earlier) {
+                report.warn(scope(
+                    Issue::new(
+                        "rewrite-shadowed",
+                        format!(
+                            "rewrite rule {} never owns a request because of {}",
+                            rw.id, earlier.id
+                        ),
+                    )
+                    .rule(&rw.id)
+                    .related(&earlier.id),
+                ));
+            }
+        }
+    }
+    // The broker stores values by (ref, client) and binds them to one slot's placeholders: the
+    // target of a slot with rewrite rules is that slot's alone.
+    let target = |entry: &AssignmentEntry| {
+        config
+            .secrets
+            .get(&entry.secret)
+            .map(|s| (s.source.clone(), s.reference.clone()))
+    };
+    let mut owners: BTreeMap<(String, String), &str> = BTreeMap::new();
+    for rw in rewrites {
+        for entry in &rw.assignment {
+            if let Some(t) = target(entry) {
+                owners.entry(t).or_insert(rw.slot.as_str());
+            }
+        }
+    }
+    let mut reported = BTreeSet::new();
+    for slot in &effective.slots {
+        for entry in &slot.assignment {
+            if let Some(t) = target(entry)
+                && let Some(owner) = owners.get(&t)
+                && *owner != slot.key
+                && reported.insert((slot.key.clone(), *owner))
+            {
+                report.error(scope(
+                    Issue::new(
+                        "rewrite-shared-target",
+                        format!(
+                            "slot {} uses the same secret source and ref as slot {}, which has rewrite rules",
+                            slot.key, owner
+                        ),
+                    )
+                    .resource(format!("profiles.{}", effective.profile)),
+                ));
+            }
+        }
+    }
+    if effective.mode == ProfileMode::Monitor && !rewrites.is_empty() {
+        report.warn(scope(
+            Issue::new(
+                "rewrite-in-monitor",
+                "requests owned by rewrite rules are refused in monitor mode",
+            )
+            .resource(format!("profiles.{}", effective.profile)),
+        ));
     }
 }
 
@@ -1736,6 +2014,154 @@ profile = "p"
         let (snap, report) = compile_toml(&plain);
         assert!(snap.is_none());
         assert!(codes(&report.errors).contains(&"unknown-reference"));
+    }
+
+    const REWRITE: &str = r#"
+api_version = "v1"
+[secret_sources.b]
+type = "grpc"
+endpoint = "unix:/run/broker.sock"
+[secret_sources.env]
+type = "env"
+[secrets.s]
+source = "b"
+ref = "claude"
+[secrets.e]
+source = "env"
+ref = "KANATA_X"
+[rulesets.claude.slots.session]
+fields = { access_token = "at-{id}", refresh_token = "rt-{id}" }
+[[rulesets.claude.rewrite]]
+name = "token"
+kind = "exchange"
+slot = "session"
+hosts = ["idp.example"]
+paths = ["/oauth/token"]
+[[rulesets.claude.inject]]
+slot = "session"
+field = "access_token"
+hosts = ["api.example"]
+header = "authorization"
+[profiles.p]
+rulesets = ["claude"]
+secrets = { "claude.session" = "s" }
+[[clients]]
+name = "c"
+source = "10.0.0.1"
+profile = "p"
+"#;
+
+    #[test]
+    fn compiles_rewrite_rules() {
+        let (snap, report) = ok(REWRITE);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        let e = &snap.client("c").unwrap().effective;
+        assert_eq!(e.rewrites[0].id, "claude/rewrite/token");
+        // A derived allow for port 443 and every method.
+        let derived = e
+            .rules
+            .iter()
+            .find(|r| r.id == "claude/rewrite/token/allow")
+            .unwrap();
+        assert_eq!(derived.ports, [443]);
+        assert!(derived.methods.is_empty());
+        // Without an assignment the rule stays (it refuses) but allows nothing.
+        let (snap, _) = ok(&REWRITE.replace("secrets = { \"claude.session\" = \"s\" }", ""));
+        let e = &snap.client("c").unwrap().effective;
+        assert!(e.rewrites[0].assignment.is_empty());
+        assert!(!e.rules.iter().any(|r| r.id.starts_with("claude/rewrite/")));
+        assert!(e.slots.is_empty());
+        // A rewrite rule alone makes its slot active.
+        let alone = REWRITE.replace(
+            "[[rulesets.claude.inject]]\nslot = \"session\"\nfield = \"access_token\"\nhosts = [\"api.example\"]\nheader = \"authorization\"\n",
+            "",
+        );
+        let (snap, _) = ok(&alone);
+        assert_eq!(
+            snap.client("c").unwrap().effective.slots[0].key,
+            "claude.session"
+        );
+    }
+
+    #[test]
+    fn checks_rewrite_rules() {
+        let fails = |text: &str, code: &str| {
+            let (snap, report) = compile_toml(text);
+            assert!(snap.is_none(), "{code}");
+            assert!(
+                codes(&report.errors).contains(&code),
+                "{code}: {:?}",
+                report.errors
+            );
+        };
+        // The secret must be one, without conditions, from a broker.
+        fails(
+            &REWRITE.replace("\"claude.session\" = \"s\"", "\"claude.session\" = \"e\""),
+            "rewrite-assignment",
+        );
+        fails(
+            &REWRITE
+                .replace(
+                    "\"claude.session\" = \"s\"",
+                    "\"claude.session\" = [{ when = { a = \"1\" }, secret = \"s\" }]",
+                )
+                .replace(
+                    "header = \"authorization\"",
+                    "header = \"authorization\"\nkeys = { a = [\"query.a\"] }",
+                ),
+            "rewrite-assignment",
+        );
+        fails(
+            &REWRITE.replace(
+                "slot = \"session\"\nhosts = [\"idp",
+                "slot = \"nope\"\nhosts = [\"idp",
+            ),
+            "unknown-reference",
+        );
+        // A sign rule that may own an exchange's requests.
+        let sign = |paths: &str| {
+            REWRITE.replace(
+                "[[rulesets.claude.inject]]",
+                &format!(
+                    "[[rulesets.claude.rewrite]]\nname = \"ctx\"\nkind = \"sign\"\nslot = \"session\"\nhosts = [\"idp.example\"]\n{paths}\n[[rulesets.claude.inject]]"
+                ),
+            )
+        };
+        fails(&sign(""), "rewrite-kind-overlap");
+        let (snap, _) = compile_toml(&sign("paths = [\"/api/**\"]"));
+        assert!(snap.is_some());
+        // A passthrough rule on the host would relay owned requests unread.
+        fails(
+            &REWRITE.replace(
+                "[[rulesets.claude.inject]]",
+                "[[rulesets.claude.rules]]\nhosts = [\"idp.example\"]\naction = \"passthrough\"\n[[rulesets.claude.inject]]",
+            ),
+            "connection-rule-overlap",
+        );
+        // Another slot with the same broker target.
+        fails(
+            &REWRITE.replace(
+                "[profiles.p]",
+                "[rulesets.other.slots.k]\nplaceholder = \"o-{id}\"\n[[rulesets.other.inject]]\nslot = \"k\"\nhosts = [\"o.example\"]\nheader = \"x-k\"\n[profiles.p]",
+            )
+            .replace("rulesets = [\"claude\"]", "rulesets = [\"claude\", \"other\"]")
+            .replace(
+                "secrets = { \"claude.session\" = \"s\" }",
+                "secrets = { \"claude.session\" = \"s\", \"other.k\" = \"s\" }",
+            ),
+            "rewrite-shared-target",
+        );
+        // Warnings: a shadowed rewrite rule, rewrite rules in monitor mode.
+        let (_, report) = ok(&REWRITE.replace(
+            "[[rulesets.claude.inject]]",
+            "[[rulesets.claude.rewrite]]\nname = \"again\"\nkind = \"exchange\"\nslot = \"session\"\nhosts = [\"idp.example\"]\npaths = [\"/oauth/token\"]\n[[rulesets.claude.inject]]",
+        ));
+        assert!(codes(&report.warnings).contains(&"rewrite-shadowed"));
+        let (_, report) = ok(&REWRITE.replace(
+            "rulesets = [\"claude\"]",
+            "rulesets = [\"claude\"]\nmode = \"monitor\"",
+        ));
+        assert!(codes(&report.warnings).contains(&"rewrite-in-monitor"));
     }
 
     #[test]

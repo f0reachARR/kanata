@@ -777,3 +777,202 @@ profile = "p"
         Err(BlockReason::PlaceholderToUnboundHost)
     );
 }
+
+const REWRITE: &str = r#"
+api_version = "v1"
+[secret_sources.b]
+type = "grpc"
+endpoint = "unix:/run/broker.sock"
+[secrets.s]
+source = "b"
+ref = "claude"
+[rulesets.claude.slots.session]
+fields = { access_token = "at-{id}", refresh_token = "rt-{id}" }
+[[rulesets.claude.rewrite]]
+name = "token"
+kind = "exchange"
+slot = "session"
+hosts = ["idp.example"]
+paths = ["/oauth/token"]
+[[rulesets.claude.rewrite]]
+name = "sign"
+kind = "sign"
+slot = "session"
+hosts = ["sign.example"]
+[[rulesets.claude.inject]]
+slot = "session"
+field = "access_token"
+hosts = ["api.example", "idp.example"]
+header = "authorization"
+[[rulesets.claude.rules]]
+hosts = ["idp.example"]
+ports = [443, 8443]
+action = "allow"
+[profiles.p]
+rulesets = ["claude"]
+secrets = { "claude.session" = "s" }
+[profiles.bare]
+rulesets = ["claude"]
+[profiles.watch]
+rulesets = ["claude"]
+secrets = { "claude.session" = "s" }
+mode = "monitor"
+[[clients]]
+name = "c"
+source = "10.0.0.1"
+profile = "p"
+[[clients]]
+name = "bare"
+source = "10.0.0.2"
+profile = "bare"
+[[clients]]
+name = "w"
+source = "10.0.0.3"
+profile = "watch"
+"#;
+
+fn rewrite_effective(client: &str) -> Effective {
+    let (snap, report) = compile(&Config::from_toml(REWRITE).unwrap(), &Settings::default());
+    assert!(report.is_ok(), "{:#?}", report.errors);
+    Effective::clone(&snap.unwrap().client(client).unwrap().effective)
+}
+
+fn session_placeholders() -> Vec<Placeholder> {
+    vec![
+        Placeholder {
+            slot: "claude.session".into(),
+            field: "access_token".into(),
+            value: "at-AAAAAAAAAAAAAAAA".into(),
+        },
+        Placeholder {
+            slot: "claude.session".into(),
+            field: "refresh_token".into(),
+            value: "rt-BBBBBBBBBBBBBBBB".into(),
+        },
+    ]
+}
+
+/// Checks and plans with the session placeholders; the rewrite rule that owns it, if any.
+fn plan_rewrite(e: &Effective, req: &Req) -> Result<Option<String>, BlockReason> {
+    let head = req.head();
+    let verdict = e.check(&head).map_err(|b| b.reason)?;
+    let plan = e
+        .plan(&head, &verdict, req.body(), &session_placeholders())
+        .map_err(|b| b.reason)?;
+    if plan.rewrite.is_some() {
+        assert!(
+            plan.items.is_empty(),
+            "inject rules do not apply to owned requests"
+        );
+    }
+    Ok(plan.rewrite.map(|r| r.rewrite))
+}
+
+#[test]
+fn rewrite_rules_own_their_paths_whatever_the_spelling() {
+    let e = rewrite_effective("c");
+    let owned = Ok(Some("claude/rewrite/token".to_string()));
+    for path in [
+        "/oauth/token",
+        "/oauth/%74oken",
+        "/OAuth/Token",
+        "//oauth//token",
+        "/oauth/token/",
+        "/oauth/token?grant_type=refresh_token",
+    ] {
+        let req = Req::https("idp.example", path)
+            .method("POST")
+            .form("grant_type=x");
+        assert_eq!(plan_rewrite(&e, &req), owned, "{path}");
+    }
+    // Every method.
+    for method in ["GET", "PUT", "DELETE", "PATCH"] {
+        let req = Req::https("idp.example", "/oauth/token").method(method);
+        assert_eq!(plan_rewrite(&e, &req), owned, "{method}");
+    }
+    // Another path of the host is not owned.
+    assert_eq!(
+        plan_rewrite(&e, &Req::https("idp.example", "/oauth/authorize")),
+        Ok(None)
+    );
+}
+
+#[test]
+fn owned_requests_that_cannot_be_rewritten_are_refused() {
+    let e = rewrite_effective("c");
+    let refused = Err(BlockReason::RewriteRequired);
+    let token = || Req::https("idp.example", "/oauth/token").method("POST");
+    // Another port (allowed by a rule), plain HTTP.
+    let mut other_port = token();
+    other_port.port = 8443;
+    assert_eq!(plan_rewrite(&e, &other_port), refused);
+    let mut plain = token();
+    plain.tls = false;
+    plain.port = 80;
+    assert!(plan_rewrite(&e, &plain).is_err());
+    // TRACE, and upgrades of an exchange (a sign rule allows them).
+    assert_eq!(plan_rewrite(&e, &token().method("TRACE")), refused);
+    assert_eq!(
+        plan_rewrite(&e, &token().header("upgrade", "websocket")),
+        refused
+    );
+    assert_eq!(
+        plan_rewrite(
+            &e,
+            &Req::https("sign.example", "/ws").header("upgrade", "websocket")
+        ),
+        Ok(Some("claude/rewrite/sign".to_string()))
+    );
+    // Bodies the broker cannot get whole, or (exchange) compressed ones.
+    let mut big = token();
+    big.body = None;
+    let head = big.head();
+    let verdict = e.check(&head).unwrap();
+    assert_eq!(
+        e.plan(&head, &verdict, Body::TooLarge, &[])
+            .unwrap_err()
+            .reason,
+        BlockReason::RewriteRequired
+    );
+    let gzip = token().header("content-encoding", "gzip").form("x");
+    assert_eq!(plan_rewrite(&e, &gzip), refused);
+    let gzip_sign = Req::https("sign.example", "/up")
+        .header("content-encoding", "gzip")
+        .form("x");
+    assert!(plan_rewrite(&e, &gzip_sign).unwrap().is_some());
+    // Without an assignment: refused when something else allows it, not allowed otherwise.
+    let bare = rewrite_effective("bare");
+    assert_eq!(plan_rewrite(&bare, &token()), refused);
+    assert_eq!(
+        plan_rewrite(&bare, &Req::https("sign.example", "/x")),
+        Err(BlockReason::NotAllowed)
+    );
+    // Monitor mode.
+    let watch = rewrite_effective("w");
+    assert_eq!(plan_rewrite(&watch, &token()), refused);
+}
+
+#[test]
+fn rewrite_slots_are_bound_to_their_owned_requests() {
+    let e = rewrite_effective("c");
+    let refresh = "grant_type=refresh_token&refresh_token=rt-BBBBBBBBBBBBBBBB";
+    // At the token endpoint: owned, so both fields may go there.
+    let req = Req::https("idp.example", "/oauth/token")
+        .method("POST")
+        .form(refresh);
+    assert!(plan_rewrite(&e, &req).unwrap().is_some());
+    // Another path of the same host: the refresh token has no inject rule there.
+    let req = Req::https("idp.example", "/other")
+        .method("POST")
+        .form(refresh);
+    assert_eq!(
+        plan_rewrite(&e, &req),
+        Err(BlockReason::PlaceholderToUnboundHost)
+    );
+    // An inject host of the access token.
+    let req = Req::https("api.example", "/x").header("authorization", "Bearer rt-BBBBBBBBBBBBBBBB");
+    assert_eq!(
+        plan_rewrite(&e, &req),
+        Err(BlockReason::PlaceholderToUnboundHost)
+    );
+}

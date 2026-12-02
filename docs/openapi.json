@@ -1193,6 +1193,12 @@
             "items": {
               "$ref": "#/components/schemas/InjectRule"
             }
+          },
+          "rewrite": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RewriteRule"
+            }
           }
         },
         "description": "A reusable bundle of rules, inject rules and slots."
@@ -1477,6 +1483,61 @@
             "description": "Set the header whatever the client sent (for clients that cannot hold a placeholder)."
           }
         ]
+      },
+      "RewriteRule": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Passed to the broker; the id is `<ruleset>/rewrite/<name>`."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/RewriteKind"
+          },
+          "slot": {
+            "type": "string"
+          },
+          "hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Empty means every path."
+          },
+          "allow_private": {
+            "type": "boolean",
+            "description": "Copied to the derived allow rule."
+          }
+        },
+        "required": [
+          "name",
+          "kind",
+          "slot",
+          "hosts"
+        ],
+        "description": "A rewrite rule: requests to its hosts and paths are handed to the broker of the slot's\nsecret, whatever their method or port, and are never sent as the client sent them."
+      },
+      "RewriteKind": {
+        "oneOf": [
+          {
+            "type": "string",
+            "const": "exchange",
+            "description": "Credential endpoints (token, revocation): the broker rewrites the request and the\nresponse; exchanges of one client and secret run one at a time."
+          },
+          {
+            "type": "string",
+            "const": "sign",
+            "description": "The request only (signing, request context); the response is streamed as it is."
+          }
+        ],
+        "description": "What a rewrite rule is for."
       },
       "Profile": {
         "type": "object",

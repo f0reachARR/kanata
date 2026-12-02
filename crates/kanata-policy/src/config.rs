@@ -226,6 +226,46 @@ pub struct Ruleset {
     pub rules: Vec<Rule>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inject: Vec<InjectRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rewrite: Vec<RewriteRule>,
+}
+
+/// What a rewrite rule is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum RewriteKind {
+    /// Credential endpoints (token, revocation): the broker rewrites the request and the
+    /// response; exchanges of one client and secret run one at a time.
+    Exchange,
+    /// The request only (signing, request context); the response is streamed as it is.
+    Sign,
+}
+
+impl RewriteKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Exchange => "exchange",
+            Self::Sign => "sign",
+        }
+    }
+}
+
+/// A rewrite rule: requests to its hosts and paths are handed to the broker of the slot's
+/// secret, whatever their method or port, and are never sent as the client sent them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RewriteRule {
+    /// Passed to the broker; the id is `<ruleset>/rewrite/<name>`.
+    pub name: String,
+    pub kind: RewriteKind,
+    pub slot: String,
+    pub hosts: Vec<String>,
+    /// Empty means every path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    /// Copied to the derived allow rule.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_private: bool,
 }
 
 /// A frame for a secret: what the placeholder looks like and hints for the client side.

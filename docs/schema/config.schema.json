@@ -239,6 +239,12 @@
           "items": {
             "$ref": "#/$defs/InjectRule"
           }
+        },
+        "rewrite": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RewriteRule"
+          }
         }
       },
       "additionalProperties": false
@@ -521,6 +527,61 @@
           "description": "Set the header whatever the client sent (for clients that cannot hold a placeholder).",
           "type": "string",
           "const": "set"
+        }
+      ]
+    },
+    "RewriteRule": {
+      "description": "A rewrite rule: requests to its hosts and paths are handed to the broker of the slot's\nsecret, whatever their method or port, and are never sent as the client sent them.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Passed to the broker; the id is `<ruleset>/rewrite/<name>`.",
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/RewriteKind"
+        },
+        "slot": {
+          "type": "string"
+        },
+        "hosts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "paths": {
+          "description": "Empty means every path.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "allow_private": {
+          "description": "Copied to the derived allow rule.",
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "kind",
+        "slot",
+        "hosts"
+      ]
+    },
+    "RewriteKind": {
+      "description": "What a rewrite rule is for.",
+      "oneOf": [
+        {
+          "description": "Credential endpoints (token, revocation): the broker rewrites the request and the\nresponse; exchanges of one client and secret run one at a time.",
+          "type": "string",
+          "const": "exchange"
+        },
+        {
+          "description": "The request only (signing, request context); the response is streamed as it is.",
+          "type": "string",
+          "const": "sign"
         }
       ]
     },

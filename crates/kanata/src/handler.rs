@@ -244,6 +244,20 @@ pub async fn handle(ctx: Arc<ConnCtx>, mut req: Request<Incoming>) -> Response<B
         Ok(p) => p,
         Err(blocked) => return refuse(&ctx, record, blocked, effective.hint.as_deref(), started),
     };
+    // Owned by a rewrite rule: never sent as it is.
+    if let Some(planned) = &plan.rewrite {
+        record.error = Some("rewriting is not supported yet".into());
+        return refuse(
+            &ctx,
+            record,
+            Blocked {
+                reason: BlockReason::RewriteFailed,
+                rule: Some(planned.rewrite.clone()),
+            },
+            None,
+            started,
+        );
+    }
     record.key_notes = plan
         .key_notes
         .iter()

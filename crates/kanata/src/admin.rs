@@ -897,6 +897,9 @@ async fn evaluate(State(app): State<Arc<App>>, Json(input): Json<EvalInput>) -> 
     };
     match effective.plan(&head, &verdict, view, &placeholders) {
         Ok(plan) => {
+            if plan.rewrite.is_some() {
+                out["decision"] = "rewritten".into();
+            }
             out["plan"] = serde_json::to_value(&plan).unwrap_or_default();
             // Key values are shown to the caller of the admin API (not logged).
             out["keys"] = plan

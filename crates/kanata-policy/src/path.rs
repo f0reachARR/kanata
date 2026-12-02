@@ -81,6 +81,29 @@ pub fn matches_any(patterns: &[Vec<String>], path: &[String]) -> bool {
     patterns.is_empty() || patterns.iter().any(|p| glob(p, path))
 }
 
+/// Whether some path may match both patterns. Errs towards `true`: it is `false` only when a
+/// literal segment differs, or the lengths differ without `**`.
+pub fn patterns_may_intersect(a: &[String], b: &[String]) -> bool {
+    match (a.split_first(), b.split_first()) {
+        (None, None) => true,
+        (Some((x, _)), _) if x == "**" => true,
+        (_, Some((y, _))) if y == "**" => true,
+        (None, Some(_)) | (Some(_), None) => false,
+        (Some((x, xs)), Some((y, ys))) => {
+            let literal = |s: &str| !s.contains('*');
+            (!literal(x) || !literal(y) || x == y) && patterns_may_intersect(xs, ys)
+        }
+    }
+}
+
+/// Whether some path may match a pattern of both sets (no patterns: every path).
+pub fn pattern_sets_may_intersect(a: &[Vec<String>], b: &[Vec<String>]) -> bool {
+    a.is_empty()
+        || b.is_empty()
+        || a.iter()
+            .any(|x| b.iter().any(|y| patterns_may_intersect(x, y)))
+}
+
 /// Whether `path` matches the segment pattern.
 pub fn glob(pattern: &[String], path: &[String]) -> bool {
     match pattern.split_first() {
@@ -378,5 +401,18 @@ mod tests {
             decode_component(&encode_component("x+y=z&")).unwrap(),
             "x+y=z&"
         );
+    }
+
+    #[test]
+    fn patterns_that_may_intersect() {
+        let may = |a: &str, b: &str| patterns_may_intersect(&pattern(a), &pattern(b));
+        assert!(may("/v1/oauth/token", "/v1/oauth/token"));
+        assert!(!may("/v1/oauth/token", "/v1/oauth/revoke"));
+        assert!(!may("/v1/oauth/token", "/v1/oauth"));
+        assert!(may("/v1/*/token", "/v1/oauth/token"));
+        assert!(may("/v1/**", "/v1/oauth/token"));
+        assert!(may("/**", "/anything"));
+        assert!(!may("/api/**", "/oauth/token"));
+        assert!(pattern_sets_may_intersect(&[], &[pattern("/x")]));
     }
 }
