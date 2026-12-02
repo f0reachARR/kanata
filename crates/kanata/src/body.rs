@@ -142,6 +142,39 @@ pub fn notify_on_end(inner: Body, tx: tokio::sync::oneshot::Sender<()>) -> Body 
     .boxed()
 }
 
+/// Keeps `value` until the body has been read to its end (or dropped), then drops it.
+pub fn holding<T: Send + Sync + Unpin + 'static>(inner: Body, value: T) -> Body {
+    struct Holding<T> {
+        inner: Body,
+        value: Option<T>,
+    }
+    impl<T: Unpin> hyper::body::Body for Holding<T> {
+        type Data = Bytes;
+        type Error = BoxError;
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+            let polled = Pin::new(&mut self.inner).poll_frame(cx);
+            if matches!(polled, Poll::Ready(None) | Poll::Ready(Some(Err(_)))) {
+                self.value = None;
+            }
+            polled
+        }
+        fn is_end_stream(&self) -> bool {
+            self.inner.is_end_stream()
+        }
+        fn size_hint(&self) -> SizeHint {
+            self.inner.size_hint()
+        }
+    }
+    Holding {
+        inner,
+        value: Some(value),
+    }
+    .boxed()
+}
+
 /// A complete body with its trailers, if any.
 pub fn with_trailers(bytes: Bytes, trailers: Option<http::HeaderMap>) -> Body {
     match trailers {

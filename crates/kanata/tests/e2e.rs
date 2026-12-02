@@ -384,6 +384,11 @@ async fn relays_upgrades_until_the_rules_change() {
     let mut buf = [0u8; 4];
     conn.read_exact(&mut buf).await.unwrap();
     assert_eq!(&buf, b"ping");
+    // A quiet upgraded connection is not an idle HTTP connection (idle_timeout is 4s here).
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    conn.write_all(b"pong").await.unwrap();
+    conn.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"pong");
 
     // Remove the rule that allowed 127.0.0.1: the upgraded connection is closed.
     let config = env.dir.path().join("config.toml");
@@ -627,6 +632,36 @@ async fn keeps_idle_connections_open_between_requests() {
         String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200"),
         "closed while idle"
     );
+}
+
+/// An HTTP/2 connection with nothing in flight for idle_timeout is closed; one whose response is
+/// still streaming is not.
+#[tokio::test]
+async fn closes_idle_http2_connections() {
+    use http_body_util::{BodyExt as _, Empty};
+    let env = start().await;
+    let tcp = tokio::net::TcpStream::connect(env.http()).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        hyper_util::rt::TokioIo::new(tcp),
+    )
+    .await
+    .unwrap();
+    let conn = tokio::spawn(conn);
+    // Streams for 6s, longer than idle_timeout (4s here).
+    let request = http::Request::get("http://127.0.0.1/drip")
+        .body(Empty::<bytes::Bytes>::new())
+        .unwrap();
+    let response = sender.send_request(request).await.unwrap();
+    assert_eq!(response.status(), 200);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"drip drip drip drip drip drip ");
+    // Then idle.
+    tokio::time::timeout(std::time::Duration::from_secs(8), conn)
+        .await
+        .expect("the idle HTTP/2 connection stayed open")
+        .unwrap()
+        .unwrap();
 }
 
 /// The upstream's deadline starts after the request body: a slow upload is not cut off.

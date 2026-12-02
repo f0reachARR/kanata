@@ -21,15 +21,37 @@ pub struct Upstream {
     pub cert: PathBuf,
 }
 
-async fn echo(
-    mut req: Request<Incoming>,
-) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
+type Out = http_body_util::combinators::BoxBody<Bytes, std::convert::Infallible>;
+
+fn full(bytes: impl Into<Bytes>) -> Out {
+    Full::new(bytes.into()).boxed()
+}
+
+async fn echo(mut req: Request<Incoming>) -> Result<Response<Out>, std::convert::Infallible> {
     if req.uri().path() == "/slow" {
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
     }
     // Answers before reading the body (like a streaming server).
     if req.uri().path() == "/early" {
-        return Ok(Response::new(Full::new(Bytes::from_static(b"\"early\""))));
+        return Ok(Response::new(full(Bytes::from_static(b"\"early\""))));
+    }
+    // A response body that streams six chunks, one per second.
+    if req.uri().path() == "/drip" {
+        let chunks = futures_util::stream::unfold(0u8, |i| async move {
+            if i == 6 {
+                return None;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            Some((
+                Ok::<_, std::convert::Infallible>(hyper::body::Frame::data(Bytes::from_static(
+                    b"drip ",
+                ))),
+                i + 1,
+            ))
+        });
+        return Ok(Response::new(
+            http_body_util::StreamBody::new(chunks).boxed(),
+        ));
     }
     // An upgrade echoes raw bytes back.
     if let Some(proto) = req.headers().get("upgrade").cloned() {
@@ -45,7 +67,7 @@ async fn echo(
             .status(101)
             .header("connection", "upgrade")
             .header("upgrade", proto)
-            .body(Full::new(Bytes::new()))
+            .body(full(Bytes::new()))
             .unwrap());
     }
     let method = req.method().to_string();
@@ -67,7 +89,7 @@ async fn echo(
         })
         .unwrap_or_default();
     let body = collected.map(|c| c.to_bytes()).unwrap_or_default();
-    let mut response = Response::new(Full::new(Bytes::from(
+    let mut response = Response::new(full(Bytes::from(
         serde_json::json!({
             "method": method,
             "uri": uri,
