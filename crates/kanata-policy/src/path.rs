@@ -123,9 +123,14 @@ pub fn query_pairs(path_and_query: &str) -> Option<Vec<(String, String)>> {
     let Some((_, query)) = path_and_query.split_once('?') else {
         return Some(vec![]);
     };
-    let query = query.split('#').next().unwrap_or_default();
-    query
-        .split('&')
+    form_pairs(query.split('#').next().unwrap_or_default())
+}
+
+/// The decoded pairs of a form body (`application/x-www-form-urlencoded`), or of a query without
+/// its `?` and fragment. In a form, `#` is data like any other character. `None` when
+/// percent-encoding is broken.
+pub fn form_pairs(text: &str) -> Option<Vec<(String, String)>> {
+    text.split('&')
         .filter(|pair| !pair.is_empty())
         .map(|pair| {
             let (key, value) = pair.split_once('=').unwrap_or((pair, ""));

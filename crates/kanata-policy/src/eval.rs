@@ -550,7 +550,7 @@ impl Effective {
                     }
                     if is_form_type(content_type) {
                         let text = std::str::from_utf8(bytes).unwrap_or_default();
-                        let pairs = path::query_pairs(&format!("?{text}")).unwrap_or_default();
+                        let pairs = path::form_pairs(text).unwrap_or_default();
                         if pairs.iter().any(|(k, v)| k == param && v.contains(ph)) {
                             claimed_params.push((1, param));
                             targets.push(Target::BodyForm {
@@ -650,7 +650,7 @@ fn decoded_strings(body: &[u8], content_type: Option<&[u8]>) -> String {
     } else if is_form_type(content_type)
         && let Ok(text) = std::str::from_utf8(body)
     {
-        for (k, v) in path::query_pairs(&format!("?{text}")).unwrap_or_default() {
+        for (k, v) in path::form_pairs(text).unwrap_or_default() {
             out.push_str(&k);
             out.push('=');
             out.push_str(&v);
@@ -897,9 +897,7 @@ pub fn apply(
                     .map_err(|_| ApplyError::InvalidValue(item.secret.clone()))?;
                 if let Some(body) = body.as_deref_mut() {
                     let text = String::from_utf8_lossy(body).into_owned();
-                    let rewritten =
-                        rewrite_query(&format!("?{text}"), param, &item.placeholder, real);
-                    *body = rewritten.trim_start_matches('?').as_bytes().to_vec();
+                    *body = rewrite_pairs(&text, param, &item.placeholder, real).into_bytes();
                 }
             }
             Target::BodyJson { param } => {
@@ -979,8 +977,18 @@ fn rewrite_query(path_and_query: &str, param: &str, placeholder: &str, real: &st
         Some((q, f)) => (q, Some(f)),
         None => (rest, None),
     };
-    let pairs: Vec<String> = query
-        .split('&')
+    let mut out = format!("{path}?{}", rewrite_pairs(query, param, placeholder, real));
+    if let Some(f) = fragment {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
+}
+
+/// Replaces the placeholder in the values of `param` in `&`-separated pairs (a query without
+/// its `?` and fragment, or a form body), leaving the other pairs as written.
+fn rewrite_pairs(text: &str, param: &str, placeholder: &str, real: &str) -> String {
+    text.split('&')
         .map(|pair| {
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
             match (path::decode_component(k), path::decode_component(v)) {
@@ -993,13 +1001,8 @@ fn rewrite_query(path_and_query: &str, param: &str, placeholder: &str, real: &st
                 _ => pair.to_string(),
             }
         })
-        .collect();
-    let mut out = format!("{path}?{}", pairs.join("&"));
-    if let Some(f) = fragment {
-        out.push('#');
-        out.push_str(f);
-    }
-    out
+        .collect::<Vec<_>>()
+        .join("&")
 }
 
 #[cfg(test)]

@@ -207,6 +207,15 @@ impl Req {
         self
     }
 
+    fn form(mut self, body: &str) -> Self {
+        self.headers.push((
+            "content-type".into(),
+            b"application/x-www-form-urlencoded".to_vec(),
+        ));
+        self.body = Some(body.as_bytes().to_vec());
+        self
+    }
+
     fn head(&self) -> Head<'_> {
         Head {
             host: &self.host,
@@ -597,4 +606,23 @@ fn json_injection_keeps_the_rest_of_the_body() {
         r#"{"big": 123456789012345678901234567890, "x": 1.10, "e": 1E2, "s": "\u0041",
  "token": "Bearer real-maps", "d": 1, "d": 2}"#
     );
+}
+
+/// In a form body, `#` is data: it does not end the pairs.
+#[test]
+fn form_bodies_are_not_urls() {
+    let e = effective("c");
+    let mut req = Req::https("body.example.com", "/")
+        .method("POST")
+        .form("note=a#b&token=body-GGGGGGGGGGGGGGGG");
+    assert_eq!(req.inject(&e).items.len(), 1);
+    assert_eq!(
+        String::from_utf8(req.body.unwrap()).unwrap(),
+        "note=a#b&token=real-maps"
+    );
+    // An encoded placeholder after `#` is found.
+    let req = Req::https("example.org", "/")
+        .method("POST")
+        .form("note=a#b&k=sk-ant-%41AAAAAAAAAAAAAAA");
+    assert_eq!(req.run(&e), Err(BlockReason::PlaceholderToUnboundHost));
 }
