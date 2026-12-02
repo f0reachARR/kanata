@@ -562,11 +562,7 @@ fn ambiguous_paths_do_not_bypass_rules() {
     let token = "kintone-CCCCCCCCCCCCCCCC";
     // Dot segments and encoded slashes are forwarded as sent, so they are refused rather than
     // resolved: an upstream that reads them differently would reach another path.
-    for path in [
-        "/k/v1%2f..%2f..%2fother",
-        "/k/v1/../../other",
-        "/k/v1/%2e%2e/x",
-    ] {
+    for path in ["/k/v1/../../other", "/k/v1/%2e%2e/x"] {
         let req = Req::https("a.cybozu.com", path).header("x-cybozu-api-token", token);
         assert_eq!(req.run(&e), Err(BlockReason::BadPath), "{path}");
     }
@@ -625,4 +621,90 @@ fn form_bodies_are_not_urls() {
         .method("POST")
         .form("note=a#b&k=sk-ant-%41AAAAAAAAAAAAAAA");
     assert_eq!(req.run(&e), Err(BlockReason::PlaceholderToUnboundHost));
+}
+
+/// A path with an encoded `/` is decided on both readings (kept in the segment, and as a
+/// separator); the stricter outcome wins, and injection needs both to fit.
+#[test]
+fn encoded_slashes_are_decided_both_ways() {
+    let text = r#"
+api_version = "v1"
+[secret_sources.env]
+type = "env"
+[secrets.k]
+source = "env"
+ref = "KANATA_K"
+[rulesets.r]
+[[rulesets.r.rules]]
+hosts = ["deny.example"]
+paths = ["/admin/**"]
+action = "deny"
+[[rulesets.r.rules]]
+hosts = ["deny.example", "npm.example", "inject.example"]
+action = "allow"
+[[rulesets.r.rules]]
+hosts = ["only.example"]
+paths = ["/public/*", "/api/projects/**/issues"]
+action = "allow"
+[rulesets.r.slots.k]
+placeholder = "k-{id}"
+[[rulesets.r.inject]]
+slot = "k"
+hosts = ["inject.example"]
+paths = ["/set/*"]
+header = "x-key"
+[profiles.p]
+rulesets = ["r"]
+secrets = { "r.k" = "k" }
+[[clients]]
+name = "c"
+source = "10.0.0.0/24"
+profile = "p"
+"#;
+    let settings = Settings {
+        dns_mode: DnsMode::FakeIp,
+        interception: true,
+        env_refs: vec!["KANATA_".into()],
+        ..Default::default()
+    };
+    let (snap, report) = compile(&Config::from_toml(text).unwrap(), &settings);
+    assert!(report.is_ok(), "{:#?}", report.errors);
+    let e = Effective::clone(&snap.unwrap().client("c").unwrap().effective);
+    let run = |host: &str, path: &str| Req::https(host, path).run(&e).map(|_| ());
+    // A deny in either reading applies.
+    assert_eq!(
+        run("deny.example", "/admin%2Fsecret"),
+        Err(BlockReason::PathDenied)
+    );
+    // Both readings allowed.
+    assert_eq!(run("npm.example", "/@scope%2Fname"), Ok(()));
+    assert_eq!(
+        run("only.example", "/api/projects/group%2Fproject/issues"),
+        Ok(())
+    );
+    // Allowed when kept in the segment, but not as a separator.
+    assert_eq!(
+        run("only.example", "/public/a%2Fb"),
+        Err(BlockReason::NotAllowed)
+    );
+    assert_eq!(run("only.example", "/public/a"), Ok(()));
+    // Dot segments in the separator reading.
+    assert_eq!(
+        run("only.example", "/public/..%2Fadmin"),
+        Err(BlockReason::BadPath)
+    );
+    // Injection only when both readings fit the inject rule (the host is allowed anyway here).
+    let placeholders = [Placeholder {
+        slot: "r.k".into(),
+        value: "k-AAAAAAAAAAAAAAAA".into(),
+    }];
+    let plan = |path: &str| {
+        let req = Req::https("inject.example", path).header("x-key", "k-AAAAAAAAAAAAAAAA");
+        let head = req.head();
+        let verdict = e.check(&head).unwrap();
+        e.plan(&head, &verdict, req.body(), &placeholders)
+            .map(|p| p.items.len())
+    };
+    assert_eq!(plan("/set/a"), Ok(1));
+    assert_eq!(plan("/set/a%2Fb"), Ok(0));
 }

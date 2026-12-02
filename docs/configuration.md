@@ -164,7 +164,7 @@ header = "authorization"                 # "Bearer <placeholder>" works: the pla
 | `name` | Optional; the id is `<ruleset>/rules/<name or index>` |
 | `hosts` | Required. `example.com` or `*.example.com` (subdomains only, never the apex) |
 | `ports` | Default 80 and 443 |
-| `methods`, `paths` | Optional. Paths are globs: `*` within a segment, `**` for any segments; matched after percent-decoding and collapsing `//`, case-insensitively. The path is forwarded as sent, so paths that upstreams may read differently are refused with `bad-path`: `.` or `..` segments, an encoded `/`, and `\`, `;` or control characters (also percent-encoded) |
+| `methods`, `paths` | Optional. Paths are globs: `*` within a segment, `**` for any segments; matched after percent-decoding and collapsing `//`, case-insensitively. The path is forwarded as sent, so paths that upstreams may read differently are refused with `bad-path`: `.` or `..` segments, and `\`, `;` or control characters (also percent-encoded). A path with an encoded `/` (`%2F`) is matched both with it inside its segment and as a separator: a deny in either applies, an allow must hold in both, and inject rules apply only when both fit. Write such paths with `*` or `**`, for example `/api/v4/projects/**/issues` for `/api/v4/projects/group%2Fproject/issues` |
 | `action` | `allow`, `deny`, `passthrough` (relay TLS without decrypting), `tunnel` (relay any TCP by name; needs `fake-ip`) |
 | `allow_private` | Allow private addresses (and ranges in `private.allow`) |
 | `on_unscannable` | `allow` (default) or `block`: bodies that cannot be inspected (compressed or too large) from clients holding placeholders |

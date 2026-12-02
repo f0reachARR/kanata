@@ -347,7 +347,7 @@ impl Effective {
         {
             return Err(Blocked::new(BlockReason::DnsHostMismatch));
         }
-        let Some(path) = path::normalize(head.path_and_query) else {
+        let Some(readings) = path::readings(head.path_and_query) else {
             return Err(Blocked::new(BlockReason::BadPath));
         };
         let method = head.method.to_ascii_uppercase();
@@ -360,16 +360,37 @@ impl Effective {
         {
             return Err(Blocked::by(BlockReason::NotAllowed, &inject.id));
         }
-        let decided = match self
-            .rules
-            .iter()
-            .find(|r| r.matches(&host, head.port, &method, &path))
-        {
-            None => Err(Blocked::new(BlockReason::NotAllowed)),
-            Some(r) if r.action == Action::Deny => Err(Blocked::by(BlockReason::PathDenied, &r.id)),
-            // A tunnel on this port would have been relayed before reaching HTTP.
-            Some(r) => Ok(r),
-        };
+        // Each reading of the path is decided on its own; the stricter outcome wins: a deny in
+        // any reading, then no allow in some reading.
+        let mut decided: Result<&CompiledRule, Blocked> =
+            Err(Blocked::new(BlockReason::NotAllowed));
+        for (i, path) in readings.iter().enumerate() {
+            let this = match self
+                .rules
+                .iter()
+                .find(|r| r.matches(&host, head.port, &method, path))
+            {
+                None => Err(Blocked::new(BlockReason::NotAllowed)),
+                Some(r) if r.action == Action::Deny => {
+                    Err(Blocked::by(BlockReason::PathDenied, &r.id))
+                }
+                // A tunnel on this port would have been relayed before reaching HTTP.
+                Some(r) => Ok(r),
+            };
+            decided = match (i, decided, this) {
+                (0, _, this) => this,
+                (_, Err(d), _) if d.reason == BlockReason::PathDenied => Err(d),
+                (_, _, Err(t)) if t.reason == BlockReason::PathDenied => Err(t),
+                (_, Err(d), _) => Err(d),
+                (_, Ok(_), Err(t)) => Err(t),
+                // Allowed either way: the rule that blocks unscannable bodies, if one does.
+                (_, Ok(a), Ok(b)) => Ok(if b.on_unscannable == OnUnscannable::Block {
+                    b
+                } else {
+                    a
+                }),
+            };
+        }
         match (decided, self.mode) {
             (Ok(rule), _) => Ok(Verdict {
                 rule: Some(rule),
@@ -401,7 +422,7 @@ impl Effective {
         placeholders: &[Placeholder],
     ) -> Result<Plan, Blocked> {
         let host = normalize_host(head.host);
-        let path = path::normalize(head.path_and_query).unwrap_or_default();
+        let readings = path::readings(head.path_and_query).unwrap_or_default();
         let method = head.method.to_ascii_uppercase();
         let query = path::query_pairs(head.path_and_query);
         let encoded = header(head.headers, "content-encoding").is_some();
@@ -486,7 +507,12 @@ impl Effective {
         let mut set_headers: Vec<&str> = Vec::new();
         let mut claimed_params: Vec<(u8, &str)> = Vec::new();
         for (inject_index, inject) in self.injects.iter().enumerate() {
-            if !inject.matches(&host, head.port, head.tls, &method, &path, query.as_deref()) {
+            // Injected only when every reading of the path fits the rule.
+            if readings.is_empty()
+                || !readings.iter().all(|path| {
+                    inject.matches(&host, head.port, head.tls, &method, path, query.as_deref())
+                })
+            {
                 continue;
             }
             let Some(slot) = self.slots.iter().find(|s| s.key == inject.slot) else {

@@ -8,29 +8,63 @@
 //! The path is forwarded as the client sent it, and servers disagree on what a path means: some
 //! resolve `.` and `..` and some do not, some decode `%2F` into a separator, some drop `;params`
 //! from segments, some treat `\` as `/`. A rule must hold whichever way the upstream reads the path,
-//! so paths with `.` or `..` segments, an encoded `/`, `\`, `;` or control characters (raw or
-//! percent-encoded) are refused as `bad-path`.
+//! so paths with `.` or `..` segments, `\`, `;` or control characters (raw or percent-encoded) are
+//! refused as `bad-path`. A path with an encoded `/` has two readings ([`readings`]): `%2F` kept
+//! inside its segment (as `%2f`), and `%2F` as a separator. Rules are applied to both, and the
+//! stricter outcome wins.
 
-/// Normalizes a path (which may include a query) into lower-cased segments. Returns `None` when
-/// percent-encoding is broken or the path is ambiguous (`.` or `..` segments, an encoded `/`, `\`,
-/// `;` or control characters).
-pub fn normalize(path_and_query: &str) -> Option<Vec<String>> {
+/// The readings of a path (which may include a query), as lower-cased segments: one, or two when
+/// it contains an encoded `/` (first with `%2F` kept inside the segment as `%2f`, then with it as a
+/// separator). Returns `None` when percent-encoding is broken or the path is ambiguous in either
+/// reading (`.` or `..` segments, `\`, `;` or control characters).
+pub fn readings(path_and_query: &str) -> Option<Vec<Vec<String>>> {
     let path = path_and_query.split(['?', '#']).next().unwrap_or_default();
-    let mut out: Vec<String> = Vec::new();
+    let mut kept: Vec<String> = Vec::new();
+    let mut split: Vec<String> = Vec::new();
+    let mut encoded_slash = false;
     for raw in path.split('/') {
-        let decoded = percent_decode(raw)?;
-        if decoded.contains(['\\', ';', '/'])
-            || decoded.chars().any(char::is_control)
-            || decoded == "."
-            || decoded == ".."
-        {
+        // The parts between encoded slashes.
+        let mut parts = Vec::new();
+        let mut rest = raw;
+        while let Some(at) = rest.to_ascii_lowercase().find("%2f") {
+            parts.push(&rest[..at]);
+            rest = &rest[at + 3..];
+            encoded_slash = true;
+        }
+        parts.push(rest);
+        let mut decoded = Vec::with_capacity(parts.len());
+        for part in parts {
+            let d = percent_decode(part)?.to_ascii_lowercase();
+            if d.contains(['\\', ';', '/']) || d.chars().any(char::is_control) {
+                return None;
+            }
+            decoded.push(d);
+        }
+        let whole = decoded.join("%2f");
+        if whole == "." || whole == ".." {
             return None;
         }
-        if !decoded.is_empty() {
-            out.push(decoded.to_ascii_lowercase());
+        if !whole.is_empty() {
+            kept.push(whole);
+        }
+        for d in decoded {
+            match d.as_str() {
+                "" => {}
+                "." | ".." => return None,
+                _ => split.push(d),
+            }
         }
     }
-    Some(out)
+    Some(if encoded_slash {
+        vec![kept, split]
+    } else {
+        vec![kept]
+    })
+}
+
+/// The path as segments with `%2F` as a separator (the last of [`readings`]).
+pub fn normalize(path_and_query: &str) -> Option<Vec<String>> {
+    readings(path_and_query)?.pop()
 }
 
 /// Splits a path glob into lower-cased segments.
@@ -243,8 +277,8 @@ mod tests {
             "/a/.",
             "/a/%2e%2E/b",
             "/a/.%2e/b",
-            "/a%2Fb",
             "/x/..%2fadmin/y",
+            "/x/a%2f..%2fadmin",
             "/x/..;/admin",
             "/admin;a=b/x",
             "/x\\..\\admin",
@@ -256,6 +290,16 @@ mod tests {
             assert!(normalize(p).is_none(), "{p}");
         }
         assert!(normalize("/../etc").is_none());
+        // An encoded slash gives two readings.
+        assert_eq!(readings("/a/b").unwrap(), [["a", "b"]]);
+        assert_eq!(
+            readings("/@Scope%2Fname/x").unwrap(),
+            [vec!["@scope%2fname", "x"], vec!["@scope", "name", "x"]]
+        );
+        assert_eq!(
+            readings("/a%2F%2Fb").unwrap(),
+            [vec!["a%2f%2fb"], vec!["a", "b"]]
+        );
         assert!(normalize("/%zz").is_none());
     }
 
