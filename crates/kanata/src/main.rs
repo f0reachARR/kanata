@@ -137,10 +137,6 @@ enum Command {
         /// Print the routing commands TPROXY needs instead.
         #[arg(long)]
         routes: bool,
-        /// Check that the generated rules (and the TPROXY routes) are loaded, element for element
-        /// (needs nft, unshare and root).
-        #[arg(long)]
-        check: bool,
         /// The policy for the host's other traffic: `drop` only on a host or namespace dedicated
         /// to the proxy (clients' traffic is dropped unless handled either way).
         #[arg(long, value_enum, default_value = "accept")]
@@ -267,18 +263,9 @@ fn main() -> Result<()> {
                 source,
                 interface,
                 routes,
-                check,
                 policy,
                 allow_input,
-            } => nft_rules(
-                &settings,
-                source,
-                interface,
-                routes,
-                check,
-                policy,
-                allow_input,
-            ),
+            } => nft_rules(&settings, source, interface, routes, policy, allow_input),
             Command::Rollback { generation } => cli::post(
                 &client,
                 "/v1/rollback",
@@ -299,7 +286,6 @@ fn nft_rules(
     mut sources: Vec<ipnet::IpNet>,
     interfaces: Vec<String>,
     routes: bool,
-    check: bool,
     policy: kanata::nft::Policy,
     allow_input: Vec<u16>,
 ) -> Result<bool> {
@@ -324,21 +310,8 @@ fn nft_rules(
         policy,
         allow_input,
     })?;
-    if !check {
-        print!("{script}");
-        return Ok(true);
-    }
-    let problems = kanata::nft::check(&script, &settings)?;
-    for p in &problems {
-        eprintln!("problem: {p}");
-    }
-    if problems.is_empty() {
-        eprintln!(
-            "the rules are loaded; also check from a client: curl http://{}/v1/whoami",
-            settings.internal_host
-        );
-    }
-    Ok(problems.is_empty())
+    print!("{script}");
+    Ok(true)
 }
 
 async fn run(path: PathBuf) -> Result<()> {

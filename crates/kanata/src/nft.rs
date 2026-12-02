@@ -1,7 +1,7 @@
 //! Generating the nftables rules that send clients' traffic to the proxy.
 //!
-//! The proxy never applies them itself (it does not run as root); the operator or the caller
-//! does. All TCP from clients goes to the proxy, whatever the port: whether a port is allowed is
+//! The proxy never applies them itself (it does not run as root), and does not check what is
+//! loaded: they are a reference that the operator or the caller adapts and applies. All TCP from clients goes to the proxy, whatever the port: whether a port is allowed is
 //! decided by the proxy's rules, which change at run time. nftables drops what the proxy never
 //! handles: UDP other than DNS (QUIC included), protocols other than TCP and UDP, IPv6 when no
 //! IPv6 range is configured, DNS over TLS, and clients' connections to the proxy host's other
@@ -340,113 +340,6 @@ pub fn routes(settings: &Settings) -> String {
     out
 }
 
-/// Checks that the rules are loaded as generated: the script is valid for `nft`, the loaded
-/// `kanata` table is the same as the script once loaded (rules, set elements and ports), and with
-/// `TPROXY` the routing rule and route exist. The script is loaded into a scratch network
-/// namespace (`unshare -n`) so that both sides are compared in the form `nft` prints. Needs `nft`,
-/// `unshare` and root.
-pub fn check(script: &str, settings: &Settings) -> Result<Vec<String>> {
-    use std::io::Write as _;
-    use std::process::{Command, Stdio};
-    let mut problems = Vec::new();
-    let mut child = Command::new("unshare")
-        .args([
-            "--net",
-            "sh",
-            "-c",
-            "nft -f - && nft list table inet kanata",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| anyhow::anyhow!("run unshare: {e}"))?;
-    child
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(script.as_bytes())?;
-    let out = child.wait_with_output()?;
-    if !out.status.success() {
-        bail!(
-            "cannot load the generated rules into a scratch network namespace: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    let expected = String::from_utf8_lossy(&out.stdout).into_owned();
-    let listed = Command::new("nft")
-        .args(["list", "table", "inet", "kanata"])
-        .output()
-        .map_err(|e| anyhow::anyhow!("run nft: {e}"))?;
-    if !listed.status.success() {
-        problems.push("the table inet kanata is not loaded".into());
-    } else {
-        let loaded = String::from_utf8_lossy(&listed.stdout);
-        problems.extend(table_differences(&expected, &loaded));
-    }
-    if settings.listen.interception == Interception::Tproxy {
-        let mut families = vec!["-4"];
-        if settings.dns.range6.is_some() {
-            families.push("-6");
-        }
-        for family in families {
-            let rule = Command::new("ip")
-                .args([
-                    family,
-                    "rule",
-                    "list",
-                    "fwmark",
-                    &format!("{TPROXY_MARK:#x}"),
-                ])
-                .output()
-                .map_err(|e| anyhow::anyhow!("run ip: {e}"))?;
-            let rule = String::from_utf8_lossy(&rule.stdout);
-            if !rule.contains(&format!("lookup {TPROXY_TABLE}")) {
-                problems.push(format!(
-                    "the {family} routing rule for TPROXY is missing (kanata nft-rules --routes)"
-                ));
-            }
-            let route = Command::new("ip")
-                .args([family, "route", "show", "table", &TPROXY_TABLE.to_string()])
-                .output()
-                .map_err(|e| anyhow::anyhow!("run ip: {e}"))?;
-            let route = String::from_utf8_lossy(&route.stdout);
-            if !route.lines().any(|l| l.starts_with("local default dev lo")) {
-                problems.push(format!(
-                    "the {family} local route for TPROXY is missing (kanata nft-rules --routes)"
-                ));
-            }
-        }
-    }
-    Ok(problems)
-}
-
-/// The lines of a listed table that differ: what is generated but not loaded, and the reverse.
-fn table_differences(expected: &str, loaded: &str) -> Vec<String> {
-    let lines = |t: &str| -> Vec<String> {
-        t.lines()
-            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
-            .filter(|l| !l.is_empty())
-            .collect()
-    };
-    let (expected, loaded) = (lines(expected), lines(loaded));
-    let mut problems = Vec::new();
-    for l in &expected {
-        if !loaded.contains(l) {
-            problems.push(format!("not loaded: {l}"));
-        }
-    }
-    for l in &loaded {
-        if !expected.contains(l) {
-            problems.push(format!("loaded but not generated: {l}"));
-        }
-    }
-    if problems.is_empty() && expected != loaded {
-        problems.push("the loaded rules are in another order than the generated ones".into());
-    }
-    problems
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -536,30 +429,6 @@ listen = ["0.0.0.0:5353"]
         assert!(!chain[after..].contains("nd-router-advert"));
         assert!(script.contains("iifname @client_ifaces meta nfproto ipv6 drop"));
         assert!(routes(&s).is_empty());
-    }
-
-    #[test]
-    fn compares_listed_tables() {
-        let a = "table inet kanata {\n  set clients4 {\n    elements = { 10.0.0.2 }\n  }\n  chain c {\n    tcp dport 80 redirect to :8080\n    drop\n  }\n}\n";
-        assert!(table_differences(a, &a.replace("  ", "\t")).is_empty());
-        let other = a.replace("10.0.0.2", "10.0.0.3");
-        assert_eq!(
-            table_differences(a, &other),
-            [
-                "not loaded: elements = { 10.0.0.2 }",
-                "loaded but not generated: elements = { 10.0.0.3 }"
-            ]
-        );
-        let ports = a.replace(":8080", ":8081");
-        assert_eq!(table_differences(a, &ports).len(), 2);
-        let swapped = a.replace(
-            "tcp dport 80 redirect to :8080\n    drop",
-            "drop\n    tcp dport 80 redirect to :8080",
-        );
-        assert_eq!(
-            table_differences(a, &swapped),
-            ["the loaded rules are in another order than the generated ones"]
-        );
     }
 
     #[test]

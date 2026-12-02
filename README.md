@@ -88,11 +88,11 @@ cargo build --release
 target/release/kanata run --settings examples/kanata.toml
 ```
 
-The proxy runs unprivileged. Send clients' traffic to it with nftables:
+The proxy runs unprivileged. Send clients' traffic to it with nftables, for example with the
+reference rules kanata prints:
 
 ```sh
 kanata nft-rules --settings /etc/kanata/kanata.toml | sudo nft -f -
-sudo kanata nft-rules --settings /etc/kanata/kanata.toml --check
 ```
 
 Clients must trust the proxy's CA (`http://proxy.internal/ca.pem`).
@@ -110,7 +110,7 @@ Clients must trust the proxy's CA (`http://proxy.internal/ca.pem`).
 | `kanata logs [-f]` | Show recent requests (`--client`, `--decision`) |
 | `kanata secrets [refresh NAME]` | Show the state of secrets, or drop a cached value |
 | `kanata placeholders`, `history`, `rollback` | Placeholders, configuration history, rollback |
-| `kanata nft-rules` | Print the nftables rules (`--routes` for TPROXY, `--check`) |
+| `kanata nft-rules` | Print reference nftables rules (`--routes` for TPROXY) |
 | `kanata schema`, `kanata openapi` | Print the JSON Schema of the configuration, the OpenAPI description of the admin API |
 
 ## Documentation

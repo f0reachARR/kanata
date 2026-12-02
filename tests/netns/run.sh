@@ -86,7 +86,6 @@ PID=$!
 for _ in $(seq 50); do [[ -S "$WORK/admin.sock" ]] && break; sleep 0.1; done
 
 "$KANATA" nft-rules -s "$WORK/kanata.toml" --interface kv0 | sudo nft -f -
-sudo "$KANATA" nft-rules -s "$WORK/kanata.toml" --interface kv0 --check
 
 in_ns() { sudo ip netns exec "$NS" "$@"; }
 fail() {

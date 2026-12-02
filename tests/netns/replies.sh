@@ -169,12 +169,6 @@ for match in "--interface kq0" "--source 10.97.0.2/32 --source fd00:97::2/128"; 
         [[ "$match" == --interface* ]] && settings="$WORK/interface-only.toml"
         # shellcheck disable=SC2086
         "$KANATA" nft-rules -s "$settings" $match --policy "$policy" | in_router nft -f -
-        # shellcheck disable=SC2086
-        in_router "$KANATA" nft-rules -s "$settings" $match --policy "$policy" --check \
-            || fail "--check does not find the loaded rules"
-        # shellcheck disable=SC2086
-        in_router "$KANATA" nft-rules -s "$settings" $match --policy "$policy" --check \
-            --source 10.97.0.3/32 2>/dev/null && fail "--check accepts other sources"
         touch "$WORK/go"
         wait "$early" || true
         [[ "$(cat "$WORK/early.out")" == "cut" ]] || fail "early connection: $(cat "$WORK/early.out")"
