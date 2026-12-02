@@ -43,6 +43,9 @@ pub struct FakeIp {
     by_name: Mutex<HashMap<(String, String), IpAddr>>,
     /// Last uses not yet written to the store.
     touched: Mutex<HashMap<(String, IpAddr), i64>>,
+    /// Assignments of one client are made one at a time: concurrent queries at the limit would
+    /// otherwise all pick the same address to reuse.
+    assigning: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Keyed hashing, so that the order of assignments does not tell other clients anything.
     hasher: RandomState,
 }
@@ -103,6 +106,7 @@ impl FakeIp {
             by_addr: Mutex::default(),
             by_name: Mutex::default(),
             touched: Mutex::default(),
+            assigning: Mutex::default(),
             hasher: RandomState::new(),
         }
     }
@@ -153,9 +157,42 @@ impl FakeIp {
             self.touch(client, ip);
             return Ok(ip);
         }
+        let lock = self
+            .assigning
+            .lock()
+            .expect("lock")
+            .entry(client.to_string())
+            .or_default()
+            .clone();
+        let result = {
+            let _turn = lock.lock().await;
+            self.assign_slow(client, name, &stored, range, v6).await
+        };
+        let mut assigning = self.assigning.lock().expect("lock");
+        // Only this call and the map hold it: no other query of the client is waiting.
+        if Arc::strong_count(&lock) == 2 {
+            assigning.remove(client);
+        }
+        result
+    }
+
+    /// [`Self::assign`] once the client's turn has come.
+    async fn assign_slow(
+        &self,
+        client: &str,
+        name: &str,
+        stored: &str,
+        range: IpNet,
+        v6: bool,
+    ) -> anyhow::Result<IpAddr> {
+        let stored = stored.to_string();
         let now = now_unix();
-        // The range may hold fewer addresses than the per-client limit.
-        let limit = (self.max_per_client as u64).min(usable(&range)) as usize;
+        // The range may hold fewer addresses than the per-client limit (0: no limit).
+        let usable = usable(&range);
+        let limit = match self.max_per_client as u64 {
+            0 => usable,
+            n => n.min(usable),
+        } as usize;
         // The store enforces the limit when inserting; when the client is full (possibly because
         // of a concurrent query), its least recently used address is reused and the state is
         // read again if another query took that one first.
@@ -674,9 +711,14 @@ mod tests {
             })
             .collect();
         for t in tasks {
-            let _ = t.await.unwrap();
+            t.await.unwrap().unwrap();
         }
         let held = store.fake_ips("c1").await.unwrap().len();
         assert!(held <= 8, "{held}");
+        // 0 is no limit.
+        let fake = FakeIp::new("198.18.0.0/16".parse().unwrap(), None, 0, store);
+        let a = fake.assign("c2", "a.com", false).await.unwrap();
+        let b = fake.assign("c2", "b.com", false).await.unwrap();
+        assert_ne!(a, b);
     }
 }
