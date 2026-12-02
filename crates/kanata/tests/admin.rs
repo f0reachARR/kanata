@@ -570,6 +570,73 @@ async fn unusable_configuration_stops_open_connections() {
     assert_eq!(get("/ca.pem").await.status, 200);
 }
 
+/// While the stored configuration cannot be used, the admin API reads and changes the stored one,
+/// so that it can be repaired resource by resource or rolled back, and nothing else is lost.
+#[tokio::test]
+async fn repairs_an_unusable_stored_configuration() {
+    let env = start("managed").await;
+    let admin = &env.admin;
+    let app = &env.running.app;
+    let current = app.store.current().await.unwrap().unwrap();
+    let good = current.generation;
+    let broken = current
+        .config
+        .replace("\"profile\":\"p\"", "\"profile\":\"missing\"");
+    let g = app
+        .store
+        .commit(
+            good,
+            kanata_store::NewCommit {
+                config: broken,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        if !app.config_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(!app.config_ok());
+    // The stored configuration, with its generation.
+    let reply = admin.get("/v1/config").await.unwrap();
+    assert_eq!(
+        reply.body["clients"][0]["profile"], "missing",
+        "{}",
+        reply.body
+    );
+    assert_eq!(reply.etag.as_deref(), Some(g.to_string().as_str()));
+    // A dry-run rollback is based on the stored generation, not the stale one in use.
+    let reply = admin
+        .request(
+            "POST",
+            "/v1/rollback?dry_run=true",
+            &[],
+            Some(json!({ "generation": good })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    // Adding the missing profile repairs it and keeps everything else.
+    let reply = admin
+        .request(
+            "PUT",
+            "/v1/profiles/missing",
+            &[],
+            Some(json!({ "rulesets": ["guard"] })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert!(app.config_ok());
+    let config = app.snapshot().config.clone();
+    assert_eq!(config.clients.len(), 1);
+    assert!(config.rulesets.contains_key("guard"));
+    assert!(config.profiles.contains_key("p"));
+}
+
 /// A connection opened while the configuration is unusable is not refused for good once it is
 /// usable again: it is closed, so that the client reconnects and is decided afresh.
 #[tokio::test]

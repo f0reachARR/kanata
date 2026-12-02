@@ -23,6 +23,12 @@ Every response about the configuration carries `ETag: "<generation>"`. Changes a
 against the configuration the proxy currently has. The generation is assigned by the store and
 also appears in logs and metrics.
 
+When the stored configuration cannot be used (it no longer validates with the settings, for
+example), the proxy refuses clients (`store-unavailable`) and the API reads and changes the
+stored configuration, not the last one that was in effect: `GET` returns it with its generation, and a change to one resource, a
+whole replacement or a rollback is made against it. If it cannot even be read as a
+configuration, only a whole replacement or a rollback works (409 otherwise).
+
 Every change is validated first; nothing changes when validation fails (422 with `errors` and
 `warnings`). `?dry_run=true` returns the result of validation and the affected clients without
 applying. In `static` mode changes are refused with 409 (dry runs still work).

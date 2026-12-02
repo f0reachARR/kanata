@@ -51,7 +51,7 @@ fn change_responses() -> Value {
             "headers": { "ETag": { "$ref": "#/components/headers/ETag" } },
             "content": { "application/json": { "schema": schema_ref("CommitResult") } },
         },
-        "409": error("Static mode: change the configuration file instead."),
+        "409": error("Static mode: change the configuration file instead; or, for one resource, the stored configuration cannot be read."),
         "412": error("If-Match does not match the current generation."),
         "422": ok("Validation found errors; nothing changed.", schema_ref("Report")),
         "503": error("The store is not available."),
@@ -114,11 +114,14 @@ pub fn document() -> Value {
         json!({
             "get": {
                 "summary": "The whole configuration",
-                "responses": { "200": {
-                    "description": "The configuration in effect.",
-                    "headers": { "ETag": { "$ref": "#/components/headers/ETag" } },
-                    "content": { "application/json": { "schema": schema_ref("Config") } },
-                }},
+                "responses": {
+                    "200": {
+                        "description": "The configuration in effect; while it cannot be used, the stored one.",
+                        "headers": { "ETag": { "$ref": "#/components/headers/ETag" } },
+                        "content": { "application/json": { "schema": schema_ref("Config") } },
+                    },
+                    "409": error("The stored configuration cannot be read; replace it or roll back."),
+                },
             },
             "put": {
                 "summary": "Replace the whole configuration",

@@ -20,7 +20,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use kanata_policy::compile::{affected_clients, canonical_ip, diff_warnings};
+use kanata_policy::compile::{canonical_ip, diff_warnings};
 use kanata_policy::eval::{Body as BodyView, Connection, Head, Placeholder};
 use kanata_policy::{ClientMatch, Config, compile};
 use kanata_store::PlaceholderKey;
@@ -361,9 +361,29 @@ async fn capabilities(State(app): State<Arc<App>>) -> Json<Value> {
     }))
 }
 
+/// The configuration to read and change: the one in use, or the store's while that is not usable.
+async fn base_config(app: &App) -> Result<(u64, Arc<Config>), Response> {
+    let base = app
+        .base()
+        .await
+        .map_err(|e| error(StatusCode::SERVICE_UNAVAILABLE, e))?;
+    match base.config {
+        Some(c) => Ok((base.generation, c)),
+        None => Err(with_etag(
+            error(
+                StatusCode::CONFLICT,
+                "the stored configuration cannot be read; replace it with PUT /v1/config or a rollback",
+            ),
+            base.generation,
+        )),
+    }
+}
+
 async fn get_config(State(app): State<Arc<App>>) -> Response {
-    let snapshot = app.snapshot();
-    with_etag(Json(&*snapshot.config).into_response(), snapshot.generation)
+    match base_config(&app).await {
+        Ok((generation, config)) => with_etag(Json(&*config).into_response(), generation),
+        Err(r) => r,
+    }
 }
 
 /// Applies a whole configuration (or validates it with `dry_run`).
@@ -381,8 +401,7 @@ async fn change(
             "the proxy runs in static mode: change the configuration file instead",
         );
     }
-    // Without If-Match, the change is made against the configuration it was computed from.
-    let expected = expected.or(Some(app.generation()));
+    // Without If-Match, App::commit uses the generation of the configuration it compares with.
     match app.commit(config, expected, actor, what, dry_run).await {
         Ok(result) => {
             let generation = result.generation;
@@ -511,8 +530,11 @@ async fn list_resources(State(app): State<Arc<App>>, UrlPath(kind): UrlPath<Stri
     if let Err(r) = kind_ok(&kind) {
         return r;
     }
-    let snapshot = app.snapshot();
-    let value = serde_json::to_value(&*snapshot.config).unwrap_or_default();
+    let (generation, config) = match base_config(&app).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let value = serde_json::to_value(&*config).unwrap_or_default();
     let empty = if kind == "clients" {
         json!([])
     } else {
@@ -520,7 +542,7 @@ async fn list_resources(State(app): State<Arc<App>>, UrlPath(kind): UrlPath<Stri
     };
     with_etag(
         Json(value.get(&kind).cloned().unwrap_or(empty)).into_response(),
-        snapshot.generation,
+        generation,
     )
 }
 
@@ -531,9 +553,12 @@ async fn get_resource(
     if let Err(r) = kind_ok(&kind) {
         return r;
     }
-    let snapshot = app.snapshot();
-    match resource(&snapshot.config, &kind, &name) {
-        Some(v) => with_etag(Json(v).into_response(), snapshot.generation),
+    let (generation, config) = match base_config(&app).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    match resource(&config, &kind, &name) {
+        Some(v) => with_etag(Json(v).into_response(), generation),
         None => error(StatusCode::NOT_FOUND, format!("no {kind} named {name:?}")),
     }
 }
@@ -559,12 +584,15 @@ async fn put_resource(
             "the name in the body differs from the path",
         );
     }
-    let snapshot = app.snapshot();
-    let config = match with_resource(&snapshot.config, &kind, &name, Some(value)) {
+    let (generation, current) = match base_config(&app).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let config = match with_resource(&current, &kind, &name, Some(value)) {
         Ok(c) => c,
         Err(e) => return invalid(e),
     };
-    let expected = expected.or(Some(snapshot.generation));
+    let expected = expected.or(Some(generation));
     change(
         &app,
         config,
@@ -590,15 +618,18 @@ async fn delete_resource(
         Ok(e) => e,
         Err(r) => return r,
     };
-    let snapshot = app.snapshot();
-    if resource(&snapshot.config, &kind, &name).is_none() {
+    let (generation, current) = match base_config(&app).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    if resource(&current, &kind, &name).is_none() {
         return error(StatusCode::NOT_FOUND, format!("no {kind} named {name:?}"));
     }
-    let config = match with_resource(&snapshot.config, &kind, &name, None) {
+    let config = match with_resource(&current, &kind, &name, None) {
         Ok(c) => c,
         Err(e) => return invalid(e),
     };
-    let expected = expected.or(Some(snapshot.generation));
+    let expected = expected.or(Some(generation));
     change(
         &app,
         config,
@@ -626,7 +657,12 @@ pub struct ValidateInput {
 }
 
 async fn validate(State(app): State<Arc<App>>, Json(input): Json<ValidateInput>) -> Response {
-    let current = app.snapshot();
+    let base = match app.base().await {
+        Ok(b) => b,
+        Err(e) => return error(StatusCode::SERVICE_UNAVAILABLE, e),
+    };
+    let empty = Config::default();
+    let current = base.config.as_deref().unwrap_or(&empty);
     let config = match (input.config, input.kind, input.name) {
         (Some(config), None, None) => match serde_json::from_value::<Config>(config) {
             Ok(c) => c,
@@ -636,7 +672,13 @@ async fn validate(State(app): State<Arc<App>>, Json(input): Json<ValidateInput>)
             if let Err(r) = kind_ok(&kind) {
                 return r;
             }
-            match with_resource(&current.config, &kind, &name, input.resource) {
+            if base.config.is_none() {
+                return error(
+                    StatusCode::CONFLICT,
+                    "the stored configuration cannot be read; validate a whole configuration",
+                );
+            }
+            match with_resource(current, &kind, &name, input.resource) {
                 Ok(c) => c,
                 Err(e) => return invalid(e),
             }
@@ -649,10 +691,8 @@ async fn validate(State(app): State<Arc<App>>, Json(input): Json<ValidateInput>)
         }
     };
     let (snapshot, mut report) = compile(&config, &app.policy_settings);
-    diff_warnings(&current.config, &config, &mut report);
-    let affected = snapshot
-        .map(|s| affected_clients(&current, &s))
-        .unwrap_or_default();
+    diff_warnings(current, &config, &mut report);
+    let affected = snapshot.map(|s| base.affected(&s)).unwrap_or_default();
     let status = if report.is_ok() {
         StatusCode::OK
     } else {

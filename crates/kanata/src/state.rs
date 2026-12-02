@@ -83,6 +83,36 @@ pub enum CommitError {
     Store(String),
 }
 
+/// The configuration changes are made against, and the generation it has.
+pub struct Base {
+    pub generation: u64,
+    /// `None` when the stored configuration cannot even be read as a configuration.
+    pub config: Option<Arc<Config>>,
+    /// The compiled form, when it is the one in use.
+    pub snapshot: Option<Arc<Snapshot>>,
+}
+
+impl Base {
+    /// Clients whose configuration differs in `new`.
+    pub fn affected(&self, new: &Snapshot) -> Vec<String> {
+        match (&self.snapshot, &self.config) {
+            (Some(s), _) => affected_clients(s, new),
+            // The stored configuration is not in use: every client of either may change.
+            (None, config) => {
+                let mut all: Vec<String> = config
+                    .iter()
+                    .flat_map(|c| c.clients.iter())
+                    .chain(&new.config.clients)
+                    .map(|c| c.name.clone())
+                    .collect();
+                all.sort();
+                all.dedup();
+                all
+            }
+        }
+    }
+}
+
 /// The result of a (possibly dry-run) change.
 #[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 pub struct CommitResult {
@@ -413,18 +443,19 @@ impl App {
         change: &str,
         dry_run: bool,
     ) -> Result<CommitResult, CommitError> {
-        let current = self.snapshot();
+        let current = self.base().await.map_err(CommitError::Store)?;
+        let empty = Config::default();
+        let old = current.config.as_deref().unwrap_or(&empty);
         let (snapshot, mut report) = compile(&config, &self.policy_settings);
-        diff_warnings(&current.config, &config, &mut report);
+        diff_warnings(old, &config, &mut report);
         let Some(snapshot) = snapshot else {
             return Err(CommitError::Invalid(report));
         };
         // Warn about references that cannot be read now (the change is applied anyway).
         if !dry_run {
-            self.check_sources(&current.config, &config, &mut report)
-                .await;
+            self.check_sources(old, &config, &mut report).await;
         }
-        let affected = affected_clients(&current, &snapshot);
+        let affected = current.affected(&snapshot);
         if dry_run {
             return Ok(CommitResult {
                 generation: current.generation,
@@ -433,15 +464,8 @@ impl App {
                 dry_run: true,
             });
         }
-        let base = match expected {
-            Some(g) => g,
-            None => self
-                .store
-                .current()
-                .await
-                .map_err(|e| CommitError::Store(e.to_string()))?
-                .map_or(0, |c| c.generation),
-        };
+        // Without If-Match, the change is made against the configuration it was computed from.
+        let base = expected.unwrap_or(current.generation);
         let json = serde_json::to_string(&config).map_err(|e| CommitError::Store(e.to_string()))?;
         let generation = self
             .store
@@ -451,7 +475,7 @@ impl App {
                     config: json,
                     actor: actor.to_string(),
                     change: change.to_string(),
-                    purge_clients: purged_clients(&current.config, &config),
+                    purge_clients: purged_clients(old, &config),
                 },
             )
             .await
@@ -471,6 +495,32 @@ impl App {
             affected_clients: affected,
             dry_run: false,
         })
+    }
+
+    /// The configuration changes are made against: the one in use, or, while it is not usable
+    /// (stale, or empty after a restart), the store's, so that it can be repaired.
+    pub async fn base(&self) -> Result<Base, String> {
+        let snapshot = self.snapshot();
+        if self.config_ok() {
+            return Ok(Base {
+                generation: snapshot.generation,
+                config: Some(snapshot.config.clone()),
+                snapshot: Some(snapshot),
+            });
+        }
+        match self.store.current().await {
+            Ok(Some(c)) => Ok(Base {
+                generation: c.generation,
+                config: Config::from_json(c.config.as_bytes()).ok().map(Arc::new),
+                snapshot: None,
+            }),
+            Ok(None) => Ok(Base {
+                generation: 0,
+                config: Some(Arc::new(Config::default())),
+                snapshot: None,
+            }),
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     /// Waits until this process applied `generation` (or a later one).

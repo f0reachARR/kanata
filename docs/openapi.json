@@ -29,7 +29,7 @@
         "summary": "The whole configuration",
         "responses": {
           "200": {
-            "description": "The configuration in effect.",
+            "description": "The configuration in effect; while it cannot be used, the stored one.",
             "headers": {
               "ETag": {
                 "$ref": "#/components/headers/ETag"
@@ -42,6 +42,16 @@
                 }
               }
             }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The stored configuration cannot be read; replace it or roll back."
           }
         }
       },
@@ -88,7 +98,7 @@
                 }
               }
             },
-            "description": "Static mode: change the configuration file instead."
+            "description": "Static mode: change the configuration file instead; or, for one resource, the stored configuration cannot be read."
           },
           "412": {
             "content": {
@@ -300,7 +310,7 @@
                 }
               }
             },
-            "description": "Static mode: change the configuration file instead."
+            "description": "Static mode: change the configuration file instead; or, for one resource, the stored configuration cannot be read."
           },
           "412": {
             "content": {
@@ -368,7 +378,7 @@
                 }
               }
             },
-            "description": "Static mode: change the configuration file instead."
+            "description": "Static mode: change the configuration file instead; or, for one resource, the stored configuration cannot be read."
           },
           "412": {
             "content": {
@@ -828,7 +838,7 @@
                 }
               }
             },
-            "description": "Static mode: change the configuration file instead."
+            "description": "Static mode: change the configuration file instead; or, for one resource, the stored configuration cannot be read."
           },
           "412": {
             "content": {
