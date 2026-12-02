@@ -457,6 +457,15 @@ impl App {
         dry_run: bool,
     ) -> Result<CommitResult, CommitError> {
         let current = self.base().await.map_err(CommitError::Store)?;
+        // A dry run answers as the change would: a stale If-Match fails here too.
+        if dry_run
+            && let Some(expected) = expected
+            && expected != current.generation
+        {
+            return Err(CommitError::Conflict {
+                current: current.generation,
+            });
+        }
         let empty = Config::default();
         let old = current.config.as_deref().unwrap_or(&empty);
         let (snapshot, mut report) = compile(&config, &self.policy_settings);

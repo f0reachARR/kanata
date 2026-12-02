@@ -128,6 +128,17 @@ async fn changes_resources_with_versions() {
         .await
         .unwrap();
     assert_eq!(reply.status, 412);
+    // Also in a dry run, which answers as the change would.
+    let reply = admin
+        .request(
+            "PUT",
+            "/v1/rulesets/guard?dry_run=true",
+            &stale,
+            Some(deny.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.status, 412);
 
     // Applying switches the next request to the new rules.
     let current = [("if-match", format!("\"{generation}\""))];

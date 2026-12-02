@@ -37,7 +37,7 @@ far as the old clients can still be read from the stored text.
 
 Every change is validated first; nothing changes when validation fails (422 with `errors` and
 `warnings`). `?dry_run=true` returns the result of validation and the affected clients without
-applying. In `static` mode changes are refused with 409 (dry runs still work).
+applying; a stale `If-Match` fails with 412 as it would without it. In `static` mode changes are refused with 409 (dry runs still work).
 
 ## Configuration
 
