@@ -27,6 +27,9 @@ pub enum Error {
     /// A different value is already registered for the key.
     #[error("a different value is already registered")]
     Exists,
+    /// The client holds as many addresses of the family as allowed.
+    #[error("the client has no address left")]
+    Full,
     #[error("store error: {0}")]
     Backend(String),
 }
@@ -136,12 +139,15 @@ pub trait Store: Send + Sync + 'static {
     async fn clients_with_state(&self) -> Result<Vec<String>>;
 
     /// Returns the address for `(client, name)`, assigning `candidate` if there is none. Fails
-    /// with [`Error::Duplicate`] when `candidate` is used by another name of the client.
+    /// with [`Error::Duplicate`] when `candidate` is used by another name of the client, and with
+    /// [`Error::Full`] when the client already has `limit` addresses of `candidate`'s family (the
+    /// count and the insert are one transaction).
     async fn fake_ip_get_or_assign(
         &self,
         client: &str,
         name: &str,
         candidate: IpAddr,
+        limit: usize,
         now: i64,
     ) -> Result<IpAddr>;
 

@@ -411,6 +411,7 @@ impl Store for SqliteStore {
         client: &str,
         name: &str,
         candidate: IpAddr,
+        limit: usize,
         now: i64,
     ) -> Result<IpAddr> {
         let (client, name) = (client.to_string(), name.to_string());
@@ -428,6 +429,17 @@ impl Store for SqliteStore {
                 .map_err(backend)?;
             if let Some(addr) = existing {
                 return addr.parse().map_err(backend);
+            }
+            // Addresses are stored as text: IPv6 ones contain ':'.
+            let held: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM fake_ips WHERE client = ?1 AND (instr(addr, ':') > 0) = ?2",
+                    params![client, candidate.is_ipv6()],
+                    |r| r.get(0),
+                )
+                .map_err(backend)?;
+            if usize::try_from(held).unwrap_or(usize::MAX) >= limit {
+                return Err(Error::Full);
             }
             match tx.execute(
                 "INSERT INTO fake_ips (client, name, addr, last_used) VALUES (?1, ?2, ?3, ?4)",
@@ -671,14 +683,14 @@ mod tests {
         let b: IpAddr = "198.18.0.2".parse().unwrap();
         assert_eq!(
             store
-                .fake_ip_get_or_assign("c1", "x.com", a, 1)
+                .fake_ip_get_or_assign("c1", "x.com", a, 10, 1)
                 .await
                 .unwrap(),
             a
         );
         assert_eq!(
             store
-                .fake_ip_get_or_assign("c1", "x.com", b, 1)
+                .fake_ip_get_or_assign("c1", "x.com", b, 10, 1)
                 .await
                 .unwrap(),
             a
@@ -686,15 +698,28 @@ mod tests {
         // The same address means another name for another client.
         assert_eq!(
             store
-                .fake_ip_get_or_assign("c2", "y.com", a, 1)
+                .fake_ip_get_or_assign("c2", "y.com", a, 10, 1)
                 .await
                 .unwrap(),
             a
         );
         assert!(matches!(
-            store.fake_ip_get_or_assign("c1", "z.com", a, 1).await,
+            store.fake_ip_get_or_assign("c1", "z.com", a, 10, 1).await,
             Err(Error::Duplicate)
         ));
+        // The limit counts the client's addresses of the candidate's family.
+        assert!(matches!(
+            store.fake_ip_get_or_assign("c1", "z.com", b, 1, 1).await,
+            Err(Error::Full)
+        ));
+        let v6: IpAddr = "fd00:198::1".parse().unwrap();
+        assert_eq!(
+            store
+                .fake_ip_get_or_assign("c1", "z.com#6", v6, 1, 1)
+                .await
+                .unwrap(),
+            v6
+        );
         assert_eq!(
             store.fake_ip_lookup("c2", a).await.unwrap().as_deref(),
             Some("y.com")
@@ -716,7 +741,8 @@ mod tests {
             Some("z.com")
         );
         store.fake_ip_touch(&[("c1".into(), a, 10)]).await.unwrap();
-        assert_eq!(store.fake_ips("c1").await.unwrap()[0].last_used, 10);
+        let held = store.fake_ips("c1").await.unwrap();
+        assert_eq!(held.iter().find(|f| f.addr == a).unwrap().last_used, 10);
         assert_eq!(store.clients_with_state().await.unwrap(), ["c1", "c2"]);
         store.purge_client("c1").await.unwrap();
         assert_eq!(store.clients_with_state().await.unwrap(), ["c2"]);

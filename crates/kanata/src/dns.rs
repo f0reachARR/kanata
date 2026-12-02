@@ -47,6 +47,15 @@ pub struct FakeIp {
     hasher: RandomState,
 }
 
+/// The outcome of trying to assign an address.
+enum Assigned {
+    Ip(IpAddr),
+    /// The candidate is taken (or, for a search, no candidate was free).
+    NoFreeAddress,
+    /// The client holds as many addresses as allowed.
+    Full,
+}
+
 /// The `n`-th usable address of a range (skipping the first and the last).
 fn nth_address(range: &IpNet, n: u64) -> IpAddr {
     match range {
@@ -145,47 +154,79 @@ impl FakeIp {
             return Ok(ip);
         }
         let now = now_unix();
-        let existing = self.store.fake_ips(client).await?;
-        if let Some(ip) = existing.iter().find(|f| f.name == stored).map(|f| f.addr) {
-            self.remember(client, &stored, ip);
-            return Ok(ip);
-        }
-        let family: Vec<&kanata_store::FakeIp> =
-            existing.iter().filter(|f| f.addr.is_ipv6() == v6).collect();
         // The range may hold fewer addresses than the per-client limit.
         let limit = (self.max_per_client as u64).min(usable(&range)) as usize;
-        if family.len() >= limit
-            && let Some(ip) = self.reclaim(client, &family, &stored, now).await?
-        {
-            return Ok(ip);
-        }
-        for attempt in 0..64u64 {
-            let n = self.hasher.hash_one((client, &stored, attempt));
+        // The store enforces the limit when inserting; when the client is full (possibly because
+        // of a concurrent query), its least recently used address is reused and the state is
+        // read again if another query took that one first.
+        for _ in 0..8 {
+            let existing = self.store.fake_ips(client).await?;
+            if let Some(ip) = existing.iter().find(|f| f.name == stored).map(|f| f.addr) {
+                self.remember(client, &stored, ip);
+                return Ok(ip);
+            }
+            let family: Vec<&kanata_store::FakeIp> =
+                existing.iter().filter(|f| f.addr.is_ipv6() == v6).collect();
+            if family.len() >= limit {
+                if let Some(ip) = self.reclaim(client, &family, &stored, now).await? {
+                    return Ok(ip);
+                }
+                continue;
+            }
             match self
-                .try_assign(client, &stored, nth_address(&range, n), now)
+                .assign_free(client, &stored, &range, &family, limit, now)
                 .await?
             {
-                Some(ip) => return Ok(ip),
-                None => continue,
-            }
-        }
-        // A small range that is nearly full: look for a free address in order.
-        if usable(&range) <= 65_536 {
-            let used: std::collections::HashSet<IpAddr> = family.iter().map(|f| f.addr).collect();
-            for n in 0..usable(&range) {
-                let candidate = nth_address(&range, n);
-                if !used.contains(&candidate)
-                    && let Some(ip) = self.try_assign(client, &stored, candidate, now).await?
-                {
-                    return Ok(ip);
+                Assigned::Ip(ip) => return Ok(ip),
+                Assigned::Full => continue,
+                Assigned::NoFreeAddress => {
+                    if let Some(ip) = self.reclaim(client, &family, &stored, now).await? {
+                        return Ok(ip);
+                    }
                 }
             }
         }
-        // Full: reuse the least recently used address.
-        match self.reclaim(client, &family, &stored, now).await? {
-            Some(ip) => Ok(ip),
-            None => anyhow::bail!("no free address for {name}"),
+        anyhow::bail!("no free address for {name}")
+    }
+
+    /// Assigns a free address of the range.
+    async fn assign_free(
+        &self,
+        client: &str,
+        stored: &str,
+        range: &IpNet,
+        family: &[&kanata_store::FakeIp],
+        limit: usize,
+        now: i64,
+    ) -> anyhow::Result<Assigned> {
+        for attempt in 0..64u64 {
+            let n = self.hasher.hash_one((client, stored, attempt));
+            match self
+                .try_assign(client, stored, nth_address(range, n), limit, now)
+                .await?
+            {
+                Assigned::NoFreeAddress => continue,
+                done => return Ok(done),
+            }
         }
+        // A small range that is nearly full: look for a free address in order.
+        if usable(range) <= 65_536 {
+            let used: std::collections::HashSet<IpAddr> = family.iter().map(|f| f.addr).collect();
+            for n in 0..usable(range) {
+                let candidate = nth_address(range, n);
+                if used.contains(&candidate) {
+                    continue;
+                }
+                match self
+                    .try_assign(client, stored, candidate, limit, now)
+                    .await?
+                {
+                    Assigned::NoFreeAddress => continue,
+                    done => return Ok(done),
+                }
+            }
+        }
+        Ok(Assigned::NoFreeAddress)
     }
 
     /// Assigns `candidate` unless the client already uses it for another name.
@@ -194,18 +235,20 @@ impl FakeIp {
         client: &str,
         stored: &str,
         candidate: IpAddr,
+        limit: usize,
         now: i64,
-    ) -> anyhow::Result<Option<IpAddr>> {
+    ) -> anyhow::Result<Assigned> {
         match self
             .store
-            .fake_ip_get_or_assign(client, stored, candidate, now)
+            .fake_ip_get_or_assign(client, stored, candidate, limit, now)
             .await
         {
             Ok(ip) => {
                 self.remember(client, stored, ip);
-                Ok(Some(ip))
+                Ok(Assigned::Ip(ip))
             }
-            Err(kanata_store::Error::Duplicate) => Ok(None),
+            Err(kanata_store::Error::Duplicate) => Ok(Assigned::NoFreeAddress),
+            Err(kanata_store::Error::Full) => Ok(Assigned::Full),
             Err(e) => Err(e.into()),
         }
     }
@@ -606,5 +649,28 @@ mod tests {
         let c = fake.assign("c1", "c.com", false).await.unwrap();
         assert!(c == a || c == b);
         assert_eq!(fake.lookup("c1", c).await.as_deref(), Some("c.com"));
+    }
+
+    /// Concurrent queries do not take the client over the limit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn limit_holds_under_concurrency() {
+        let store: Arc<dyn Store> = Arc::new(kanata_store::SqliteStore::memory().unwrap());
+        let fake = Arc::new(FakeIp::new(
+            "198.18.0.0/16".parse().unwrap(),
+            None,
+            8,
+            store.clone(),
+        ));
+        let tasks: Vec<_> = (0..150)
+            .map(|i| {
+                let fake = fake.clone();
+                tokio::spawn(async move { fake.assign("c1", &format!("n{i}.com"), false).await })
+            })
+            .collect();
+        for t in tasks {
+            let _ = t.await.unwrap();
+        }
+        let held = store.fake_ips("c1").await.unwrap().len();
+        assert!(held <= 8, "{held}");
     }
 }
