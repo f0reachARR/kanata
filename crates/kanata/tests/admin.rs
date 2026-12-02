@@ -218,6 +218,18 @@ async fn validates_evaluates_and_shows_effective_rules() {
         .unwrap();
     assert_eq!(reply.status, 200);
     assert_eq!(reply.body["affected_clients"], json!(["me"]));
+    // A client that is not an object is invalid.
+    for (method, path, body) in [
+        ("PUT", "/v1/clients/me", json!("x")),
+        (
+            "POST",
+            "/v1/validate",
+            json!({ "kind": "clients", "name": "me", "resource": [1] }),
+        ),
+    ] {
+        let reply = admin.request(method, path, &[], Some(body)).await.unwrap();
+        assert_eq!(reply.status, 422, "{path}: {}", reply.body);
+    }
 
     let reply = admin
         .request(

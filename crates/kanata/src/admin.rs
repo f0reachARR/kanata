@@ -500,7 +500,10 @@ fn with_resource(
         let pos = list.iter().position(|c| c["name"] == name);
         match (new, pos) {
             (Some(mut v), pos) => {
-                v["name"] = name.into();
+                let Some(fields) = v.as_object_mut() else {
+                    return Err("a client is a JSON object".into());
+                };
+                fields.insert("name".into(), name.into());
                 match pos {
                     Some(i) => list[i] = v,
                     None => list.push(v),
