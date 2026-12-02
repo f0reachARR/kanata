@@ -1198,7 +1198,8 @@ fn build_effective(
         let mut derived: Vec<CompiledRule> = Vec::new();
         for (index, rule) in rs.inject.iter().enumerate() {
             let slot_key = format!("{rs_name}.{}", rule.slot);
-            let Some(assignment) = secrets.get(&slot_key) else {
+            // An empty list assigns nothing (a client's `[]` removes the profile's assignment).
+            let Some(assignment) = secrets.get(&slot_key).filter(|a| !a.0.is_empty()) else {
                 continue;
             };
             let id = rule_id(rs_name, "inject", rule.name.as_deref(), index);
@@ -1743,6 +1744,41 @@ secrets = { "key.k" = "k" }
             .find(|w| w.code == "derived-rule-widens")
             .unwrap();
         assert_eq!(widens.related_rule.as_deref(), Some("narrow/rules/0"));
+    }
+
+    /// An empty assignment list is no assignment: a client's `[]` removes the profile's.
+    #[test]
+    fn empty_assignments_assign_nothing() {
+        let text = r#"
+api_version = "v1"
+[secret_sources.env]
+type = "env"
+[secrets.k]
+source = "env"
+ref = "KANATA_K"
+[rulesets.key.slots.k]
+placeholder = "k-{id}"
+[[rulesets.key.inject]]
+slot = "k"
+hosts = ["api.example.com"]
+header = "authorization"
+[profiles.p]
+rulesets = ["key"]
+secrets = { "key.k" = "k" }
+[profiles.empty]
+rulesets = ["key"]
+secrets = { "key.k" = [] }
+[[clients]]
+name = "c"
+source = "10.0.0.1"
+profile = "p"
+secrets = { "key.k" = [] }
+"#;
+        let (snapshot, report) = ok(text);
+        assert!(codes(&report.warnings).contains(&"unassigned-slot"));
+        let c = &snapshot.client("c").unwrap().effective;
+        assert!(c.slots.is_empty());
+        assert!(c.rules.iter().all(|r| !r.is_derived()));
     }
 
     /// A derived rule behind an earlier allow still injects; behind a deny it never does.

@@ -244,7 +244,8 @@ mode = "enforce"                               # or "monitor"
 hint = "ask for access to {host} in #infra"    # added to not-allowed responses
 ```
 
-Inject rules whose slot has no secret are disabled, and their placeholders are not issued.
+Inject rules whose slot has no secret (or an empty list) are disabled, and their placeholders
+are not issued.
 `monitor` lets requests the rules would block through (logged as `monitored`) and injects
 nothing; it relaxes only the traffic rules.
 
@@ -256,7 +257,7 @@ name = "ws-12"
 source = "10.250.0.4/30"
 profile = "team-a"
 rulesets = ["ws-12-extra"]                     # appended after the profile's
-secrets = { "github.token" = "gh-ws-12" }      # replaces the profile's assignment of that slot
+secrets = { "github.token" = "gh-ws-12" }      # replaces the profile's assignment of that slot ([] removes it)
 expires_at = "2026-12-31T00:00:00Z"
 ```
 
