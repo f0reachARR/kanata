@@ -111,6 +111,36 @@ enum CacheKey {
     },
 }
 
+impl CacheKey {
+    fn secret(&self) -> &str {
+        match self {
+            Self::Secret { secret, .. } => secret,
+            Self::Request { request, .. } => &request.secret,
+        }
+    }
+
+    fn source(&self) -> &str {
+        match self {
+            Self::Secret { source, .. } | Self::Request { source, .. } => source,
+        }
+    }
+
+    fn reference(&self) -> &str {
+        match self {
+            Self::Secret { reference, .. } => reference,
+            Self::Request { request, .. } => &request.reference,
+        }
+    }
+
+    /// The client of a per-request answer.
+    fn client(&self) -> Option<&str> {
+        match self {
+            Self::Secret { .. } => None,
+            Self::Request { request, .. } => Some(&request.client),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum Cached {
     Value(Arc<Value>),
@@ -121,7 +151,6 @@ enum Cached {
 
 struct Entry {
     cached: Cached,
-    secret: String,
     client: Option<String>,
     stored: Instant,
     /// Served without fetching until then.
@@ -149,10 +178,13 @@ struct Inner {
     cache: Mutex<HashMap<CacheKey, Entry>>,
     inflight: Mutex<HashMap<CacheKey, Arc<Flight>>>,
     status: Mutex<HashMap<String, SecretStatus>>,
-    last_refresh: Mutex<HashMap<String, Instant>>,
+    /// When a secret's values were last dropped, per secret, and per client for per-request
+    /// sources.
+    last_refresh: Mutex<HashMap<(String, Option<String>), Instant>>,
     buckets: Mutex<HashMap<String, Bucket>>,
-    /// Bumped whenever cached values are dropped: a fetch that started before stores nothing,
-    /// so that a value from before the drop does not come back.
+    /// Bumped whenever cached values are dropped, under the cache lock: a fetch that started
+    /// before stores nothing (checked under the same lock), so that a value from before the drop
+    /// does not come back.
     epoch: AtomicU64,
     limits: Limits,
 }
@@ -237,16 +269,7 @@ impl Secrets {
     }
 
     fn drop_source(&self, name: &str) {
-        self.inner.epoch.fetch_add(1, Ordering::AcqRel);
-        self.inner
-            .cache
-            .lock()
-            .expect("lock")
-            .retain(|k, _| match k {
-                CacheKey::Secret { source, .. } | CacheKey::Request { source, .. } => {
-                    source != name
-                }
-            });
+        self.inner.drop_where(|k| k.source() == name);
     }
 
     /// Fetches a value through the cache.
@@ -256,50 +279,60 @@ impl Secrets {
 
     /// Drops the cached values of a secret (`POST /v1/secrets/{name}/refresh`).
     pub fn refresh(&self, secret: &str) {
-        self.inner.epoch.fetch_add(1, Ordering::AcqRel);
-        self.inner
-            .cache
-            .lock()
-            .expect("lock")
-            .retain(|_, e| e.secret != secret);
+        self.inner.drop_where(|k| k.secret() == secret);
         self.inner
             .last_refresh
             .lock()
             .expect("lock")
-            .insert(secret.to_string(), Instant::now());
+            .insert((secret.to_string(), None), Instant::now());
     }
 
     /// Drops the cached values of a secret because the upstream rejected it, at most once per
-    /// [`Limits::refresh_interval`]. Returns whether it was dropped.
-    pub fn refresh_on_status(&self, secret: &str) -> bool {
+    /// [`Limits::refresh_interval`]. For per-request sources (brokers) only the client's values
+    /// are dropped, and the interval is per client. Returns whether anything was dropped.
+    pub fn refresh_on_status(&self, source: &str, secret: &str, client: &str) -> bool {
+        let per_request = self
+            .inner
+            .sources
+            .read()
+            .expect("lock")
+            .get(source)
+            .is_some_and(|s| s.provider.per_request());
+        let client = per_request.then(|| client.to_string());
         let now = Instant::now();
         {
             let mut last = self.inner.last_refresh.lock().expect("lock");
-            if let Some(at) = last.get(secret)
+            let key = (secret.to_string(), client.clone());
+            if let Some(at) = last.get(&key)
                 && now.duration_since(*at) < self.inner.limits.refresh_interval
             {
                 return false;
             }
-            last.insert(secret.to_string(), now);
+            last.insert(key, now);
         }
-        self.inner.epoch.fetch_add(1, Ordering::AcqRel);
-        self.inner
-            .cache
-            .lock()
-            .expect("lock")
-            .retain(|_, e| e.secret != secret);
+        self.inner.drop_where(|k| {
+            k.secret() == secret && (client.is_none() || k.client() == client.as_deref())
+        });
         true
     }
 
     /// Drops what was cached for a client (its definition changed or it was removed).
     pub fn drop_client(&self, client: &str) {
-        self.inner.epoch.fetch_add(1, Ordering::AcqRel);
+        self.inner.drop_where(|k| k.client() == Some(client));
+        self.inner.buckets.lock().expect("lock").remove(client);
         self.inner
-            .cache
+            .last_refresh
             .lock()
             .expect("lock")
-            .retain(|_, e| e.client.as_deref() != Some(client));
-        self.inner.buckets.lock().expect("lock").remove(client);
+            .retain(|(_, c), _| c.as_deref() != Some(client));
+    }
+
+    /// Drops a client's answers for a reference of a per-request source, after something
+    /// changed what the source holds for it (an exchange through a rewrite rule).
+    pub fn drop_target(&self, source: &str, reference: &str, client: &str) {
+        self.inner.drop_where(|k| {
+            k.source() == source && k.reference() == reference && k.client() == Some(client)
+        });
     }
 
     pub fn status(&self) -> HashMap<String, SecretStatus> {
@@ -325,6 +358,18 @@ impl Secrets {
 }
 
 impl Inner {
+    /// Drops cached answers and fetches in flight whose key matches. Fetches already running
+    /// for them store nothing, and later callers start a new fetch instead of joining them.
+    fn drop_where(&self, matches: impl Fn(&CacheKey) -> bool) {
+        let mut cache = self.cache.lock().expect("lock");
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        cache.retain(|k, _| !matches(k));
+        self.inflight
+            .lock()
+            .expect("lock")
+            .retain(|k, _| !matches(k));
+    }
+
     async fn get(
         self: Arc<Self>,
         source_name: &str,
@@ -520,9 +565,10 @@ impl Inner {
                 s.cached_until = (!ttl.is_zero()).then(|| to_system(later(now, ttl)));
             }
         }
+        let mut cache = self.cache.lock().expect("lock");
+        // Compared under the cache lock, which drops hold while they bump it.
         if !ttl.is_zero() && self.epoch.load(Ordering::Acquire) == epoch {
             let client = matches!(key, CacheKey::Request { .. }).then(|| request.client.clone());
-            let mut cache = self.cache.lock().expect("lock");
             if let Some(client) = &client {
                 // Keep a client from growing the cache by varying keys.
                 let mine: Vec<(CacheKey, Instant)> = cache
@@ -546,7 +592,6 @@ impl Inner {
                 key.clone(),
                 Entry {
                     cached: cached.clone(),
-                    secret: request.secret.clone(),
                     client,
                     stored: now,
                     fresh_until,
@@ -980,9 +1025,64 @@ mod tests {
     async fn status_drops_are_rate_limited() {
         let fake = Fake::new(false);
         let s = secrets(&fake, SourceSettings::default());
-        assert!(s.refresh_on_status("s-k"));
-        assert!(!s.refresh_on_status("s-k"));
+        assert!(s.refresh_on_status("src", "s-k", "c"));
+        assert!(!s.refresh_on_status("src", "s-k", "c"));
+        // Not per client for a source whose values are not per request.
+        assert!(!s.refresh_on_status("src", "s-k", "other"));
         tokio::time::advance(Duration::from_secs(31)).await;
-        assert!(s.refresh_on_status("s-k"));
+        assert!(s.refresh_on_status("src", "s-k", "c"));
+    }
+
+    /// For per-request sources, a client's rejected value is dropped for that client only, and
+    /// another client's drop is not held back by the interval.
+    #[tokio::test(start_paused = true)]
+    async fn status_drops_are_per_client_for_brokers() {
+        let fake = Fake::new(true);
+        let s = secrets(&fake, SourceSettings::default());
+        let mut other = req("k");
+        other.client = "d".into();
+        s.get("src", &req("k")).await.unwrap();
+        s.get("src", &other).await.unwrap();
+        assert!(s.refresh_on_status("src", "s-k", "c"));
+        assert!(!s.get("src", &req("k")).await.unwrap().from_cache);
+        assert!(s.get("src", &other).await.unwrap().from_cache);
+        assert!(s.refresh_on_status("src", "s-k", "d"));
+        assert!(!s.get("src", &other).await.unwrap().from_cache);
+    }
+
+    /// A drop while a fetch is in flight: the fetch stores nothing, and callers after the drop
+    /// do not join it.
+    #[tokio::test(start_paused = true)]
+    async fn drops_win_over_fetches_in_flight() {
+        let fake = Arc::new(Fake {
+            delay: Duration::from_secs(10),
+            ..Arc::into_inner(Fake::new(true)).unwrap()
+        });
+        let s = secrets(
+            &fake,
+            SourceSettings {
+                timeout: Duration::from_secs(60),
+                ..Default::default()
+            },
+        );
+        let early = tokio::spawn({
+            let s = s.clone();
+            async move { s.get("src", &req("k")).await }
+        });
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        s.drop_target("src", "k", "c");
+        let late = tokio::spawn({
+            let s = s.clone();
+            async move { s.get("src", &req("k")).await }
+        });
+        tokio::time::advance(Duration::from_secs(20)).await;
+        let early = early.await.unwrap().unwrap();
+        let late = late.await.unwrap().unwrap();
+        assert_eq!(value(&early), "v0");
+        // A second fetch, not the one that started before the drop.
+        assert_eq!(value(&late), "v1");
+        // Only the later answer was stored.
+        assert_eq!(value(&s.get("src", &req("k")).await.unwrap()), "v1");
     }
 }

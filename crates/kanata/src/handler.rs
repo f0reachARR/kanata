@@ -417,7 +417,11 @@ pub async fn handle(ctx: Arc<ConnCtx>, mut req: Request<Incoming>) -> Response<B
     record.status = Some(status);
     for item in &plan.items {
         if effective.inject(item).refresh_on_status.contains(&status)
-            && app.secrets.refresh_on_status(&item.secret)
+            && app.secrets.refresh_on_status(
+                &snapshot.config.secrets[&item.secret].source,
+                &item.secret,
+                &client,
+            )
         {
             tracing::info!(secret = %item.secret, status, "dropped the cached value after the upstream refused it");
         }

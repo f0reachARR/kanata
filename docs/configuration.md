@@ -199,7 +199,7 @@ Rules are evaluated in order; the first match decides; nothing matching is block
 | `allow` | `false` stops the derived allow rule |
 | `plaintext` | `true` also injects over plain HTTP |
 | `allow_private` | Copied to the derived rule |
-| `refresh_on_status` | Drop the cached value when the upstream answers these statuses (at most every 30s) |
+| `refresh_on_status` | Drop the cached value when the upstream answers these statuses (at most every 30s; for `grpc` sources only the client's value, and the interval is per client) |
 
 Every inject rule whose slot has a secret produces a **derived allow rule** with the same hosts,
 ports, methods and paths, placed after the ruleset's own rules (id `<inject id>/allow`). Identical
