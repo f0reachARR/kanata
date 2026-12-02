@@ -952,6 +952,30 @@ async fn register_placeholder(
     Json(input): Json<RegisterInput>,
 ) -> Response {
     let snapshot = app.snapshot();
+    // Only for a client that exists now: placeholders of removed and expired clients are dropped,
+    // and a value registered for a name nobody uses would go to whoever is created with it.
+    match snapshot.client(&input.client) {
+        None => {
+            return error(
+                StatusCode::NOT_FOUND,
+                format!("no client {:?}", input.client),
+            );
+        }
+        Some(c) if c.expires_at.is_some_and(|t| t <= now_unix()) => {
+            return error(
+                StatusCode::CONFLICT,
+                format!("client {:?} has expired", input.client),
+            );
+        }
+        Some(_) => {}
+    }
+    // Slots with several fields are not supported yet: every placeholder is for the whole slot.
+    if !input.field.is_empty() {
+        return error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "field must be empty: slots with fields are not supported",
+        );
+    }
     let Some((ruleset, slot)) = input.slot.split_once('.') else {
         return error(StatusCode::BAD_REQUEST, "slot must be <ruleset>.<slot>");
     };

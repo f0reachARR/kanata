@@ -577,7 +577,7 @@
                 }
               }
             },
-            "description": "No such slot."
+            "description": "No such client or slot."
           },
           "409": {
             "content": {
@@ -587,7 +587,7 @@
                 }
               }
             },
-            "description": "Another value is registered, or the value is used."
+            "description": "The client has expired, another value is registered, or the value is used."
           },
           "422": {
             "content": {
@@ -597,7 +597,7 @@
                 }
               }
             },
-            "description": "The value does not fit the slot."
+            "description": "The value does not fit the slot, or `field` is not empty."
           }
         }
       }

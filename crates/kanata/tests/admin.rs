@@ -464,6 +464,57 @@ async fn recreated_clients_get_new_placeholders() {
     assert_ne!(placeholder().await, first);
 }
 
+/// Placeholders are registered only for clients that exist and have not expired.
+#[tokio::test]
+async fn registers_placeholders_for_existing_clients() {
+    let env = start_with("managed", "[secrets]\nenv_refs = [\"KANATA_\"]").await;
+    let admin = &env.admin;
+    for (path, body) in [
+        ("/v1/secret_sources/env", json!({ "type": "env" })),
+        (
+            "/v1/secrets/k",
+            json!({ "source": "env", "ref": "KANATA_REGISTER" }),
+        ),
+        (
+            "/v1/rulesets/key",
+            json!({
+                "slots": { "k": { "placeholder": "k-{id}" } },
+                "inject": [{ "slot": "k", "hosts": ["localhost"], "header": "x-k" }],
+            }),
+        ),
+        (
+            "/v1/profiles/p",
+            json!({ "rulesets": ["guard", "key"], "secrets": { "key.k": "k" } }),
+        ),
+        (
+            "/v1/clients/old",
+            json!({ "name": "old", "source": "10.9.0.1", "profile": "p",
+                    "expires_at": "2000-01-01T00:00:00Z" }),
+        ),
+    ] {
+        let reply = admin.request("PUT", path, &[], Some(body)).await.unwrap();
+        assert_eq!(reply.status, 200, "{path}: {}", reply.body);
+    }
+    let register = |client: &str, field: &str, value: &str| {
+        let body =
+            json!({ "client": client, "slot": "key.k", "field": field, "placeholder": value });
+        async move {
+            admin
+                .request("POST", "/v1/placeholders", &[], Some(body))
+                .await
+                .unwrap()
+        }
+    };
+    let reply = register("nobody", "", "k-abcdefghijklmnopqrstuvwx").await;
+    assert_eq!(reply.status, 404, "{}", reply.body);
+    let reply = register("old", "", "k-abcdefghijklmnopqrstuvwx").await;
+    assert_eq!(reply.status, 409, "{}", reply.body);
+    let reply = register("me", "user", "k-abcdefghijklmnopqrstuvwx").await;
+    assert_eq!(reply.status, 422, "{}", reply.body);
+    let reply = register("me", "", "k-abcdefghijklmnopqrstuvwx").await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+}
+
 /// When the stored configuration cannot be used, requests on open connections are refused too.
 #[tokio::test]
 async fn unusable_configuration_stops_open_connections() {

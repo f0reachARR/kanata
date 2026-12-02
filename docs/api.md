@@ -80,7 +80,7 @@ with their origin (`ruleset`, `index`, `derived_from`) and `shadowed` for rules 
 | `GET /v1/secrets` | Each secret's state (last success, last error, cache expiry, use counts, where it is assigned) and each source's health. Never values |
 | `POST /v1/secrets/{name}/refresh` | Drop the cached value (on every proxy sharing the store) |
 | `GET /v1/placeholders?client=` | Issued placeholders with the slots' hints (issuing missing ones for the client) |
-| `POST /v1/placeholders` | `{"client", "slot", "placeholder"}`: register an already issued value |
+| `POST /v1/placeholders` | `{"client", "slot", "placeholder"}`: register an already issued value, for a client that exists and has not expired |
 
 ## Logs and health
 

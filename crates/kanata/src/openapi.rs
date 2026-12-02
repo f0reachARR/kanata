@@ -243,9 +243,9 @@ pub fn document() -> Value {
                 "requestBody": json_body(schema_ref("RegisterInput")),
                 "responses": {
                     "200": ok("Registered.", object("`registered`")),
-                    "404": error("No such slot."),
-                    "409": error("Another value is registered, or the value is used."),
-                    "422": error("The value does not fit the slot."),
+                    "404": error("No such client or slot."),
+                    "409": error("The client has expired, another value is registered, or the value is used."),
+                    "422": error("The value does not fit the slot, or `field` is not empty."),
                 },
             },
         }),
