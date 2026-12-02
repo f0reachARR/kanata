@@ -47,6 +47,10 @@ pub struct App {
     /// False when the stored configuration cannot be used: every request is then refused with
     /// `store-unavailable`.
     config_ok: AtomicBool,
+    /// Counts the times the configuration became usable again. A connection accepted while it
+    /// was not usable compares this to know it was decided against a configuration that may not
+    /// hold.
+    recoveries: AtomicU64,
     /// The listeners are up.
     listening: AtomicBool,
     /// The last sequence number seen from the store.
@@ -121,6 +125,7 @@ impl App {
             build_ctx,
             snapshot: ArcSwap::from_pointee(Snapshot::empty()),
             config_ok: AtomicBool::new(false),
+            recoveries: AtomicU64::new(0),
             listening: AtomicBool::new(false),
             seen: AtomicU64::new(0),
             applied: watch::Sender::new(0),
@@ -146,13 +151,18 @@ impl App {
     }
 
     pub fn config_ok(&self) -> bool {
-        self.config_ok.load(Ordering::Acquire)
+        self.config_ok.load(Ordering::SeqCst)
+    }
+
+    /// How many times the configuration became usable again (read before `config_ok`).
+    pub fn recoveries(&self) -> u64 {
+        self.recoveries.load(Ordering::SeqCst)
     }
 
     /// The configuration cannot be used: refuse everything and close open connections, which
     /// were allowed by a configuration that may no longer hold.
     fn fail_config(&self) {
-        self.config_ok.store(false, Ordering::Release);
+        self.config_ok.store(false, Ordering::SeqCst);
         let closed = self.conns.cancel_all();
         if closed > 0 {
             tracing::warn!(
@@ -239,7 +249,18 @@ impl App {
     async fn switch(&self, snapshot: Snapshot) {
         let new = Arc::new(snapshot);
         let old = self.snapshot.swap(new.clone());
-        self.config_ok.store(true, Ordering::Release);
+        if !self.config_ok.swap(true, Ordering::SeqCst) {
+            self.recoveries.fetch_add(1, Ordering::SeqCst);
+            // Connections accepted meanwhile were decided without a usable configuration (an
+            // empty one after a restart): close them so that their clients reconnect.
+            let closed = self.conns.cancel_all();
+            if closed > 0 {
+                tracing::info!(
+                    connections = closed,
+                    "closed connections opened while the configuration was not usable"
+                );
+            }
+        }
         let generation = new.generation;
         tracing::info!(
             generation,

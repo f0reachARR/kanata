@@ -51,6 +51,9 @@ pub struct ConnCtx {
     pub dns_name: Option<String>,
     /// Refused at connection time: every request is answered with this.
     pub blocked: Option<Blocked>,
+    /// Accepted while the configuration was not usable: the recovery count then. Once it has
+    /// changed, the decisions above are stale and the connection must be closed.
+    pub outage: Option<u64>,
     pub pool: Pool,
 }
 
@@ -127,10 +130,14 @@ async fn handle(
     };
     let dst_ip = canonical_ip(dst.ip());
 
+    // Read before the state, so that a recovery in between is seen as one.
+    let recoveries = app.recoveries();
     let snapshot = app.snapshot();
     let mut blocked = None;
+    let mut outage = None;
     if !app.config_ok() {
         blocked = Some(Blocked::new(BlockReason::StoreUnavailable));
+        outage = Some(recoveries);
     }
     let matched = snapshot.client_for(source, now_unix());
     let client = matched.name().map(str::to_string);
@@ -282,6 +289,7 @@ async fn handle(
         sni: sni.clone(),
         dns_name,
         blocked,
+        outage,
         pool: Pool::default(),
     });
     let guard = app.conns.register(client, source, ConnKind::Http);

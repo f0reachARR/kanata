@@ -570,6 +570,72 @@ async fn unusable_configuration_stops_open_connections() {
     assert_eq!(get("/ca.pem").await.status, 200);
 }
 
+/// A connection opened while the configuration is unusable is not refused for good once it is
+/// usable again: it is closed, so that the client reconnects and is decided afresh.
+#[tokio::test]
+async fn connections_opened_during_an_outage_do_not_stay_refused() {
+    use tokio::io::AsyncWriteExt as _;
+    let env = start("managed").await;
+    let app = &env.running.app;
+    let current = app.store.current().await.unwrap().unwrap();
+    let broken = current
+        .config
+        .replace("\"profile\":\"p\"", "\"profile\":\"missing\"");
+    let g = app
+        .store
+        .commit(
+            current.generation,
+            kanata_store::NewCommit {
+                config: broken,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        if !app.config_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(!app.config_ok());
+    // Opened during the outage.
+    let mut conn = tokio::net::TcpStream::connect(env.running.http[0])
+        .await
+        .unwrap();
+    let request = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    conn.write_all(request).await.unwrap();
+    let first = read_once(&mut conn).await;
+    assert!(first.contains("store-unavailable"), "{first}");
+    // Repaired.
+    let fixed = app
+        .store
+        .commit(
+            g,
+            kanata_store::NewCommit {
+                config: current.config.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    app.wait_applied(fixed).await;
+    assert!(app.config_ok());
+    // The old connection is closed (or, at most, told to close); a new one works.
+    let _ = conn.write_all(request).await;
+    let second = read_once(&mut conn).await;
+    assert!(
+        second.is_empty() || second.to_ascii_lowercase().contains("connection: close"),
+        "{second}"
+    );
+    let mut conn = tokio::net::TcpStream::connect(env.running.http[0])
+        .await
+        .unwrap();
+    conn.write_all(request).await.unwrap();
+    let third = read_once(&mut conn).await;
+    assert!(third.starts_with("HTTP/1.1 200"), "{third}");
+}
+
 async fn read_once(conn: &mut tokio::net::TcpStream) -> String {
     use tokio::io::AsyncReadExt as _;
     let mut buf = vec![0u8; 8192];

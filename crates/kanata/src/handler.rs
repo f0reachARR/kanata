@@ -89,6 +89,26 @@ pub async fn handle(ctx: Arc<ConnCtx>, mut req: Request<Incoming>) -> Response<B
             started,
         );
     }
+    // Accepted while the configuration was not usable, which it is again: what was decided for
+    // the connection is stale. The proxy closes such connections when it recovers; one that
+    // registered too late is told to close here.
+    if ctx.outage.is_some_and(|r| r != app.recoveries()) {
+        let mut response = refuse(
+            &ctx,
+            record,
+            Blocked::new(BlockReason::StoreUnavailable),
+            None,
+            started,
+        );
+        // HTTP/2 has no such header; those connections are closed by the recovery.
+        if req.version() < http::Version::HTTP_2 {
+            response.headers_mut().insert(
+                http::header::CONNECTION,
+                http::HeaderValue::from_static("close"),
+            );
+        }
+        return response;
+    }
 
     // The proxy's own names.
     if let Some(forward) = app.settings.forward.iter().find(|f| f.host == host) {
