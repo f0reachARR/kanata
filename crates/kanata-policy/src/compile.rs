@@ -24,7 +24,6 @@ pub struct Settings {
     /// Whether connections are intercepted with `REDIRECT` or `TPROXY` (so that the original
     /// destination port is known).
     pub interception: bool,
-    pub default_profile: Option<String>,
     /// Path prefixes that `file` sources may read.
     pub file_refs: Vec<String>,
     /// Environment variable name prefixes that `env` sources may read.
@@ -231,7 +230,7 @@ pub struct ActiveSlot {
     pub assignment: Vec<AssignmentEntry>,
 }
 
-/// What applies to one client (or to unregistered sources under `default_profile`).
+/// What applies to one client.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Effective {
     pub profile: String,
@@ -259,7 +258,6 @@ pub struct Snapshot {
     pub generation: u64,
     pub config: Arc<Config>,
     pub clients: Vec<CompiledClient>,
-    pub default: Option<Arc<Effective>>,
 }
 
 /// Who a source address belongs to.
@@ -267,11 +265,6 @@ pub struct Snapshot {
 pub enum ClientMatch<'a> {
     Client(&'a CompiledClient),
     Expired(&'a CompiledClient),
-    /// An unregistered source under `default_profile`. Each address is its own client.
-    Default {
-        name: String,
-        effective: &'a Arc<Effective>,
-    },
     Unknown,
 }
 
@@ -279,7 +272,6 @@ impl ClientMatch<'_> {
     pub fn name(&self) -> Option<&str> {
         match self {
             Self::Client(c) | Self::Expired(c) => Some(&c.name),
-            Self::Default { name, .. } => Some(name),
             Self::Unknown => None,
         }
     }
@@ -287,15 +279,9 @@ impl ClientMatch<'_> {
     pub fn effective(&self) -> Option<&Arc<Effective>> {
         match self {
             Self::Client(c) => Some(&c.effective),
-            Self::Default { effective, .. } => Some(effective),
             _ => None,
         }
     }
-}
-
-/// The client name used for an unregistered source under `default_profile`.
-pub fn default_client_name(ip: IpAddr) -> String {
-    format!("~{ip}")
 }
 
 impl Snapshot {
@@ -305,7 +291,6 @@ impl Snapshot {
             generation: 0,
             config: Arc::new(Config::default()),
             clients: vec![],
-            default: None,
         }
     }
 
@@ -318,14 +303,10 @@ impl Snapshot {
             .filter_map(|c| Some((c, c.source.longest_match(&ip)?)))
             .max_by_key(|(_, len)| *len)
             .map(|(c, _)| c);
-        match (best, &self.default) {
-            (Some(c), _) if c.expires_at.is_some_and(|t| t <= now_unix) => ClientMatch::Expired(c),
-            (Some(c), _) => ClientMatch::Client(c),
-            (None, Some(effective)) => ClientMatch::Default {
-                name: default_client_name(ip),
-                effective,
-            },
-            (None, None) => ClientMatch::Unknown,
+        match best {
+            Some(c) if c.expires_at.is_some_and(|t| t <= now_unix) => ClientMatch::Expired(c),
+            Some(c) => ClientMatch::Client(c),
+            None => ClientMatch::Unknown,
         }
     }
 
@@ -333,13 +314,9 @@ impl Snapshot {
         self.clients.iter().find(|c| c.name == name)
     }
 
-    /// The effective rules by client name (including `~<ip>` names of default clients).
+    /// The effective rules by client name.
     pub fn effective_for(&self, name: &str) -> Option<&Arc<Effective>> {
-        match self.client(name) {
-            Some(c) => Some(&c.effective),
-            None if name.starts_with('~') => self.default.as_ref(),
-            None => None,
-        }
+        self.client(name).map(|c| &c.effective)
     }
 }
 
@@ -382,17 +359,10 @@ pub fn compile(config: &Config, settings: &Settings) -> (Option<Snapshot>, Repor
             effective: Arc::new(effective),
         });
     }
-    let default = settings.default_profile.as_ref().map(|name| {
-        let profile = &config.profiles[name];
-        let effective = build_effective(config, name, &profile.rulesets, &profile.secrets);
-        check_effective(&effective, config, settings, &mut report, None);
-        Arc::new(effective)
-    });
     // Profiles that no client uses are still checked, so that problems show before a client is
     // added.
     for (name, profile) in &config.profiles {
-        let used = config.clients.iter().any(|c| &c.profile == name)
-            || settings.default_profile.as_ref() == Some(name);
+        let used = config.clients.iter().any(|c| &c.profile == name);
         if !used {
             let effective = build_effective(config, name, &profile.rulesets, &profile.secrets);
             check_effective(&effective, config, settings, &mut report, None);
@@ -405,7 +375,6 @@ pub fn compile(config: &Config, settings: &Settings) -> (Option<Snapshot>, Repor
         generation: 0,
         config: Arc::new(config.clone()),
         clients,
-        default,
     };
     (Some(snapshot), report)
 }
@@ -627,19 +596,6 @@ fn validate_resources(config: &Config, settings: &Settings, report: &mut Report)
         }
         check_ruleset_list(config, &res, &profile.rulesets, report);
         check_assignments(config, &res, &profile.secrets, report);
-    }
-    if let Some(name) = &settings.default_profile {
-        match config.profiles.get(name) {
-            None => report.error(unknown_ref("settings.default_profile", "profile", name)),
-            Some(p) if p.mode == ProfileMode::Monitor => report.error(
-                Issue::new(
-                    "monitor-default-profile",
-                    "default_profile cannot be a monitor profile",
-                )
-                .resource("settings.default_profile"),
-            ),
-            Some(_) => {}
-        }
     }
     // Clients.
     let mut names = BTreeSet::new();
@@ -1426,13 +1382,8 @@ fn check_effective(
 }
 
 /// Warnings about a change from `old` to `new` (`nested-client-delete`): addresses a client
-/// loses that fall to another client, or to `default_profile`.
-pub fn diff_warnings(
-    old: &Config,
-    new: &Config,
-    default_profile: Option<&str>,
-    report: &mut Report,
-) {
+/// loses that fall to another client.
+pub fn diff_warnings(old: &Config, new: &Config, report: &mut Report) {
     for before in &old.clients {
         let after = new.client(&before.name);
         // Ranges the client loses: all of them when it is removed.
@@ -1463,11 +1414,10 @@ pub fn diff_warnings(
                     Some((c, len))
                 })
                 .max_by_key(|(_, len)| *len);
-            let to = match (outer, default_profile) {
-                (Some((outer, _)), _) if outer.name == before.name => continue,
-                (Some((outer, _)), _) => format!("client {:?}", outer.name),
-                (None, Some(profile)) => format!("default_profile {profile:?}"),
-                (None, None) => continue,
+            let to = match outer {
+                Some((outer, _)) if outer.name == before.name => continue,
+                Some((outer, _)) => format!("client {:?}", outer.name),
+                None => continue,
             };
             let message = if after.is_some() {
                 format!(
@@ -1505,9 +1455,6 @@ pub fn affected_clients(old: &Snapshot, new: &Snapshot) -> Vec<String> {
             out.insert(c.name.clone());
         }
     }
-    if old.default != new.default {
-        out.insert("~default".to_string());
-    }
     out.into_iter().collect()
 }
 
@@ -1534,7 +1481,6 @@ mod tests {
             interception: true,
             env_refs: vec!["KANATA_".into()],
             file_refs: vec!["/etc/kanata/".into()],
-            ..Default::default()
         }
     }
 
@@ -1649,19 +1595,15 @@ profile = "bare"
     }
 
     #[test]
-    fn default_profile_for_unknown_sources() {
+    fn unknown_sources_have_no_client() {
         let config = Config::from_toml(BASE).unwrap();
-        let settings = Settings {
-            default_profile: Some("bare".into()),
-            ..settings()
-        };
-        let (snap, report) = compile(&config, &settings);
+        let (snap, report) = compile(&config, &settings());
         assert!(report.is_ok());
         let snap = snap.unwrap();
-        match snap.client_for("192.0.2.1".parse().unwrap(), 0) {
-            ClientMatch::Default { name, .. } => assert_eq!(name, "~192.0.2.1"),
-            other => panic!("{other:?}"),
-        }
+        assert!(matches!(
+            snap.client_for("192.0.2.1".parse().unwrap(), 0),
+            ClientMatch::Unknown
+        ));
     }
 
     #[test]
@@ -1984,7 +1926,7 @@ action = "tunnel"
         assert_eq!(affected_clients(&old, &new), ["ws-12"]);
         assert_eq!(purged_clients(&old.config, &new.config), ["ws-12"]);
         let mut report = Report::default();
-        diff_warnings(&old.config, &new.config, None, &mut report);
+        diff_warnings(&old.config, &new.config, &mut report);
         assert_eq!(codes(&report.warnings), ["nested-client-delete"]);
     }
 
@@ -2021,14 +1963,14 @@ action = "tunnel"
         let (old, _) = ok(&text("[\"10.0.1.4\", \"10.9.0.4\"]"));
         let (new, _) = ok(&text("\"10.9.0.4\""));
         let mut report = Report::default();
-        diff_warnings(&old.config, &new.config, None, &mut report);
+        diff_warnings(&old.config, &new.config, &mut report);
         assert_eq!(codes(&report.warnings), ["nested-client-delete"]);
         assert!(report.warnings[0].message.contains("fall to client \"b\""));
         // Ranges kept, or covered by the client's own wider range, do not warn.
         let (wide, _) = ok(&text("[\"10.0.1.0/24\", \"10.0.1.4\", \"10.9.0.4\"]"));
         let (narrowed, _) = ok(&text("[\"10.0.1.0/24\", \"10.9.0.4\"]"));
         let mut report = Report::default();
-        diff_warnings(&wide.config, &narrowed.config, None, &mut report);
+        diff_warnings(&wide.config, &narrowed.config, &mut report);
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
         // A range moved as it is to another client (a rename) does not warn.
         let renamed = |name: &str| {
@@ -2040,20 +1982,13 @@ action = "tunnel"
         let (old, _) = ok(&renamed("a"));
         let (new, _) = ok(&renamed("c"));
         let mut report = Report::default();
-        diff_warnings(&old.config, &new.config, Some("p"), &mut report);
+        diff_warnings(&old.config, &new.config, &mut report);
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
-        // Addresses in no other client fall to default_profile.
+        // Addresses in no other client are refused: nothing falls anywhere.
         let (old, _) = ok(&text("[\"10.9.0.4\", \"10.8.0.4\"]"));
         let (new, _) = ok(&text("\"10.9.0.4\""));
         let mut report = Report::default();
-        diff_warnings(&old.config, &new.config, None, &mut report);
+        diff_warnings(&old.config, &new.config, &mut report);
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
-        diff_warnings(&old.config, &new.config, Some("p"), &mut report);
-        assert_eq!(codes(&report.warnings), ["nested-client-delete"]);
-        assert!(
-            report.warnings[0]
-                .message
-                .contains("fall to default_profile \"p\"")
-        );
     }
 }

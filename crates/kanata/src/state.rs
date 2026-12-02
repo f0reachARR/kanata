@@ -29,9 +29,6 @@ use crate::metrics::Metrics;
 use crate::settings::Settings;
 use crate::upstream::Upstream;
 
-/// How long a `default_profile` client is idle before its state is released.
-pub const DEFAULT_CLIENT_IDLE: Duration = Duration::from_secs(24 * 3600);
-
 pub fn now_unix() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -404,46 +401,23 @@ impl App {
         }
     }
 
-    /// Releases the state of `default_profile` clients (`~<ip>`) idle for `idle`: their recent
-    /// log records, placeholders, fake-ip addresses and limits. Each source address is its own
-    /// client, so this state would otherwise grow with every address seen. Returns them.
-    pub async fn release_idle_defaults(&self, idle: Duration) -> Vec<String> {
-        let known = match self.store.clients_with_state().await {
-            Ok(names) => names,
-            Err(e) => {
-                tracing::warn!("cannot list the clients with state: {e}");
-                vec![]
+    /// Drops the state that `default_profile` clients (`~<address>`, removed) left in the store:
+    /// their placeholders and fake-ip addresses. Returns them.
+    pub async fn purge_former_default_clients(&self) -> Result<Vec<String>> {
+        let mut purged = vec![];
+        for name in self.store.clients_with_state().await? {
+            if name.starts_with('~') {
+                self.store.purge_client(&name).await?;
+                purged.push(name);
             }
-        };
-        let mut released = vec![];
-        for name in self.conns.idle_defaults(idle, &known) {
-            if let Err(e) = self.store.purge_client(&name).await {
-                tracing::warn!(client = %name, "cannot release an idle client: {e}");
-                // Tried again on the next round.
-                self.conns.touch(&name);
-                continue;
-            }
-            self.placeholders.forget(&name);
-            self.logger.forget(&name);
-            self.secrets.drop_client(&name);
-            if let Some(f) = &self.fake_ip {
-                f.forget(&name);
-            }
-            released.push(name);
         }
-        if !released.is_empty() {
-            tracing::info!(clients = released.len(), "released idle default clients");
+        if !purged.is_empty() {
+            tracing::info!(
+                clients = purged.len(),
+                "dropped the state of former default clients"
+            );
         }
-        released
-    }
-
-    /// Releases idle `default_profile` clients, periodically.
-    pub async fn release_defaults(self: Arc<Self>) {
-        let mut tick = tokio::time::interval(Duration::from_secs(600));
-        loop {
-            tick.tick().await;
-            self.release_idle_defaults(DEFAULT_CLIENT_IDLE).await;
-        }
+        Ok(purged)
     }
 
     /// Closes connections of clients that expired, periodically.
@@ -514,12 +488,7 @@ impl App {
         let empty = Config::default();
         let old = current.config.as_deref().unwrap_or(&empty);
         let (snapshot, mut report) = compile(&config, &self.policy_settings);
-        diff_warnings(
-            old,
-            &config,
-            self.policy_settings.default_profile.as_deref(),
-            &mut report,
-        );
+        diff_warnings(old, &config, &mut report);
         let Some(snapshot) = snapshot else {
             return Err(CommitError::Invalid(report));
         };
@@ -608,8 +577,6 @@ impl App {
         names.dedup();
         Ok(names
             .into_iter()
-            // A default client (`~<ip>`) is its address: its state stays its own.
-            .filter(|name| !name.starts_with('~'))
             .filter(|name| {
                 let kept = match (new.client(name), old.get(name)) {
                     (Some(n), Some(Some(before))) => n.source.includes(before),
@@ -870,8 +837,6 @@ struct ConnEntry {
 pub struct Registry {
     next: AtomicU64,
     conns: Mutex<HashMap<u64, ConnEntry>>,
-    /// When `default_profile` clients (`~<ip>`) were last active, to release their state.
-    defaults_seen: Mutex<HashMap<String, Instant>>,
 }
 
 /// Removes the connection from the registry when dropped.
@@ -883,10 +848,7 @@ pub struct ConnGuard<'a> {
 
 impl Drop for ConnGuard<'_> {
     fn drop(&mut self) {
-        let entry = self.registry.conns.lock().expect("lock").remove(&self.id);
-        if let Some(client) = entry.and_then(|e| e.client) {
-            self.registry.touch(&client);
-        }
+        self.registry.conns.lock().expect("lock").remove(&self.id);
     }
 }
 
@@ -897,9 +859,6 @@ impl Registry {
         source: IpAddr,
         kind: ConnKind,
     ) -> ConnGuard<'_> {
-        if let Some(client) = &client {
-            self.touch(client);
-        }
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let cancel = CancellationToken::new();
         self.conns.lock().expect("lock").insert(
@@ -916,39 +875,6 @@ impl Registry {
             id,
             cancel,
         }
-    }
-
-    /// Notes that a client was active (only `default_profile` clients are tracked).
-    pub fn touch(&self, client: &str) {
-        if client.starts_with('~') {
-            self.defaults_seen
-                .lock()
-                .expect("lock")
-                .insert(client.to_string(), Instant::now());
-        }
-    }
-
-    /// `default_profile` clients with no open connection and no activity for `idle`, forgotten
-    /// here. `known` are other such clients (with state in the store): they are tracked from now.
-    pub fn idle_defaults(&self, idle: Duration, known: &[String]) -> Vec<String> {
-        let now = Instant::now();
-        let conns = self.conns.lock().expect("lock");
-        let mut seen = self.defaults_seen.lock().expect("lock");
-        for name in known {
-            if name.starts_with('~') {
-                seen.entry(name.clone()).or_insert(now);
-            }
-        }
-        let open = |name: &str| conns.values().any(|c| c.client.as_deref() == Some(name));
-        let idle: Vec<String> = seen
-            .iter()
-            .filter(|(name, at)| now.duration_since(**at) >= idle && !open(name))
-            .map(|(name, _)| name.clone())
-            .collect();
-        for name in &idle {
-            seen.remove(name);
-        }
-        idle
     }
 
     /// Cancels every connection. Returns how many.
@@ -1026,9 +952,7 @@ impl Registry {
 fn entry_allowed(c: &ConnEntry, snapshot: &Snapshot, now: i64) -> bool {
     let m = snapshot.client_for(c.source, now);
     match (&m, &c.client) {
-        (ClientMatch::Client(_) | ClientMatch::Default { .. }, Some(name))
-            if m.name() == Some(name) =>
-        {
+        (ClientMatch::Client(_), Some(name)) if m.name() == Some(name) => {
             still_allowed(m.effective().expect("effective"), &c.kind)
         }
         _ => false,

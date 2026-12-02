@@ -95,7 +95,7 @@ with their origin (`ruleset`, `index`, `derived_from`) and `shadowed` for rules 
 To take over values issued elsewhere, create the client, register its values, and only then let
 it send requests: the proxy issues a placeholder for every assigned slot on the client's first
 request (or `GET /v1/placeholders?client=`), and a slot that already has one refuses
-registration with 409. Default clients (`~<ip>`) cannot be registered for.
+registration with 409.
 
 ## Logs and health
 

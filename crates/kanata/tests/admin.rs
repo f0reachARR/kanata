@@ -987,56 +987,51 @@ env_refs = ["{env_refs}"]
     assert!(error.to_string().contains("is not valid"), "{error:#}");
 }
 
-/// The state of `default_profile` clients (one per source address) is released once idle.
+/// `default_profile` is gone: settings naming it are refused, and the state that its clients
+/// (`~<address>`) left in the store is dropped at start.
 #[tokio::test]
-async fn releases_idle_default_clients() {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+async fn drops_former_default_clients() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.toml");
     std::fs::write(&config, CONFIG).unwrap();
-    let settings: Settings = toml::from_str(&format!(
-        r#"
+    let text = |extra: &str| {
+        format!(
+            r#"
 state_dir = "{dir}/state"
 mode = "static"
 config_file = "{config}"
-default_profile = "p"
+{extra}
 [listen]
 http = ["127.0.0.1:0"]
 interception = "none"
 [admin]
 socket = "{dir}/admin.sock"
 "#,
-        dir = dir.path().display(),
-        config = config.display(),
-    ))
-    .unwrap();
-    let running = server::start(settings).await.unwrap();
-    let app = &running.app;
-    // A request from 127.0.0.2, which is no client.
-    let socket = tokio::net::TcpSocket::new_v4().unwrap();
-    socket.bind("127.0.0.2:0".parse().unwrap()).unwrap();
-    let mut conn = socket.connect(running.http[0]).await.unwrap();
-    conn.write_all(b"GET /v1/whoami HTTP/1.1\r\nHost: proxy.internal\r\nConnection: close\r\n\r\n")
-        .await
-        .unwrap();
-    let mut reply = String::new();
-    conn.read_to_string(&mut reply).await.unwrap();
-    assert!(reply.contains("~127.0.0.2"), "{reply}");
-    drop(conn);
-    let name = "~127.0.0.2";
-    let logged = || !app.logger.recent(Some(name), None, 10).is_empty();
-    for _ in 0..50 {
-        if logged() && app.conns.count() == 0 {
-            break;
+            dir = dir.path().display(),
+            config = config.display(),
+        )
+    };
+    let error = toml::from_str::<Settings>(&text("default_profile = \"p\"")).unwrap_err();
+    assert!(error.to_string().contains("default_profile"), "{error}");
+
+    let settings: Settings = toml::from_str(&text("")).unwrap();
+    std::fs::create_dir_all(&settings.state_dir).unwrap();
+    {
+        let store = kanata_store::SqliteStore::open(&settings.store_path()).unwrap();
+        for client in ["~127.0.0.2", "me"] {
+            let key = kanata_store::PlaceholderKey {
+                client: client.into(),
+                slot: "r.s".into(),
+                field: String::new(),
+            };
+            kanata_store::Store::placeholder_get_or_create(&store, &key, &format!("ph-{client}"))
+                .await
+                .unwrap();
         }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    assert!(logged());
-    // Not idle long enough yet.
-    let long = std::time::Duration::from_secs(3600);
-    assert!(app.release_idle_defaults(long).await.is_empty());
-    assert!(logged());
-    let released = app.release_idle_defaults(std::time::Duration::ZERO).await;
-    assert_eq!(released, [name]);
-    assert!(!logged());
+    let running = server::start(settings).await.unwrap();
+    assert_eq!(
+        running.app.store.clients_with_state().await.unwrap(),
+        ["me"]
+    );
 }

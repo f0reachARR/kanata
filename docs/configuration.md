@@ -18,7 +18,6 @@ newer configuration loosely.
 state_dir = "/var/lib/kanata"          # the store (SQLite) and the generated CA
 mode = "managed"                        # or "static"
 config_file = "/etc/kanata/config.toml" # static: the source of truth; managed: seeds an empty store
-default_profile = "guest"               # optional, for sources matching no client
 internal_host = "proxy.internal"
 internal_host_aliases = ["ca.chloe.internal"]
 
@@ -262,10 +261,10 @@ expires_at = "2026-12-31T00:00:00Z"
 ```
 
 `source` is an IP address or a CIDR range, or a list of them. The longest matching range wins;
-two clients cannot have the same range. Sources matching no client are refused unless
-`default_profile` is set (each address is then its own client, `~<address>`). The state of such
-a client (recent log records, placeholders, fake-ip addresses) is released after 24 hours with
-no connection and no DNS query; it then gets new placeholders.
+two clients cannot have the same range. Sources matching no client are refused: every machine
+is declared, so that its placeholders and other state belong to a name that the operator
+creates and deletes. Deleting a client (or removing a range from it) drops its placeholders and
+fake-ip addresses; a client created again gets new ones.
 
 A machine with both IPv4 and IPv6 addresses is one client with both
 (`source = ["10.250.0.4", "fd00:250::4"]`). With `dns.range6`, a client may ask for an AAAA
@@ -289,5 +288,5 @@ Errors stop a change. Warnings have stable codes; kanata never refuses a change 
 | `unassigned-slot` | An inject rule's slot has no secret |
 | `wildcard-inject` | An inject rule uses a wildcard host |
 | `assignment-shadowed` | An assignment entry never matches |
-| `nested-client-delete` | Addresses a client loses (removed, or a range removed) fall to an outer client or to `default_profile` |
+| `nested-client-delete` | Addresses a client loses (removed, or a range removed) fall to an outer client |
 | `secret-unreadable`, `source-unavailable` | A reference cannot be read now (applied anyway) |

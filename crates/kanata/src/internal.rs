@@ -28,9 +28,7 @@ fn current(ctx: &ConnCtx) -> Result<(String, Arc<Effective>), BlockReason> {
     let snapshot = ctx.app.snapshot();
     let matched = snapshot.client_for(ctx.source, now_unix());
     match &matched {
-        ClientMatch::Client(_) | ClientMatch::Default { .. }
-            if matched.name() == ctx.client.as_deref() =>
-        {
+        ClientMatch::Client(_) if matched.name() == ctx.client.as_deref() => {
             match (matched.name(), matched.effective()) {
                 (Some(name), Some(e)) => Ok((name.to_string(), e.clone())),
                 _ => Err(BlockReason::ClientUnknown),

@@ -124,9 +124,7 @@ pub async fn handle(ctx: Arc<ConnCtx>, mut req: Request<Incoming>) -> Response<B
     // The client is found again for every request: the configuration may have changed.
     let matched = snapshot.client_for(ctx.source, now_unix());
     let effective: Arc<Effective> = match (&matched, matched.name()) {
-        (ClientMatch::Client(_) | ClientMatch::Default { .. }, name)
-            if name == ctx.client.as_deref() =>
-        {
+        (ClientMatch::Client(_), name) if name == ctx.client.as_deref() => {
             matched.effective().expect("effective").clone()
         }
         (ClientMatch::Expired(_), _) => {
