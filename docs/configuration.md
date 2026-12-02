@@ -287,5 +287,5 @@ Errors stop a change. Warnings have stable codes; kanata never refuses a change 
 | `unassigned-slot` | An inject rule's slot has no secret |
 | `wildcard-inject` | An inject rule uses a wildcard host |
 | `assignment-shadowed` | An assignment entry never matches |
-| `nested-client-delete` | A removed client's addresses fall to an outer client |
+| `nested-client-delete` | Addresses a client loses (removed, or a range removed) fall to an outer client or to `default_profile` |
 | `secret-unreadable`, `source-unavailable` | A reference cannot be read now (applied anyway) |

@@ -1425,8 +1425,14 @@ fn check_effective(
     }
 }
 
-/// Warnings about a change from `old` to `new` (`nested-client-delete`).
-pub fn diff_warnings(old: &Config, new: &Config, report: &mut Report) {
+/// Warnings about a change from `old` to `new` (`nested-client-delete`): addresses a client
+/// loses that fall to another client, or to `default_profile`.
+pub fn diff_warnings(
+    old: &Config,
+    new: &Config,
+    default_profile: Option<&str>,
+    report: &mut Report,
+) {
     for before in &old.clients {
         let after = new.client(&before.name);
         // Ranges the client loses: all of them when it is removed.
@@ -1449,19 +1455,21 @@ pub fn diff_warnings(old: &Config, new: &Config, report: &mut Report) {
                     Some((c, len))
                 })
                 .max_by_key(|(_, len)| *len);
-            let Some((outer, _)) = outer else { continue };
-            if outer.name == before.name {
-                continue;
-            }
+            let to = match (outer, default_profile) {
+                (Some((outer, _)), _) if outer.name == before.name => continue,
+                (Some((outer, _)), _) => format!("client {:?}", outer.name),
+                (None, Some(profile)) => format!("default_profile {profile:?}"),
+                (None, None) => continue,
+            };
             let message = if after.is_some() {
                 format!(
-                    "after removing {source} from client {:?}, those addresses fall to client {:?}",
-                    before.name, outer.name
+                    "after removing {source} from client {:?}, those addresses fall to {to}",
+                    before.name
                 )
             } else {
                 format!(
-                    "after removing client {:?}, its addresses {source} fall to client {:?}",
-                    before.name, outer.name
+                    "after removing client {:?}, its addresses {source} fall to {to}",
+                    before.name
                 )
             };
             report.warn(
@@ -1968,7 +1976,7 @@ action = "tunnel"
         assert_eq!(affected_clients(&old, &new), ["ws-12"]);
         assert_eq!(purged_clients(&old.config, &new.config), ["ws-12"]);
         let mut report = Report::default();
-        diff_warnings(&old.config, &new.config, &mut report);
+        diff_warnings(&old.config, &new.config, None, &mut report);
         assert_eq!(codes(&report.warnings), ["nested-client-delete"]);
     }
 
@@ -2005,14 +2013,27 @@ action = "tunnel"
         let (old, _) = ok(&text("[\"10.0.1.4\", \"10.9.0.4\"]"));
         let (new, _) = ok(&text("\"10.9.0.4\""));
         let mut report = Report::default();
-        diff_warnings(&old.config, &new.config, &mut report);
+        diff_warnings(&old.config, &new.config, None, &mut report);
         assert_eq!(codes(&report.warnings), ["nested-client-delete"]);
         assert!(report.warnings[0].message.contains("fall to client \"b\""));
         // Ranges kept, or covered by the client's own wider range, do not warn.
         let (wide, _) = ok(&text("[\"10.0.1.0/24\", \"10.0.1.4\", \"10.9.0.4\"]"));
         let (narrowed, _) = ok(&text("[\"10.0.1.0/24\", \"10.9.0.4\"]"));
         let mut report = Report::default();
-        diff_warnings(&wide.config, &narrowed.config, &mut report);
+        diff_warnings(&wide.config, &narrowed.config, None, &mut report);
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        // Addresses in no other client fall to default_profile.
+        let (old, _) = ok(&text("[\"10.9.0.4\", \"10.8.0.4\"]"));
+        let (new, _) = ok(&text("\"10.9.0.4\""));
+        let mut report = Report::default();
+        diff_warnings(&old.config, &new.config, None, &mut report);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        diff_warnings(&old.config, &new.config, Some("p"), &mut report);
+        assert_eq!(codes(&report.warnings), ["nested-client-delete"]);
+        assert!(
+            report.warnings[0]
+                .message
+                .contains("fall to default_profile \"p\"")
+        );
     }
 }

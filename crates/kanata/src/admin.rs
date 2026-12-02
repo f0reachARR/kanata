@@ -694,7 +694,12 @@ async fn validate(State(app): State<Arc<App>>, Json(input): Json<ValidateInput>)
         }
     };
     let (snapshot, mut report) = compile(&config, &app.policy_settings);
-    diff_warnings(current, &config, &mut report);
+    diff_warnings(
+        current,
+        &config,
+        app.policy_settings.default_profile.as_deref(),
+        &mut report,
+    );
     let affected = snapshot.map(|s| base.affected(&s)).unwrap_or_default();
     let status = if report.is_ok() {
         StatusCode::OK

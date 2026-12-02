@@ -469,7 +469,12 @@ impl App {
         let empty = Config::default();
         let old = current.config.as_deref().unwrap_or(&empty);
         let (snapshot, mut report) = compile(&config, &self.policy_settings);
-        diff_warnings(old, &config, &mut report);
+        diff_warnings(
+            old,
+            &config,
+            self.policy_settings.default_profile.as_deref(),
+            &mut report,
+        );
         let Some(snapshot) = snapshot else {
             return Err(CommitError::Invalid(report));
         };
