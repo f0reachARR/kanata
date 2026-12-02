@@ -1345,11 +1345,19 @@ fn check_effective(
                 .find(|&i| rule.covered_by(&rules[i]))
                 .expect("shadowed");
             let (code, msg) = if rule.is_derived() {
+                // Injection does not depend on which rule allows the request: behind an earlier
+                // allow, the derived rule is only redundant.
+                if rules[by].action == Action::Allow {
+                    continue;
+                }
                 (
                     "derived-rule-shadowed",
                     format!(
-                        "derived rule {} never matches because of {}; its injection never happens",
-                        rule.id, rules[by].id
+                        "derived rule {} never matches because {} ({}) matches first; its \
+                         injection never happens",
+                        rule.id,
+                        rules[by].id,
+                        rules[by].action.as_str()
                     ),
                 )
             } else {
@@ -1735,6 +1743,40 @@ secrets = { "key.k" = "k" }
             .find(|w| w.code == "derived-rule-widens")
             .unwrap();
         assert_eq!(widens.related_rule.as_deref(), Some("narrow/rules/0"));
+    }
+
+    /// A derived rule behind an earlier allow still injects; behind a deny it never does.
+    #[test]
+    fn warns_about_derived_rules_only_when_injection_is_lost() {
+        let config = |action: &str| {
+            format!(
+                r#"
+api_version = "v1"
+[secret_sources.env]
+type = "env"
+[secrets.k]
+source = "env"
+ref = "KANATA_K"
+[rulesets.first]
+[[rulesets.first.rules]]
+hosts = ["api.example.com"]
+action = "{action}"
+[rulesets.key.slots.k]
+placeholder = "k-{{id}}"
+[[rulesets.key.inject]]
+slot = "k"
+hosts = ["api.example.com"]
+header = "authorization"
+[profiles.p]
+rulesets = ["first", "key"]
+secrets = {{ "key.k" = "k" }}
+"#
+            )
+        };
+        let (_, report) = ok(&config("allow"));
+        assert!(!codes(&report.warnings).contains(&"derived-rule-shadowed"));
+        let (_, report) = ok(&config("deny"));
+        assert!(codes(&report.warnings).contains(&"derived-rule-shadowed"));
     }
 
     #[test]

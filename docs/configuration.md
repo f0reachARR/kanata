@@ -193,8 +193,10 @@ Rules are evaluated in order; the first match decides; nothing matching is block
 
 Every inject rule whose slot has a secret produces a **derived allow rule** with the same hosts,
 ports, methods and paths, placed after the ruleset's own rules (id `<inject id>/allow`). Identical
-derived rules are merged. Validation warns when a derived rule is hidden by an earlier rule
-(`derived-rule-shadowed`) or allows more than an earlier ruleset narrowed (`derived-rule-widens`).
+derived rules are merged. Injection does not depend on which rule allows the request, so a
+derived rule behind an earlier allow is redundant but harmless. Validation warns when a derived
+rule is hidden by an earlier deny (`derived-rule-shadowed`: the injection never happens) or
+allows more than an earlier ruleset narrowed (`derived-rule-widens`).
 
 A placeholder is only replaced on the destinations of its slot's inject rules; a request carrying
 it to another host (in headers, the URL or the body) is blocked with
@@ -278,7 +280,7 @@ Errors stop a change. Warnings have stable codes; kanata never refuses a change 
 | Warning | Meaning |
 | --- | --- |
 | `rule-shadowed` | A rule never matches because an earlier rule covers it |
-| `derived-rule-shadowed` | A derived rule never matches: its injection never happens |
+| `derived-rule-shadowed` | An earlier deny hides a derived rule: its injection never happens |
 | `derived-rule-widens` | A derived rule allows more than an earlier ruleset's narrowed allow |
 | `unused-ruleset` | No profile or client uses the ruleset |
 | `unassigned-slot` | An inject rule's slot has no secret |
