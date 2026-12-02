@@ -212,8 +212,8 @@ API, the caller should check:
 
 ## Not implemented yet
 
-- Signing (`sign`, AWS SigV4) and slots with fields, request context for brokers (`context`,
-  `deny`): the extension part of the design.
+- Signing (`sign`, AWS SigV4), slots with fields and rewrite rules: see
+  [the design](design/broker-v2.md).
 - Per-caller permissions on the admin API (read only or changes, per certificate name), PROXY
   protocol, per-profile CAs.
 - Stores shared by several proxies (the interface allows it; only SQLite exists).

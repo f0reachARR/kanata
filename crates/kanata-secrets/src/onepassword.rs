@@ -304,6 +304,7 @@ mod tests {
             ruleset: "r".into(),
             slot: "x".into(),
             keys: Default::default(),
+            placeholders: Default::default(),
         }
     }
 

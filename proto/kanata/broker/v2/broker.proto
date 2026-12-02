@@ -1,0 +1,100 @@
+// The interface between kanata and an external secret broker.
+//
+// kanata asks the broker for the value of a reference for a client (Resolve), and, for requests
+// owned by a rewrite rule, hands it the request and, for exchanges, the upstream's response
+// (Rewrite). See docs/design/broker-v2.md for the contract.
+
+syntax = "proto3";
+
+package kanata.broker.v2;
+
+import "google/protobuf/duration.proto";
+import "google/protobuf/timestamp.proto";
+
+service Broker {
+  // The value of a reference for a client.
+  rpc Resolve(Target) returns (Resolution);
+  // Rewrite a request before it is sent upstream, or its response before it is returned.
+  rpc Rewrite(RewriteRequest) returns (RewriteResponse);
+}
+
+message Target {
+  // The secret's `ref`.
+  string ref = 1;
+  string client = 2;
+  // Keys the inject rule took out of the request (missing keys are left out; empty in Rewrite).
+  map<string, string> keys = 3;
+  // Field name -> this client's placeholder for the slot ("value" for slots without fields).
+  map<string, string> placeholders = 4;
+}
+
+message Resolution {
+  // Absent: no value (the request is sent without injecting).
+  Value value = 1;
+  // Why there is no value. Logged by kanata; never sent to the client.
+  string reason = 2;
+  // Absent: kanata's default; zero: do not cache. It can only shorten caching.
+  google.protobuf.Duration ttl = 3;
+  // Only without a value: answer the client with this (status 400-599), send nothing upstream.
+  HttpResponse response = 4;
+}
+
+message Value {
+  // Slots without fields use the single field "value".
+  map<string, bytes> fields = 1;
+  // When the value stops being valid. Omitted means it does not expire.
+  google.protobuf.Timestamp expires_at = 2;
+}
+
+enum Kind {
+  KIND_UNSPECIFIED = 0;
+  // Credential endpoints: the response is rewritten too.
+  KIND_EXCHANGE = 1;
+  // The request only; the response goes to the client as it is.
+  KIND_SIGN = 2;
+}
+
+message RewriteRequest {
+  Target target = 1;
+  // The rewrite rule's `name`.
+  string rule = 2;
+  Kind kind = 3;
+  // Empty for a request; for a response, what the request step returned.
+  bytes state = 4;
+  oneof message {
+    // As the client sent it.
+    HttpRequest request = 5;
+    // As the upstream answered (exchange only).
+    HttpResponse response = 6;
+  }
+}
+
+message RewriteResponse {
+  // Kept by kanata (in memory only) and sent back with the response step.
+  bytes state = 1;
+  oneof message {
+    // Send this upstream. Method, scheme, host and path must be unchanged; the query may differ.
+    HttpRequest request = 2;
+    // Return this to the client (from the request step: without sending anything upstream).
+    HttpResponse response = 3;
+  }
+}
+
+message HttpRequest {
+  string method = 1;
+  // https://host/path?query
+  string url = 2;
+  repeated Header headers = 3;
+  bytes body = 4;
+}
+
+message HttpResponse {
+  uint32 status = 1;
+  repeated Header headers = 2;
+  bytes body = 3;
+}
+
+message Header {
+  string name = 1;
+  bytes value = 2;
+}

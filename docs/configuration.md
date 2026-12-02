@@ -121,6 +121,17 @@ Values are kept in memory only and never written to disk or logs. Not-found and 
 are cached for 10 seconds. Values with an expiry (from brokers) are cached until a minute before
 it and refreshed in the background.
 
+A `grpc` source asks an external broker
+([`proto/kanata/broker/v2/broker.proto`](../proto/kanata/broker/v2/broker.proto)). The broker gets
+the secret's `ref`, the client's name, the keys the inject rule took out of the request and the
+client's placeholders for the slot, and nothing else. It answers with a value (with an optional
+expiry), with no value (the request is sent without injecting), or with a response (status
+400-599) that kanata returns to the client instead of sending the request, recorded with the
+decision `answered`: a broker reports an expired token with a 401, for example. An answer's `ttl`
+can only shorten caching; zero means not cached. A broker that stores a value for one client binds
+it to the placeholders it was given, so that a client deleted and created again (with new
+placeholders) does not get the old one.
+
 ### Secrets
 
 ```toml

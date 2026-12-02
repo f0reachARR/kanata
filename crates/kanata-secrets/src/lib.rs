@@ -86,6 +86,18 @@ pub struct ResolveRequest {
     pub slot: String,
     /// Keys taken out of the request (missing ones are left out).
     pub keys: BTreeMap<String, String>,
+    /// The client's placeholders for the slot, by field (`value` for slots without fields).
+    /// Passed to brokers; not part of the cache key (they change only with a purge of the
+    /// client, which drops its entries).
+    pub placeholders: BTreeMap<String, String>,
+}
+
+/// An answer to send to the client instead of a value (from a broker).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpAnswer {
+    pub status: u16,
+    pub headers: Vec<(String, Vec<u8>)>,
+    pub body: Vec<u8>,
 }
 
 /// How the answer may be cached (from the provider).
@@ -103,6 +115,8 @@ pub enum Answer {
     Value(Value),
     /// The source has no value: inject nothing (the placeholder goes upstream).
     NoValue(String),
+    /// Answer the client with this instead of sending the request (status 400-599).
+    Respond(HttpAnswer),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

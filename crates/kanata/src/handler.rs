@@ -6,11 +6,12 @@ use std::time::Instant;
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue, Request, Response};
 use hyper::body::Incoming;
+use kanata_policy::eval::Placeholder;
 use kanata_policy::eval::{self, BlockReason, Blocked, Body as BodyView, Head, Parts, Plan};
 use kanata_policy::host::normalize_host;
 use kanata_policy::path::query_keys;
 use kanata_policy::{ClientMatch, Config, Effective};
-use kanata_secrets::{Outcome, ResolveRequest, Value};
+use kanata_secrets::{HttpAnswer, Outcome, ResolveRequest, Value};
 
 use crate::body::{self, ReadBody};
 use crate::log::{Audit, Injected, RequestRecord};
@@ -29,6 +30,9 @@ const HOP_BY_HOP: &[&str] = &[
     "transfer-encoding",
     "upgrade",
 ];
+
+/// Headers dropped from a broker's answer: kanata frames the message itself.
+const BROKER_DROPPED: &[&str] = &["host", "content-encoding", "content-length", "trailer"];
 
 /// Response headers in which a reflected real value is turned back into the placeholder.
 const REFLECTING_HEADERS: &[&str] = &["location", "content-location", "link", "refresh"];
@@ -253,15 +257,17 @@ pub async fn handle(ctx: Arc<ConnCtx>, mut req: Request<Incoming>) -> Response<B
         &effective,
         &client,
         &plan,
+        &placeholders,
         &mut record,
     )
     .await
     {
         Ok(v) => v,
-        Err((reason, error)) => {
+        Err(Stop::Refuse(reason, error)) => {
             record.error = Some(error);
             return refuse(&ctx, record, Blocked::new(reason), None, started);
         }
+        Err(Stop::Answer(answer)) => return answered(&ctx, record, &answer, started),
     };
     let mut headers = headers;
     let mut path_and_query = path_and_query;
@@ -510,6 +516,13 @@ pub async fn handle(ctx: Arc<ConnCtx>, mut req: Request<Incoming>) -> Response<B
     out
 }
 
+/// Why a request is not sent after fetching its values.
+enum Stop {
+    Refuse(BlockReason, String),
+    /// A source answered with a response for the client.
+    Answer(Arc<HttpAnswer>),
+}
+
 /// Fetches the values of a plan. `None` means the source has no value (nothing is injected).
 async fn fetch_values(
     ctx: &ConnCtx,
@@ -517,8 +530,9 @@ async fn fetch_values(
     effective: &Effective,
     client: &str,
     plan: &Plan,
+    placeholders: &[Placeholder],
     record: &mut RequestRecord,
-) -> Result<Vec<Option<Arc<Value>>>, (BlockReason, String)> {
+) -> Result<Vec<Option<Arc<Value>>>, Stop> {
     let app = &ctx.app;
     let requests: Vec<(String, ResolveRequest)> = plan
         .items
@@ -538,6 +552,11 @@ async fn fetch_values(
                     ruleset: inject.ruleset.clone(),
                     slot: slot.to_string(),
                     keys: item.keys.clone(),
+                    placeholders: placeholders
+                        .iter()
+                        .filter(|p| p.slot == item.slot)
+                        .map(|p| ("value".to_string(), p.value.clone()))
+                        .collect(),
                 },
             )
         })
@@ -551,6 +570,7 @@ async fn fetch_values(
     .await;
     let mut values = Vec::with_capacity(results.len());
     let mut failure = None;
+    let mut answer = None;
     for ((item, (source, _)), result) in plan.items.iter().zip(&requests).zip(results) {
         let mut injected = Injected {
             rule: item.inject.clone(),
@@ -587,6 +607,12 @@ async fn fetch_values(
                         injected.reason = (!reason.is_empty()).then_some(reason);
                         values.push(None);
                     }
+                    Outcome::Respond(response) => {
+                        injected.skipped = Some("answered".into());
+                        // The first in rule order is the answer.
+                        answer.get_or_insert(response);
+                        values.push(None);
+                    }
                 }
             }
             Err(error) => {
@@ -608,10 +634,47 @@ async fn fetch_values(
         }
         record.injected.push(injected);
     }
-    match failure {
-        Some(f) => Err(f),
-        None => Ok(values),
+    match (failure, answer) {
+        (Some((reason, error)), _) => Err(Stop::Refuse(reason, error)),
+        (None, Some(answer)) => Err(Stop::Answer(answer)),
+        (None, None) => Ok(values),
     }
+}
+
+/// A response made from a broker's answer. Hop-by-hop and framing headers are kanata's.
+pub fn broker_response(answer: &HttpAnswer) -> Response<Body> {
+    let mut builder = Response::builder().status(answer.status);
+    for (name, value) in &answer.headers {
+        let lower = name.as_str();
+        if HOP_BY_HOP.contains(&lower) || BROKER_DROPPED.contains(&lower) {
+            continue;
+        }
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_bytes(value),
+        ) {
+            builder = builder.header(name, value);
+        }
+    }
+    builder
+        .body(body::full(answer.body.clone()))
+        .expect("checked by the provider")
+}
+
+/// Answers the client with a source's response instead of sending the request.
+fn answered(
+    ctx: &ConnCtx,
+    mut record: RequestRecord,
+    answer: &HttpAnswer,
+    started: Instant,
+) -> Response<Body> {
+    record.phase = "finished";
+    record.decision = "answered".into();
+    record.status = Some(answer.status);
+    record.duration_ms = Some(started.elapsed().as_millis() as u64);
+    ctx.app.metrics.request("answered", None);
+    ctx.app.logger.request(record);
+    broker_response(answer)
 }
 
 /// Answers a refused request with its reason.

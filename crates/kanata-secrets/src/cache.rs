@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::OnceCell;
 use tokio::time::Instant;
 
-use crate::{Answer, FetchError, Provider, ResolveRequest, Value};
+use crate::{Answer, FetchError, HttpAnswer, Provider, ResolveRequest, Value};
 
 /// Per-source settings.
 #[derive(Debug, Clone, PartialEq)]
@@ -79,6 +79,8 @@ pub struct SecretStatus {
 pub enum Outcome {
     Value(Arc<Value>),
     NoValue(String),
+    /// Answer the client with this instead of sending the request.
+    Respond(Arc<HttpAnswer>),
 }
 
 #[derive(Debug, Clone)]
@@ -113,6 +115,7 @@ enum CacheKey {
 enum Cached {
     Value(Arc<Value>),
     NoValue(String),
+    Respond(Arc<HttpAnswer>),
     Error(FetchError),
 }
 
@@ -336,9 +339,13 @@ impl Inner {
             .ok_or_else(|| FetchError::UnknownSource(source_name.to_string()))?;
         let per_request = source.provider.per_request();
         let key = if per_request {
+            // Placeholders are not part of the key: they change only with a purge of the
+            // client, which drops its entries.
+            let mut request = request.clone();
+            request.placeholders.clear();
             CacheKey::Request {
                 source: source_name.to_string(),
-                request: request.clone(),
+                request,
             }
         } else {
             CacheKey::Secret {
@@ -478,7 +485,7 @@ impl Inner {
                 };
                 (Cached::Value(Arc::new(value)), ttl, hard_until)
             }
-            Ok((Answer::NoValue(reason), hint)) => {
+            Ok((answer @ (Answer::NoValue(_) | Answer::Respond(_)), hint)) => {
                 let mut ttl = limits
                     .negative_ttl
                     .min(settings.ttl.max(Duration::from_secs(1)));
@@ -488,7 +495,12 @@ impl Inner {
                 if hint.no_store {
                     ttl = Duration::ZERO;
                 }
-                (Cached::NoValue(reason), ttl, None)
+                let cached = match answer {
+                    Answer::Respond(response) => Cached::Respond(Arc::new(response)),
+                    Answer::NoValue(reason) => Cached::NoValue(reason),
+                    Answer::Value(_) => unreachable!("matched above"),
+                };
+                (cached, ttl, None)
             }
             Err(error @ (FetchError::NotFound | FetchError::Denied)) => {
                 self.record_error(&request.secret, &error.to_string());
@@ -640,6 +652,10 @@ fn finish(cached: Cached, from_cache: bool) -> Result<Fetched, FetchError> {
             outcome: Outcome::NoValue(reason),
             from_cache,
         }),
+        Cached::Respond(response) => Ok(Fetched {
+            outcome: Outcome::Respond(response),
+            from_cache,
+        }),
         Cached::Error(e) => Err(e),
     }
 }
@@ -728,6 +744,7 @@ mod tests {
             ruleset: "r".into(),
             slot: "x".into(),
             keys: Default::default(),
+            placeholders: Default::default(),
         }
     }
 
@@ -735,6 +752,7 @@ mod tests {
         match &f.outcome {
             Outcome::Value(v) => String::from_utf8(v.primary().unwrap().to_vec()).unwrap(),
             Outcome::NoValue(r) => format!("none:{r}"),
+            Outcome::Respond(r) => format!("respond:{}", r.status),
         }
     }
 

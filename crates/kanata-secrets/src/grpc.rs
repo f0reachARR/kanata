@@ -1,8 +1,9 @@
 //! The `grpc` source: an external broker decides which value to return (see
-//! `proto/kanata/broker/v1/broker.proto`).
+//! `proto/kanata/broker/v2/broker.proto` and `docs/design/broker-v2.md`).
 //!
-//! The broker receives the secret's name and `ref`, the client, profile, ruleset, slot and the keys
-//! taken out of the request, and nothing else. Answers are cached per whole request.
+//! For `Resolve`, the broker receives the secret's `ref`, the client, the keys taken out of the
+//! request and the client's placeholders for the slot, and nothing else. Answers are cached per
+//! whole request (without the placeholders).
 
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
@@ -11,13 +12,15 @@ use async_trait::async_trait;
 use hyper_util::rt::TokioIo;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
 
-use crate::{Answer, CacheHint, FetchError, Provider, ResolveRequest, SecretBytes, Value};
+use crate::{
+    Answer, CacheHint, FetchError, HttpAnswer, Provider, ResolveRequest, SecretBytes, Value,
+};
 
 pub mod pb {
-    tonic::include_proto!("kanata.broker.v1");
+    tonic::include_proto!("kanata.broker.v2");
 }
 
-use pb::secret_broker_client::SecretBrokerClient;
+use pb::broker_client::BrokerClient;
 
 pub struct GrpcProvider {
     channel: Channel,
@@ -98,42 +101,81 @@ fn to_system_time(t: prost_types::Timestamp) -> Option<SystemTime> {
     Some(SystemTime::UNIX_EPOCH + Duration::new(secs, nanos))
 }
 
+/// Maps a gRPC status to a fetch error. The message is the broker's and is logged.
+fn fetch_error(status: tonic::Status) -> FetchError {
+    match status.code() {
+        tonic::Code::DeadlineExceeded => FetchError::Timeout,
+        tonic::Code::NotFound => FetchError::NotFound,
+        tonic::Code::PermissionDenied => FetchError::Denied,
+        _ => FetchError::Failed(format!("{}: {}", status.code(), status.message())),
+    }
+}
+
+fn to_duration(d: prost_types::Duration) -> Duration {
+    Duration::new(d.seconds.max(0) as u64, d.nanos.max(0) as u32)
+}
+
+/// A broker's answer to a request, checked: a status in `statuses` and headers that are valid
+/// HTTP.
+pub fn http_answer(
+    response: pb::HttpResponse,
+    statuses: std::ops::RangeInclusive<u16>,
+) -> Result<HttpAnswer, FetchError> {
+    let status = u16::try_from(response.status)
+        .ok()
+        .filter(|s| statuses.contains(s))
+        .ok_or_else(|| {
+            FetchError::Failed(format!(
+                "the broker answered with status {}, outside {}-{}",
+                response.status,
+                statuses.start(),
+                statuses.end()
+            ))
+        })?;
+    let mut headers = Vec::with_capacity(response.headers.len());
+    for h in response.headers {
+        if http::HeaderName::from_bytes(h.name.as_bytes()).is_err()
+            || http::HeaderValue::from_bytes(&h.value).is_err()
+        {
+            return Err(FetchError::Failed(
+                "the broker answered with an invalid header".into(),
+            ));
+        }
+        headers.push((h.name.to_ascii_lowercase(), h.value));
+    }
+    Ok(HttpAnswer {
+        status,
+        headers,
+        body: response.body,
+    })
+}
+
 #[async_trait]
 impl Provider for GrpcProvider {
     async fn resolve(&self, request: &ResolveRequest) -> Result<(Answer, CacheHint), FetchError> {
-        let mut message = tonic::Request::new(pb::ResolveRequest {
-            secret: request.secret.clone(),
+        let mut message = tonic::Request::new(pb::Target {
             r#ref: request.reference.clone(),
             client: request.client.clone(),
-            profile: request.profile.clone(),
-            ruleset: request.ruleset.clone(),
-            slot: request.slot.clone(),
             keys: request.keys.clone().into_iter().collect(),
+            placeholders: request.placeholders.clone().into_iter().collect(),
         });
         message.set_timeout(self.timeout);
-        let response = SecretBrokerClient::new(self.channel.clone())
+        let resolution = BrokerClient::new(self.channel.clone())
             .resolve(message)
             .await
-            .map_err(|status| match status.code() {
-                tonic::Code::DeadlineExceeded => FetchError::Timeout,
-                tonic::Code::NotFound => FetchError::NotFound,
-                tonic::Code::PermissionDenied => FetchError::Denied,
-                _ => FetchError::Failed(format!("{}: {}", status.code(), status.message())),
-            })?
+            .map_err(fetch_error)?
             .into_inner();
         let mut hint = CacheHint::default();
-        match response.cache.and_then(|c| c.policy) {
-            Some(pb::cache_policy::Policy::Ttl(d)) => {
-                hint.ttl = Some(Duration::new(
-                    d.seconds.max(0) as u64,
-                    d.nanos.max(0) as u32,
-                ));
-            }
-            Some(pb::cache_policy::Policy::NoStore(true)) => hint.no_store = true,
-            _ => {}
+        match resolution.ttl.map(to_duration) {
+            Some(d) if d.is_zero() => hint.no_store = true,
+            Some(d) => hint.ttl = Some(d),
+            None => {}
         }
-        match response.result {
-            Some(pb::resolve_response::Result::Value(v)) => {
+        match (resolution.value, resolution.response) {
+            (Some(_), Some(_)) => Err(FetchError::Failed(
+                "the broker answered with both a value and a response".into(),
+            )),
+            (Some(v), None) => {
                 if v.fields.is_empty() {
                     return Err(FetchError::Failed("the broker returned no fields".into()));
                 }
@@ -147,10 +189,10 @@ impl Provider for GrpcProvider {
                 };
                 Ok((Answer::Value(value), hint))
             }
-            Some(pb::resolve_response::Result::NoValue(n)) => Ok((Answer::NoValue(n.reason), hint)),
-            None => Err(FetchError::Failed(
-                "the broker returned an unknown answer".into(),
-            )),
+            (None, Some(response)) => {
+                Ok((Answer::Respond(http_answer(response, 400..=599)?), hint))
+            }
+            (None, None) => Ok((Answer::NoValue(resolution.reason), hint)),
         }
     }
 
@@ -182,31 +224,84 @@ mod tests {
 
     struct Broker;
 
+    fn header(name: &str, value: &str) -> pb::Header {
+        pb::Header {
+            name: name.into(),
+            value: value.as_bytes().to_vec(),
+        }
+    }
+
     #[tonic::async_trait]
-    impl pb::secret_broker_server::SecretBroker for Broker {
+    impl pb::broker_server::Broker for Broker {
         async fn resolve(
             &self,
-            request: tonic::Request<pb::ResolveRequest>,
-        ) -> Result<tonic::Response<pb::ResolveResponse>, tonic::Status> {
-            let r = request.into_inner();
-            let result = match (r.r#ref.as_str(), r.keys.get("app").map(String::as_str)) {
-                ("kintone", Some(app)) => Some(pb::resolve_response::Result::Value(pb::Value {
-                    fields: HashMap::from([(
-                        "value".to_string(),
-                        format!("token-{app}-{}", r.client).into_bytes(),
-                    )]),
-                    expires_at: None,
-                })),
-                ("kintone", None) => Some(pb::resolve_response::Result::NoValue(pb::NoValue {
+            request: tonic::Request<pb::Target>,
+        ) -> Result<tonic::Response<pb::Resolution>, tonic::Status> {
+            let t = request.into_inner();
+            let value = |text: String| pb::Value {
+                fields: HashMap::from([("value".to_string(), text.into_bytes())]),
+                expires_at: None,
+            };
+            let response = |status: u32, headers: Vec<pb::Header>| pb::HttpResponse {
+                status,
+                headers,
+                body: b"log in again".to_vec(),
+            };
+            let resolution = match (t.r#ref.as_str(), t.keys.get("app").map(String::as_str)) {
+                ("kintone", Some(app)) => pb::Resolution {
+                    value: Some(value(format!("token-{app}-{}", t.client))),
+                    ..Default::default()
+                },
+                ("kintone", None) => pb::Resolution {
                     reason: "no app".into(),
-                })),
-                ("unknown", _) => None,
+                    ..Default::default()
+                },
+                // The placeholders reach the broker.
+                ("bound", _) => pb::Resolution {
+                    value: Some(value(format!(
+                        "for-{}",
+                        t.placeholders.get("value").cloned().unwrap_or_default()
+                    ))),
+                    ttl: Some(prost_types::Duration {
+                        seconds: 0,
+                        nanos: 0,
+                    }),
+                    ..Default::default()
+                },
+                ("expired", _) => pb::Resolution {
+                    response: Some(response(
+                        401,
+                        vec![header("WWW-Authenticate", "Bearer error=\"invalid_token\"")],
+                    )),
+                    ..Default::default()
+                },
+                ("fake-success", _) => pb::Resolution {
+                    response: Some(response(200, vec![])),
+                    ..Default::default()
+                },
+                ("bad-header", _) => pb::Resolution {
+                    response: Some(response(401, vec![header("bad header", "x")])),
+                    ..Default::default()
+                },
+                ("both", _) => pb::Resolution {
+                    value: Some(value("v".into())),
+                    response: Some(response(401, vec![])),
+                    ..Default::default()
+                },
+                ("no-fields", _) => pb::Resolution {
+                    value: Some(pb::Value::default()),
+                    ..Default::default()
+                },
                 _ => return Err(tonic::Status::permission_denied("no")),
             };
-            Ok(tonic::Response::new(pb::ResolveResponse {
-                result,
-                cache: None,
-            }))
+            Ok(tonic::Response::new(resolution))
+        }
+
+        async fn rewrite(
+            &self,
+            _: tonic::Request<pb::RewriteRequest>,
+        ) -> Result<tonic::Response<pb::RewriteResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("no rewrite"))
         }
     }
 
@@ -222,6 +317,7 @@ mod tests {
             keys: app
                 .map(|a| [("app".to_string(), a.to_string())].into())
                 .unwrap_or_default(),
+            placeholders: [("value".to_string(), "ph-1".to_string())].into(),
         }
     }
 
@@ -234,7 +330,7 @@ mod tests {
         tokio::spawn(
             tonic::transport::Server::builder()
                 .add_service(health)
-                .add_service(pb::secret_broker_server::SecretBrokerServer::new(Broker))
+                .add_service(pb::broker_server::BrokerServer::new(Broker))
                 .serve_with_incoming(tokio_stream_unix(listener)),
         );
         let provider = GrpcProvider::new(
@@ -254,41 +350,45 @@ mod tests {
         let value = |f: crate::Fetched| match f.outcome {
             Outcome::Value(v) => String::from_utf8(v.primary().unwrap().to_vec()).unwrap(),
             Outcome::NoValue(r) => format!("none:{r}"),
+            Outcome::Respond(r) => format!("respond:{}", r.status),
         };
-        let a = secrets
-            .get("broker", &request("kintone", Some("12")))
-            .await
-            .unwrap();
-        assert_eq!(value(a), "token-12-ws-1");
-        let b = secrets
-            .get("broker", &request("kintone", Some("34")))
-            .await
-            .unwrap();
-        assert_eq!(value(b), "token-34-ws-1");
-        // Cached per request.
-        assert!(
-            secrets
-                .get("broker", &request("kintone", Some("12")))
-                .await
-                .unwrap()
-                .from_cache
-        );
-        let none = secrets
-            .get("broker", &request("kintone", None))
-            .await
-            .unwrap();
-        assert_eq!(value(none), "none:no app");
-        assert!(matches!(
-            secrets.get("broker", &request("unknown", None)).await,
-            Err(FetchError::Failed(_))
-        ));
+        let get = |reference: &'static str, app: Option<&'static str>| {
+            let secrets = secrets.clone();
+            async move { secrets.get("broker", &request(reference, app)).await }
+        };
         assert_eq!(
-            secrets
-                .get("broker", &request("other", None))
-                .await
-                .unwrap_err(),
-            FetchError::Denied
+            value(get("kintone", Some("12")).await.unwrap()),
+            "token-12-ws-1"
         );
+        assert_eq!(
+            value(get("kintone", Some("34")).await.unwrap()),
+            "token-34-ws-1"
+        );
+        // Cached per request.
+        assert!(get("kintone", Some("12")).await.unwrap().from_cache);
+        assert_eq!(value(get("kintone", None).await.unwrap()), "none:no app");
+        // Placeholders are sent, and a zero ttl is not cached.
+        assert_eq!(value(get("bound", None).await.unwrap()), "for-ph-1");
+        assert!(!get("bound", None).await.unwrap().from_cache);
+        // A response in place of a value, cached like no value; its headers are kept.
+        let expired = get("expired", None).await.unwrap();
+        match &expired.outcome {
+            Outcome::Respond(r) => {
+                assert_eq!(r.status, 401);
+                assert_eq!(r.headers[0].0, "www-authenticate");
+                assert_eq!(r.body, b"log in again");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(get("expired", None).await.unwrap().from_cache);
+        // Invalid answers are failures.
+        for reference in ["fake-success", "bad-header", "both", "no-fields"] {
+            assert!(
+                matches!(get(reference, None).await, Err(FetchError::Failed(_))),
+                "{reference}"
+            );
+        }
+        assert_eq!(get("other", None).await.unwrap_err(), FetchError::Denied);
     }
 
     /// Accepted Unix connections as a stream for tonic.

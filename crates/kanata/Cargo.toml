@@ -47,3 +47,4 @@ x509-parser = "0.18.1"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+tonic = { version = "0.14.9", default-features = false, features = ["server", "router"] }

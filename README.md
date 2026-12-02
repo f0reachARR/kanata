@@ -119,7 +119,7 @@ Clients must trust the proxy's CA (`http://proxy.internal/ca.pem`).
 - [Admin API](docs/api.md).
 - [Deployment and security](docs/deployment.md): interception, what must hold for source addresses
   to be trusted, IAM permissions, and what kanata does not protect.
-- [Broker interface](proto/kanata/broker/v1/broker.proto) for `grpc` secret sources.
+- [Broker interface](proto/kanata/broker/v2/broker.proto) for `grpc` secret sources.
 - [Examples](examples/): settings, a configuration, and rulesets for common services.
 
 ## Layout

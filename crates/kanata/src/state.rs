@@ -694,6 +694,7 @@ impl App {
                 ruleset: String::new(),
                 slot: String::new(),
                 keys: Default::default(),
+                placeholders: Default::default(),
             };
             let probe = &probe;
             async move {
