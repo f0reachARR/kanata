@@ -149,3 +149,54 @@ audit = "{dir}/audit.jsonl"
     assert!(log.contains("\"event\":\"dns\""));
     assert!(log.contains("\"kind\":\"tunnel\""));
 }
+
+/// Queries from sources that are no client are logged at most at the client query rate.
+#[tokio::test]
+async fn limits_logs_of_unknown_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    std::fs::write(&config, CONFIG).unwrap();
+    let settings: Settings = toml::from_str(&format!(
+        r#"
+state_dir = "{dir}/state"
+mode = "static"
+config_file = "{config}"
+[listen]
+http = ["127.0.0.1:0"]
+interception = "none"
+[dns]
+mode = "fake-ip"
+listen = ["127.0.0.1:0"]
+range = "127.100.0.0/16"
+rate_per_client = 2.0
+[admin]
+socket = "{dir}/admin.sock"
+[log]
+file = "{dir}/requests.jsonl"
+"#,
+        dir = dir.path().display(),
+        config = config.display(),
+    ))
+    .unwrap();
+    let running = server::start(settings).await.unwrap();
+    let dns = running.dns[0];
+    // 127.0.0.2 is no client.
+    let socket = tokio::net::UdpSocket::bind("127.0.0.2:0").await.unwrap();
+    let mut query = Message::new(7, MessageType::Query, OpCode::Query);
+    query.queries.push(Query::query(
+        Name::from_ascii("web.example.").unwrap(),
+        RecordType::A,
+    ));
+    let query = query.to_vec().unwrap();
+    for _ in 0..50 {
+        socket.send_to(&query, dns).await.unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let log = std::fs::read_to_string(dir.path().join("requests.jsonl")).unwrap_or_default();
+    let refused = log.lines().filter(|l| l.contains("\"refused\"")).count();
+    // The burst is twice the rate.
+    assert!(
+        (1..=5).contains(&refused),
+        "{refused} refused queries logged"
+    );
+}
