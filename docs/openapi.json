@@ -1081,6 +1081,17 @@
             ],
             "description": "Deadline of one fetch (default 2s for `grpc`, 5s otherwise)."
           },
+          "rewrite_timeout": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Duration"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`grpc`: deadline of one step of a rewrite (default 10s)."
+          },
           "cache_ttl": {
             "anyOf": [
               {

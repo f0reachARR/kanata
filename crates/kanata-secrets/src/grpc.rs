@@ -13,7 +13,8 @@ use hyper_util::rt::TokioIo;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
 
 use crate::{
-    Answer, CacheHint, FetchError, HttpAnswer, Provider, ResolveRequest, SecretBytes, Value,
+    Answer, CacheHint, FetchError, HttpAnswer, HttpRequestMessage, Provider, ResolveRequest,
+    RewriteAnswer, RewriteCall, RewriteKind, RewriteMessage, SecretBytes, Value,
 };
 
 pub mod pb {
@@ -25,6 +26,7 @@ use pb::broker_client::BrokerClient;
 pub struct GrpcProvider {
     channel: Channel,
     timeout: Duration,
+    rewrite_timeout: Duration,
 }
 
 /// Mutual TLS files for an `https://` endpoint.
@@ -37,7 +39,12 @@ pub struct TlsFiles {
 
 impl GrpcProvider {
     /// Connects lazily to `unix:<path>` or `https://<host>:<port>`.
-    pub fn new(endpoint: &str, tls: &TlsFiles, timeout: Duration) -> Result<Self, String> {
+    pub fn new(
+        endpoint: &str,
+        tls: &TlsFiles,
+        timeout: Duration,
+        rewrite_timeout: Duration,
+    ) -> Result<Self, String> {
         let channel = if let Some(path) = endpoint.strip_prefix("unix:") {
             let path = PathBuf::from(path);
             Endpoint::try_from("http://broker.invalid")
@@ -68,7 +75,11 @@ impl GrpcProvider {
         } else {
             return Err("the endpoint must be unix:<path> or https://<host>:<port>".into());
         };
-        Ok(Self { channel, timeout })
+        Ok(Self {
+            channel,
+            timeout,
+            rewrite_timeout,
+        })
     }
 }
 
@@ -150,8 +161,95 @@ pub fn http_answer(
     })
 }
 
+fn headers_out(headers: &[(String, Vec<u8>)]) -> Vec<pb::Header> {
+    headers
+        .iter()
+        .map(|(name, value)| pb::Header {
+            name: name.clone(),
+            value: value.clone(),
+        })
+        .collect()
+}
+
+/// A request from a broker, checked: headers that are valid HTTP.
+fn request_in(request: pb::HttpRequest) -> Result<HttpRequestMessage, FetchError> {
+    let mut headers = Vec::with_capacity(request.headers.len());
+    for h in request.headers {
+        if http::HeaderName::from_bytes(h.name.as_bytes()).is_err()
+            || http::HeaderValue::from_bytes(&h.value).is_err()
+        {
+            return Err(FetchError::Failed(
+                "the broker answered with an invalid header".into(),
+            ));
+        }
+        headers.push((h.name.to_ascii_lowercase(), h.value));
+    }
+    Ok(HttpRequestMessage {
+        method: request.method,
+        url: request.url,
+        headers,
+        body: request.body,
+    })
+}
+
 #[async_trait]
 impl Provider for GrpcProvider {
+    async fn rewrite(&self, call: RewriteCall) -> Result<RewriteAnswer, FetchError> {
+        let message = match call.message {
+            RewriteMessage::Request(r) => pb::rewrite_request::Message::Request(pb::HttpRequest {
+                headers: headers_out(&r.headers),
+                method: r.method,
+                url: r.url,
+                body: r.body,
+            }),
+            RewriteMessage::Response(r) => {
+                pb::rewrite_request::Message::Response(pb::HttpResponse {
+                    status: u32::from(r.status),
+                    headers: headers_out(&r.headers),
+                    body: r.body,
+                })
+            }
+        };
+        let mut request = tonic::Request::new(pb::RewriteRequest {
+            target: Some(pb::Target {
+                r#ref: call.reference,
+                client: call.client,
+                keys: Default::default(),
+                placeholders: call.placeholders.into_iter().collect(),
+            }),
+            rule: call.rule,
+            kind: match call.kind {
+                RewriteKind::Exchange => pb::Kind::Exchange,
+                RewriteKind::Sign => pb::Kind::Sign,
+            } as i32,
+            state: call.state.to_vec(),
+            message: Some(message),
+        });
+        request.set_timeout(self.rewrite_timeout);
+        let answer = BrokerClient::new(self.channel.clone())
+            .rewrite(request)
+            .await
+            .map_err(fetch_error)?
+            .into_inner();
+        let message = match answer.message {
+            Some(pb::rewrite_response::Message::Request(r)) => {
+                RewriteMessage::Request(request_in(r)?)
+            }
+            Some(pb::rewrite_response::Message::Response(r)) => {
+                RewriteMessage::Response(http_answer(r, 200..=599)?)
+            }
+            None => {
+                return Err(FetchError::Failed(
+                    "the broker answered with neither a request nor a response".into(),
+                ));
+            }
+        };
+        Ok(RewriteAnswer {
+            state: zeroize::Zeroizing::new(answer.state),
+            message,
+        })
+    }
+
     async fn resolve(&self, request: &ResolveRequest) -> Result<(Answer, CacheHint), FetchError> {
         let mut message = tonic::Request::new(pb::Target {
             r#ref: request.reference.clone(),
@@ -337,6 +435,7 @@ mod tests {
             &format!("unix:{}", path.display()),
             &TlsFiles::default(),
             Duration::from_secs(2),
+            Duration::from_secs(10),
         )
         .unwrap();
         assert_eq!(provider.healthy().await, Some(true));

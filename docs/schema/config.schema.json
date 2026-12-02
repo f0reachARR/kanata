@@ -127,6 +127,17 @@
             }
           ]
         },
+        "rewrite_timeout": {
+          "description": "`grpc`: deadline of one step of a rewrite (default 10s).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "cache_ttl": {
           "description": "How long a value is cached in memory (default 5m). `0s` disables the cache.",
           "anyOf": [

@@ -28,6 +28,9 @@ pub fn settings(source: &SecretSource) -> SourceSettings {
         ttl: source.cache_ttl.map_or(Duration::from_secs(300), |d| d.0),
         max_stale: source.max_stale.map(|d| d.0),
         timeout: source.timeout.map_or(default_timeout, |d| d.0),
+        rewrite_timeout: source
+            .rewrite_timeout
+            .map_or(Duration::from_secs(10), |d| d.0),
     }
 }
 
@@ -61,9 +64,12 @@ pub async fn build(source: &SecretSource, ctx: &BuildContext) -> Result<Arc<dyn 
                 cert: source.cert.as_ref().map(Into::into),
                 key: source.key.as_ref().map(Into::into),
             };
-            let timeout = settings(source).timeout;
+            let settings = settings(source);
             Ok(Arc::new(crate::grpc::GrpcProvider::new(
-                endpoint, &tls, timeout,
+                endpoint,
+                &tls,
+                settings.timeout,
+                settings.rewrite_timeout,
             )?))
         }
         SourceType::OnePasswordConnect => {

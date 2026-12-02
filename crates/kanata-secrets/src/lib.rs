@@ -20,7 +20,7 @@ use async_trait::async_trait;
 use zeroize::Zeroizing;
 
 pub use builtin::{EnvProvider, FileProvider};
-pub use cache::{Fetched, Limits, Outcome, SecretStatus, Secrets, SourceSettings};
+pub use cache::{ExchangeGuard, Fetched, Limits, Outcome, SecretStatus, Secrets, SourceSettings};
 pub use configure::{BuildContext, Configurator, build, settings};
 
 /// Bytes of a secret value. It cannot be cloned or printed, and is wiped when dropped.
@@ -109,6 +109,52 @@ pub struct CacheHint {
     pub no_store: bool,
 }
 
+/// What a rewrite rule is for (see `RewriteKind` in the configuration).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RewriteKind {
+    Exchange,
+    Sign,
+}
+
+/// A request as handed to a broker, or as the broker wants it sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpRequestMessage {
+    pub method: String,
+    /// `https://host/path?query`.
+    pub url: String,
+    pub headers: Vec<(String, Vec<u8>)>,
+    pub body: Vec<u8>,
+}
+
+/// The message of a rewrite step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RewriteMessage {
+    Request(HttpRequestMessage),
+    Response(HttpAnswer),
+}
+
+/// One step of a rewrite: the request step (empty `state`) or an exchange's response step.
+#[derive(Debug)]
+pub struct RewriteCall {
+    pub reference: String,
+    pub client: String,
+    /// The client's placeholders for the slot, by field (`value` for slots without fields).
+    pub placeholders: BTreeMap<String, String>,
+    /// The rewrite rule's name.
+    pub rule: String,
+    pub kind: RewriteKind,
+    /// What the request step returned, for the response step. Wiped when dropped.
+    pub state: Zeroizing<Vec<u8>>,
+    pub message: RewriteMessage,
+}
+
+/// A broker's answer to a rewrite step.
+#[derive(Debug)]
+pub struct RewriteAnswer {
+    pub state: Zeroizing<Vec<u8>>,
+    pub message: RewriteMessage,
+}
+
 /// A provider's answer.
 #[derive(Debug)]
 pub enum Answer {
@@ -129,6 +175,8 @@ pub enum FetchError {
     Timeout,
     #[error("rate limited")]
     RateLimited,
+    #[error("too many waiting")]
+    Busy,
     #[error("unknown secret source {0:?}")]
     UnknownSource(String),
     #[error("{0}")]
@@ -149,5 +197,12 @@ pub trait Provider: Send + Sync + 'static {
     /// Whether the source is reachable (`None` when the provider cannot tell).
     async fn healthy(&self) -> Option<bool> {
         None
+    }
+
+    /// One step of a rewrite. Only brokers rewrite.
+    async fn rewrite(&self, _call: RewriteCall) -> Result<RewriteAnswer, FetchError> {
+        Err(FetchError::Failed(
+            "this source cannot rewrite requests".into(),
+        ))
     }
 }

@@ -164,6 +164,9 @@ pub struct SecretSource {
     /// Deadline of one fetch (default 2s for `grpc`, 5s otherwise).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<DurationStr>,
+    /// `grpc`: deadline of one step of a rewrite (default 10s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewrite_timeout: Option<DurationStr>,
     /// How long a value is cached in memory (default 5m). `0s` disables the cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_ttl: Option<DurationStr>,
