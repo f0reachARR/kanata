@@ -1,6 +1,6 @@
-//! The built-in DNS.
+//! The built-in DNS (`dns.mode`; off by default: DNS is then left to the network).
 //!
-//! - `fake-ip` (default): every name gets an address from a reserved range, per client, and the
+//! - `fake-ip`: every name gets an address from a reserved range, per client, and the
 //!   upstream is never asked. A connection to such an address tells the proxy which name the
 //!   client meant, so names can be allowed for any TCP, and queries never leave the proxy.
 //! - `resolve`: names the client's rules can reach are resolved upstream; other names get the

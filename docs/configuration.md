@@ -39,7 +39,7 @@ metrics = "127.0.0.1:9090"         # /healthz, /readyz, /metrics
 # client_ca = "/etc/kanata/admin-clients.pem"
 
 [dns]
-mode = "fake-ip"            # "fake-ip", "resolve" or "off"
+mode = "fake-ip"            # "fake-ip", "resolve" or "off" (default)
 listen = ["10.250.0.1:53"]
 range = "198.18.0.0/15"     # fake-ip addresses for IPv4
 # range6 = "fd00:198::/64"  # AAAA is answered only with an IPv6 range
