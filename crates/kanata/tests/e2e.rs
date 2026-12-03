@@ -7,7 +7,6 @@ use std::path::PathBuf;
 
 use common::{send, start_upstream};
 use kanata::server::{self, Running};
-use kanata::settings::Settings;
 
 const REAL: &str = "real-secret-value-1234";
 
@@ -30,26 +29,7 @@ impl Env {
     }
 
     async fn placeholder(&self, slot: &str) -> String {
-        let reply = send(
-            self.http(),
-            None,
-            "proxy.internal",
-            "GET",
-            "/v1/placeholders",
-            &[],
-            "",
-        )
-        .await;
-        assert_eq!(reply.status, 200, "{:?}", reply.body);
-        reply.body["placeholders"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|p| p["slot"] == slot)
-            .unwrap()["placeholder"]
-            .as_str()
-            .unwrap()
-            .to_string()
+        common::placeholder(self.http(), slot).await
     }
 }
 
@@ -114,19 +94,18 @@ async fn start() -> Env {
     unsafe { std::env::set_var("KANATA_TEST_KEY", REAL) };
     let dir = tempfile::tempdir().unwrap();
     let upstream = start_upstream(dir.path()).await;
-    let config = dir.path().join("config.toml");
-    std::fs::write(&config, CONFIG).unwrap();
-    let settings: Settings = toml::from_str(&format!(
-        r#"
-state_dir = "{state}"
+    let settings = common::settings(
+        dir.path(),
+        CONFIG,
+        &format!(
+            r#"
 mode = "static"
-config_file = "{config}"
 [listen]
 http = ["127.0.0.1:0"]
 https = ["127.0.0.1:0"]
 interception = "none"
 [admin]
-socket = "{dir}/admin.sock"
+socket = "{{dir}}/admin.sock"
 metrics = "127.0.0.1:0"
 [private]
 allow = ["127.0.0.0/8"]
@@ -140,17 +119,14 @@ handshake_timeout = "1s"
 idle_timeout = "4s"
 upstream_timeout = "1s"
 [log]
-file = "{dir}/requests.jsonl"
-audit = "{dir}/audit.jsonl"
+file = "{{dir}}/requests.jsonl"
+audit = "{{dir}}/audit.jsonl"
 "#,
-        state = dir.path().join("state").display(),
-        config = config.display(),
-        dir = dir.path().display(),
-        cert = upstream.cert.display(),
-        tls = upstream.tls,
-        plain = upstream.plain,
-    ))
-    .unwrap();
+            cert = upstream.cert.display(),
+            tls = upstream.tls,
+            plain = upstream.plain,
+        ),
+    );
     let running = server::start(settings).await.unwrap();
     Env { running, dir }
 }
@@ -579,35 +555,32 @@ async fn times_out_slow_peers() {
 async fn forwards_internal_hosts_with_the_client_name() {
     let dir = tempfile::tempdir().unwrap();
     let upstream = start_upstream(dir.path()).await;
-    let config = dir.path().join("config.toml");
-    std::fs::write(&config, CONFIG).unwrap();
     // SAFETY of the test: the variable is only read by the proxy in this process.
     unsafe { std::env::set_var("KANATA_TEST_KEY", REAL) };
-    let settings: Settings = toml::from_str(&format!(
-        r#"
-state_dir = "{dir}/state"
+    let settings = common::settings(
+        dir.path(),
+        CONFIG,
+        &format!(
+            r#"
 mode = "static"
-config_file = "{config}"
 [listen]
 http = ["127.0.0.1:0"]
 https = []
 interception = "none"
 [admin]
-socket = "{dir}/admin.sock"
+socket = "{{dir}}/admin.sock"
 [secrets]
 env_refs = ["KANATA_TEST_"]
 [[forward]]
 host = "ask.internal"
 to = "http://{plain}"
 [log]
-file = "{dir}/requests.jsonl"
-audit = "{dir}/audit.jsonl"
+file = "{{dir}}/requests.jsonl"
+audit = "{{dir}}/audit.jsonl"
 "#,
-        dir = dir.path().display(),
-        config = config.display(),
-        plain = upstream.plain,
-    ))
-    .unwrap();
+            plain = upstream.plain,
+        ),
+    );
     let running = server::start(settings).await.unwrap();
     let reply = send(
         running.http[0],

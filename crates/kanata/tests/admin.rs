@@ -43,38 +43,32 @@ async fn start_with(mode: &str, extra: &str) -> Env {
 /// `admin_extra` goes into the `[admin]` table; `{dir}` is the temporary directory.
 async fn start_in(dir: tempfile::TempDir, mode: &str, admin_extra: &str, extra: &str) -> Env {
     let upstream = common::start_upstream(dir.path()).await;
-    let config = dir.path().join("config.toml");
-    std::fs::write(&config, CONFIG).unwrap();
     let socket = dir.path().join("admin.sock");
-    let settings: Settings = toml::from_str(&format!(
-        r#"
-state_dir = "{dir}/state"
+    let settings = common::settings(
+        dir.path(),
+        CONFIG,
+        &format!(
+            r#"
 mode = "{mode}"
-config_file = "{config}"
 [listen]
 http = ["127.0.0.1:0"]
 https = []
 interception = "none"
 [admin]
-socket = "{socket}"
+socket = "{{dir}}/admin.sock"
 {admin_extra}
 [private]
 allow = ["127.0.0.0/8"]
 [upstream]
 connect_to = ["localhost:80={plain}"]
 [log]
-file = "{dir}/requests.jsonl"
-audit = "{dir}/audit.jsonl"
+file = "{{dir}}/requests.jsonl"
+audit = "{{dir}}/audit.jsonl"
 {extra}
 "#,
-        extra = extra.replace("{dir}", &dir.path().display().to_string()),
-        admin_extra = admin_extra.replace("{dir}", &dir.path().display().to_string()),
-        dir = dir.path().display(),
-        config = config.display(),
-        socket = socket.display(),
-        plain = upstream.plain,
-    ))
-    .unwrap();
+            plain = upstream.plain,
+        ),
+    );
     let running = server::start(settings).await.unwrap();
     Env {
         running,
@@ -951,32 +945,26 @@ async fn serves_the_admin_api_over_mutual_tls() {
 #[tokio::test]
 async fn static_mode_validates_an_unchanged_file() {
     let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("config.toml");
-    std::fs::write(
-        &config,
-        format!(
-            "{CONFIG}\n[secret_sources.env]\ntype = \"env\"\n[secrets.s]\nsource = \"env\"\nref = \"OTHER_X\"\n"
-        ),
-    )
-    .unwrap();
+    let config = format!(
+        "{CONFIG}\n[secret_sources.env]\ntype = \"env\"\n[secrets.s]\nsource = \"env\"\nref = \"OTHER_X\"\n"
+    );
     let settings = |n: u8, env_refs: &str| -> Settings {
-        toml::from_str(&format!(
-            r#"
-state_dir = "{dir}/state"
+        common::settings(
+            dir.path(),
+            &config,
+            &format!(
+                r#"
 mode = "static"
-config_file = "{config}"
 [listen]
 http = ["127.0.0.1:0"]
 interception = "none"
 [admin]
-socket = "{dir}/admin{n}.sock"
+socket = "{{dir}}/admin{n}.sock"
 [secrets]
 env_refs = ["{env_refs}"]
-"#,
-            dir = dir.path().display(),
-            config = config.display(),
-        ))
-        .unwrap()
+"#
+            ),
+        )
     };
     let first = server::start(settings(1, "OTHER_")).await.unwrap();
     drop(first);
