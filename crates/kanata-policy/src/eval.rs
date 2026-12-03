@@ -391,9 +391,11 @@ impl Effective {
             return Err(Blocked::new(BlockReason::BadPath));
         };
         let method = head.method.to_ascii_uppercase();
-        let owner = match self.owner(&host, &readings, head.path_and_query) {
-            Ok(owner) => owner,
-            Err(rw) => return Err(Blocked::by(BlockReason::RewriteRequired, &rw.id)),
+        // A path owned only through an unusual spelling is refused below, once the traffic
+        // rules have had their say.
+        let (owner, misspelled) = match self.owner(&host, &readings, head.path_and_query) {
+            Ok(owner) => (owner, false),
+            Err(rw) => (Some(rw), true),
         };
         // TRACE would echo the injected (or rewritten) values back.
         if method == "TRACE"
@@ -448,7 +450,7 @@ impl Effective {
             }
             // Traffic rules decide next: what they block stays blocked.
             let rule = decided?;
-            if rw.assignment.is_empty() {
+            if misspelled || rw.assignment.is_empty() {
                 return refuse();
             }
             if !head.tls || head.port != 443 {
@@ -491,36 +493,40 @@ impl Effective {
         })
     }
 
-    /// The rewrite rule that owns a request, the first in order whose hosts and paths match. A
-    /// path owned only through an unusual spelling is refused (`Err` with a rule that would own
-    /// it): readings of a path with `%2F` owned differently (by different rules, or in one
-    /// reading only), or a path a rule owns only when read loosely ([`path::loose_reading`]:
-    /// `%20`, `%3F`, a trailing dot, ...). Correct clients do not send such paths to an owned
-    /// endpoint.
+    /// The rewrite rule that owns a request: the first in order whose hosts and paths match,
+    /// in any reading of the path. A path owned only through an unusual spelling is refused
+    /// (`Err` with a rule that would own it):
+    /// - readings of a path with `%2F` owned by different rules, or owned by an exchange rule in
+    ///   one reading only (a sign rule owning one reading signs the request; the broker refuses
+    ///   paths it does not know);
+    /// - a path that another rule, or only a rule, owns when read loosely
+    ///   ([`path::loose_reading`]: `%20`, `%3F`, a trailing dot, ...).
     pub fn owner(
         &self,
         host: &str,
         readings: &[Vec<String>],
         path_and_query: &str,
     ) -> Result<Option<&CompiledRewrite>, &CompiledRewrite> {
-        let owners: Vec<Option<&CompiledRewrite>> = readings
-            .iter()
-            .map(|r| {
-                self.rewrites
-                    .iter()
-                    .find(|rw| rw.owns(host, std::slice::from_ref(r)))
-            })
-            .collect();
-        if let Some(rw) = owners.iter().flatten().next() {
-            let same = owners
+        let find = |reading: &[String]| {
+            self.rewrites
                 .iter()
-                .all(|o| o.is_some_and(|o| std::ptr::eq(o, *rw)));
-            return if same { Ok(Some(rw)) } else { Err(rw) };
+                .find(|rw| rw.owns(host, std::slice::from_ref(&reading.to_vec())))
+        };
+        let owners: Vec<Option<&CompiledRewrite>> = readings.iter().map(|r| find(r)).collect();
+        let first = owners.iter().flatten().next().copied();
+        if let Some(rw) = first {
+            for other in &owners {
+                match other {
+                    Some(o) if !std::ptr::eq(*o, rw) => return Err(rw),
+                    None if rw.kind == RewriteKind::Exchange => return Err(rw),
+                    _ => {}
+                }
+            }
         }
-        let loose = [path::loose_reading(path_and_query)];
-        match self.rewrites.iter().find(|rw| rw.owns(host, &loose)) {
-            Some(rw) => Err(rw),
-            None => Ok(None),
+        match (first, find(&path::loose_reading(path_and_query))) {
+            (Some(rw), Some(loose)) if !std::ptr::eq(rw, loose) => Err(loose),
+            (None, Some(loose)) => Err(loose),
+            (first, _) => Ok(first),
         }
     }
 

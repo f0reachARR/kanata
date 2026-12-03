@@ -925,6 +925,83 @@ fn rewrite_rules_own_their_paths_whatever_the_spelling() {
     );
 }
 
+/// Spellings that another rule owns: a sign rule never takes a spelling of an exchange's path,
+/// and a sign rule's `*` segment may hold an encoded `/`.
+#[test]
+fn spellings_of_one_rule_are_not_owned_by_another() {
+    let text = REWRITE.replacen(
+        "[[rulesets.claude.inject]]",
+        r#"[[rulesets.claude.rewrite]]
+name = "keys"
+kind = "sign"
+slot = "session"
+hosts = ["idp.example"]
+paths = ["/oauth/token/*", "/oauth/*/keys"]
+[[rulesets.claude.rewrite]]
+name = "projects"
+kind = "sign"
+slot = "session"
+hosts = ["git.example"]
+paths = ["/projects/*/issues"]
+[[rulesets.claude.rules]]
+hosts = ["git.example"]
+action = "allow"
+[[rulesets.claude.inject]]"#,
+        1,
+    );
+    let (snap, report) = compile(&Config::from_toml(&text).unwrap(), &Settings::default());
+    assert!(report.is_ok(), "{:#?}", report.errors);
+    let e = Effective::clone(&snap.unwrap().client("c").unwrap().effective);
+    let run = |host: &str, path: &str| plan_rewrite(&e, &Req::https(host, path).method("POST"));
+    for path in [
+        "/oauth/token/%20",
+        "/oauth/token/...",
+        "/oauth/token%3F/keys",
+        "/oauth/token%23/keys",
+    ] {
+        assert_eq!(
+            run("idp.example", path),
+            Err(BlockReason::RewriteRequired),
+            "{path}"
+        );
+    }
+    let keys = Ok(Some("claude/rewrite/keys".to_string()));
+    assert_eq!(run("idp.example", "/oauth/token/a"), keys);
+    assert_eq!(run("idp.example", "/oauth/x/keys"), keys);
+    // One reading owned by a sign rule, the other by none (allowed by the traffic rules): signed.
+    let projects = Ok(Some("claude/rewrite/projects".to_string()));
+    assert_eq!(
+        run("git.example", "/projects/group%2Fproject/issues"),
+        projects
+    );
+}
+
+/// A placeholder of a slot's former shape is not bound to the slot's owned requests.
+#[test]
+fn former_placeholders_are_not_bound() {
+    let e = rewrite_effective("c");
+    let former = Placeholder {
+        slot: "claude.session".into(),
+        field: String::new(),
+        value: "old-CCCCCCCCCCCCCCCC".into(),
+    };
+    assert!(!e.is_current(&former));
+    assert!(e.is_current(&session_placeholders()[1]));
+    let req = Req::https("idp.example", "/oauth/token")
+        .method("POST")
+        .form("refresh_token=old-CCCCCCCCCCCCCCCC");
+    let head = req.head();
+    let verdict = e.check(&head).unwrap();
+    let mut placeholders = session_placeholders();
+    placeholders.push(former);
+    assert_eq!(
+        e.plan(&head, &verdict, req.body(), &placeholders)
+            .map(|_| ())
+            .map_err(|b| b.reason),
+        Err(BlockReason::PlaceholderToUnboundHost)
+    );
+}
+
 #[test]
 fn owned_requests_that_cannot_be_rewritten_are_refused() {
     let e = rewrite_effective("c");

@@ -164,6 +164,17 @@ impl Broker {
             name: "x-signature".into(),
             value: b"signed-by-broker".to_vec(),
         });
+        // A query that cannot be sent.
+        if request.url.contains("/signed/bad-query") {
+            return pb::RewriteResponse {
+                state: vec![],
+                message: Some(pb::rewrite_response::Message::Request(pb::HttpRequest {
+                    url: format!("{}?a b", request.url),
+                    headers,
+                    ..request
+                })),
+            };
+        }
         let url = if request.url.contains('?') {
             format!("{}&sig=1", request.url)
         } else {
@@ -733,8 +744,9 @@ async fn owned_requests_are_never_sent_as_they_are() {
                 &format!("grant_type=authorization_code&code={code}"),
             )
             .await;
+        // Traffic rules decide first: no rule here allows these paths but the derived one.
         assert_eq!(reply.status, 403, "{path}: {:?}", reply.body);
-        assert_eq!(reply.body["reason"], "rewrite-required");
+        assert_eq!(reply.body["reason"], "not-allowed");
         assert_eq!(token_hits(code), 0);
     }
 }
@@ -793,6 +805,16 @@ async fn signs_requests() {
     let reply = env.https("GET", "/signed/refuse", &[], "").await;
     assert_eq!(reply.status, 403);
     assert_eq!(reply.body["error"], "not this one");
+    // `te: trailers` goes on (gRPC needs it).
+    let reply = env
+        .https("POST", "/signed/te", &[("te", "trailers")], "x")
+        .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    assert_eq!(reply.body["headers"]["te"], "trailers", "{:?}", reply.body);
+    // A request the broker made that cannot be sent is the rewrite's failure.
+    let reply = env.https("GET", "/signed/bad-query", &[], "").await;
+    assert_eq!(reply.status, 502, "{:?}", reply.body);
+    assert_eq!(reply.body["reason"], "rewrite-failed");
 }
 
 fn token_hits(code: &str) -> usize {
