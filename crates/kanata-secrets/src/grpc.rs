@@ -127,12 +127,6 @@ impl tower_service::Service<tonic::transport::Uri> for UnixConnector {
     }
 }
 
-fn to_system_time(t: prost_types::Timestamp) -> Option<SystemTime> {
-    let secs = u64::try_from(t.seconds).ok()?;
-    let nanos = u32::try_from(t.nanos).ok()?;
-    Some(SystemTime::UNIX_EPOCH + Duration::new(secs, nanos))
-}
-
 /// Maps a gRPC status to a fetch error. The message is the broker's and is logged.
 fn fetch_error(status: tonic::Status) -> FetchError {
     match status.code() {
@@ -309,7 +303,8 @@ impl Provider for GrpcProvider {
                         .into_iter()
                         .map(|(k, bytes)| (k, SecretBytes::new(bytes)))
                         .collect(),
-                    expires_at: v.expires_at.and_then(to_system_time),
+                    // A time before 1970 has passed; one beyond what the system can hold never comes.
+                    expires_at: v.expires_at.and_then(|t| SystemTime::try_from(t).ok()),
                 };
                 Ok((Answer::Value(value), hint))
             }
@@ -410,6 +405,21 @@ mod tests {
                 ("both", _) => pb::Resolution {
                     value: Some(value("v".into())),
                     response: Some(response(401, vec![])),
+                    ..Default::default()
+                },
+                // An expiry beyond what the system can hold, and one before 1970.
+                ("far-future" | "before-1970", _) => pb::Resolution {
+                    value: Some(pb::Value {
+                        expires_at: Some(prost_types::Timestamp {
+                            seconds: if t.r#ref == "far-future" {
+                                i64::MAX
+                            } else {
+                                -1
+                            },
+                            nanos: 1_500_000_000,
+                        }),
+                        ..value("v".into())
+                    }),
                     ..Default::default()
                 },
                 ("no-fields", _) => pb::Resolution {
@@ -513,6 +523,11 @@ mod tests {
                 "{reference}"
             );
         }
+        assert_eq!(value(get("far-future", None).await.unwrap()), "v");
+        assert!(matches!(
+            get("before-1970", None).await,
+            Err(FetchError::Failed(_))
+        ));
         assert_eq!(get("other", None).await.unwrap_err(), FetchError::Denied);
     }
 
