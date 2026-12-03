@@ -1,0 +1,125 @@
+//! Relaying a connection without looking at it (`passthrough`, `tunnel`).
+
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::Result;
+use bytes::Bytes;
+use kanata_policy::eval::BlockReason;
+use tokio::net::TcpStream;
+
+use crate::log::ConnectionRecord;
+use crate::state::conns::ConnKind;
+use crate::state::{App, now_unix};
+
+pub(super) struct RelayTarget {
+    pub(super) client: Option<String>,
+    pub(super) source: IpAddr,
+    pub(super) host: String,
+    pub(super) port: u16,
+    pub(super) rule: String,
+    pub(super) allow_private: bool,
+    pub(super) kind: &'static str,
+}
+
+/// Relays a connection without looking at it (`passthrough`, `tunnel`).
+pub(super) async fn relay(
+    app: Arc<App>,
+    mut stream: TcpStream,
+    prefix: Bytes,
+    target: RelayTarget,
+) -> Result<()> {
+    let started = Instant::now();
+    let mut record = ConnectionRecord {
+        phase: "open",
+        kind: target.kind,
+        client: target.client.clone(),
+        source: target.source.to_string(),
+        generation: app.generation(),
+        host: Some(target.host.clone()),
+        port: target.port,
+        decision: "allowed".into(),
+        rule: Some(target.rule.clone()),
+        ..Default::default()
+    };
+    // Registered before connecting, and checked again against the current snapshot: a
+    // configuration applied since the decision (or while connecting) closes it.
+    let kind = if target.kind == "tunnel" {
+        ConnKind::Tunnel {
+            host: target.host.clone(),
+            port: target.port,
+        }
+    } else {
+        ConnKind::Passthrough {
+            host: target.host.clone(),
+            port: target.port,
+        }
+    };
+    let guard = app
+        .conns
+        .register(target.client.clone(), target.source, kind);
+    if !app.conns.recheck(&guard, &app.snapshot(), now_unix()) {
+        record.decision = "blocked".into();
+        record.error = Some("the configuration changed".into());
+        app.logger.connection(record);
+        return Ok(());
+    }
+    let connect = app
+        .upstream
+        .connect_tcp(&target.host, target.port, target.allow_private);
+    let connected = tokio::select! {
+        r = connect => r,
+        _ = guard.cancel.cancelled() => {
+            record.decision = "blocked".into();
+            record.error = Some("closed by a configuration change".into());
+            app.logger.connection(record);
+            return Ok(());
+        }
+    };
+    let upstream = match connected {
+        Ok(u) => u,
+        Err(error) => {
+            let reason = match error {
+                crate::upstream::UpstreamError::Private(_) => {
+                    record.decision = "blocked".into();
+                    record.reason = Some(BlockReason::PrivateAddress.as_str().into());
+                    Some(BlockReason::PrivateAddress)
+                }
+                _ => None,
+            };
+            app.metrics
+                .request(&record.decision, reason.map(|r| r.as_str()));
+            record.error = Some(error.to_string());
+            app.logger.connection(record);
+            return Ok(());
+        }
+    };
+    app.metrics.request("allowed", None);
+    app.logger.connection(record.clone());
+    let mut upstream = upstream;
+    let mut sent = 0u64;
+    let result = async {
+        if !prefix.is_empty() {
+            tokio::io::AsyncWriteExt::write_all(&mut upstream, &prefix).await?;
+            sent = prefix.len() as u64;
+        }
+        tokio::io::copy_bidirectional(&mut stream, &mut upstream).await
+    };
+    let (error, bytes) = tokio::select! {
+        r = result => match r {
+            Ok((up, down)) => (None, Some((up, down))),
+            Err(e) => (Some(e.to_string()), None),
+        },
+        _ = guard.cancel.cancelled() => (Some("closed by a configuration change".into()), None),
+    };
+    record.phase = "close";
+    if let Some((up, down)) = bytes {
+        record.sent_bytes = Some(sent + up);
+        record.received_bytes = Some(down);
+    }
+    record.duration_ms = Some(started.elapsed().as_millis() as u64);
+    record.error = error;
+    app.logger.connection(record);
+    Ok(())
+}

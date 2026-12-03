@@ -8,26 +8,30 @@
 //! possible so that the client sees the reason.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
-use std::time::Instant;
 
 use anyhow::{Context as _, Result};
-use bytes::{Buf as _, Bytes};
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use kanata_policy::ClientMatch;
+use bytes::Bytes;
 use kanata_policy::compile::canonical_ip;
 use kanata_policy::eval::{BlockReason, Blocked, Connection};
 use kanata_policy::host::normalize_host;
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, ReadBuf};
+use kanata_policy::{ClientMatch, Effective};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::log::ConnectionRecord;
 use crate::settings::Interception;
-use crate::state::conns::ConnKind;
 use crate::state::{App, now_unix};
 use crate::upstream::Pool;
+
+mod http;
+mod relay;
+mod sniff;
+
+pub use sniff::Prefixed;
+
+use http::serve_http;
+use relay::{RelayTarget, relay};
+use sniff::{read_client_hello, read_more};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListenerKind {
@@ -106,18 +110,18 @@ fn original_dst(stream: &TcpStream) -> Option<SocketAddr> {
     None
 }
 
-async fn handle(
-    app: Arc<App>,
-    stream: TcpStream,
-    peer: SocketAddr,
-    kind: ListenerKind,
-) -> Result<()> {
-    let _ = stream.set_nodelay(true);
-    let source = canonical_ip(peer.ip());
+/// Where a connection was going, as far as the listener and the interception tell.
+struct Destination {
+    ip: IpAddr,
+    port: u16,
+    /// Redirected or taken over by the interception (not addressed to the proxy itself).
+    intercepted: bool,
+}
+
+fn destination(app: &App, stream: &TcpStream, kind: ListenerKind) -> Result<Destination> {
     let local = stream.local_addr()?;
-    let interception = app.settings.listen.interception;
-    let (dst, intercepted) = match interception {
-        Interception::Redirect => match original_dst(&stream) {
+    let (dst, intercepted) = match app.settings.listen.interception {
+        Interception::Redirect => match original_dst(stream) {
             Some(d) if d != local => (d, true),
             _ => (local, false),
         },
@@ -129,8 +133,25 @@ async fn handle(
         (ListenerKind::Http, false) => 80,
         (ListenerKind::Https, false) => 443,
     };
-    let dst_ip = canonical_ip(dst.ip());
+    Ok(Destination {
+        ip: canonical_ip(dst.ip()),
+        port,
+        intercepted,
+    })
+}
 
+/// What is decided about a connection before reading anything: who the client is, the
+/// destination's name from fake-ip, and whether it is refused.
+struct Admission {
+    client: Option<String>,
+    effective: Option<Arc<Effective>>,
+    dns_name: Option<String>,
+    blocked: Option<Blocked>,
+    /// Accepted while the configuration was not usable: the recovery count then.
+    outage: Option<u64>,
+}
+
+async fn admit(app: &App, source: IpAddr, dst: &Destination) -> Admission {
     // Read before the state, so that a recovery in between is seen as one.
     let recoveries = app.recoveries();
     let snapshot = app.snapshot();
@@ -157,19 +178,45 @@ async fn handle(
     // The destination's name from fake-ip.
     let mut dns_name = None;
     if let (Some(fake), Some(name)) = (&app.fake_ip, &client) {
-        if fake.contains(dst_ip) {
-            match fake.lookup(name, dst_ip).await {
+        if fake.contains(dst.ip) {
+            match fake.lookup(name, dst.ip).await {
                 Some(n) => dns_name = Some(n),
                 None => {
                     blocked.get_or_insert(Blocked::new(BlockReason::DirectIp));
                 }
             }
-        } else if intercepted {
+        } else if dst.intercepted {
             // In fake-ip mode clients only learn fake addresses; a real one is a direct connection.
             blocked.get_or_insert(Blocked::new(BlockReason::DirectIp));
         }
     }
     drop(snapshot);
+    Admission {
+        client,
+        effective,
+        dns_name,
+        blocked,
+        outage,
+    }
+}
+
+async fn handle(
+    app: Arc<App>,
+    stream: TcpStream,
+    peer: SocketAddr,
+    kind: ListenerKind,
+) -> Result<()> {
+    let _ = stream.set_nodelay(true);
+    let source = canonical_ip(peer.ip());
+    let dst = destination(&app, &stream, kind)?;
+    let port = dst.port;
+    let Admission {
+        client,
+        effective,
+        dns_name,
+        blocked,
+        outage,
+    } = admit(&app, source, &dst).await;
 
     let record = |kind: &'static str, host: Option<&str>, blocked: &Blocked| ConnectionRecord {
         phase: "open",
@@ -293,326 +340,5 @@ async fn handle(
         outage,
         pool: Pool::default(),
     });
-    let guard = app.conns.register(client, source, ConnKind::Http);
-    // Accepted while the configuration was not usable, and it recovered before the connection
-    // was registered: the recovery could not close it, so it is closed here.
-    if outage.is_some_and(|r| r != app.recoveries()) {
-        return Ok(());
-    }
-    let io = Prefixed::new(Bytes::from(buf), stream);
-    let activity = Arc::new(Activity::new());
-    let service = {
-        let ctx = ctx.clone();
-        let activity = activity.clone();
-        hyper::service::service_fn(move |req| {
-            let ctx = ctx.clone();
-            // In flight from the request until its response body ends.
-            let active = Active::start(activity.clone());
-            async move {
-                let response = crate::handler::handle(ctx, req).await;
-                Ok::<_, std::convert::Infallible>(response.map(|b| crate::body::holding(b, active)))
-            }
-        })
-    };
-    let idle = app.settings.limits.idle_timeout.0;
-    // Serves a connection until it ends or is cancelled. A connection with no request in flight
-    // for `idle` is shut down gracefully: HTTP/1 has its own deadline for the next request head,
-    // but an HTTP/2 connection answering keep-alive pings would otherwise stay open forever.
-    macro_rules! serve {
-        ($conn:expr) => {{
-            let mut conn = std::pin::pin!($conn);
-            let mut closing = false;
-            loop {
-                tokio::select! {
-                    r = conn.as_mut() => break r.map_err(|e| anyhow::anyhow!("{e}"))?,
-                    _ = guard.cancel.cancelled() => break,
-                    _ = activity.idle_for(idle), if !closing => {
-                        conn.as_mut().graceful_shutdown();
-                        closing = true;
-                    }
-                }
-            }
-        }};
-    }
-    let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
-    // A request head must arrive in time. hyper starts this deadline as soon as a kept-alive
-    // connection waits for its next request, so it also closes idle connections.
-    builder
-        .http1()
-        .timer(hyper_util::rt::TokioTimer::new())
-        .header_read_timeout(app.settings.limits.idle_timeout.0);
-    builder
-        .http2()
-        .timer(hyper_util::rt::TokioTimer::new())
-        .keep_alive_interval(Some(std::time::Duration::from_secs(30)))
-        .keep_alive_timeout(timeout);
-    if is_tls {
-        let tls = tokio::time::timeout(
-            timeout,
-            tokio_rustls::TlsAcceptor::from(app.tls_server_config()).accept(io),
-        )
-        .await
-        .context("TLS handshake timed out")?
-        .context("TLS handshake")?;
-        let conn = builder.serve_connection_with_upgrades(TokioIo::new(tls), service);
-        serve!(conn);
-    } else {
-        let conn = builder.serve_connection_with_upgrades(TokioIo::new(io), service);
-        serve!(conn);
-    }
-    Ok(())
-}
-
-/// Requests in flight on a connection, and when the last one ended.
-struct Activity {
-    in_flight: std::sync::atomic::AtomicUsize,
-    last: std::sync::Mutex<Instant>,
-    changed: tokio::sync::Notify,
-}
-
-impl Activity {
-    fn new() -> Self {
-        Self {
-            in_flight: std::sync::atomic::AtomicUsize::new(0),
-            last: std::sync::Mutex::new(Instant::now()),
-            changed: tokio::sync::Notify::new(),
-        }
-    }
-
-    /// Returns once no request has been in flight for `idle`.
-    async fn idle_for(&self, idle: std::time::Duration) {
-        loop {
-            let changed = self.changed.notified();
-            let mut changed = std::pin::pin!(changed);
-            changed.as_mut().enable();
-            if self.in_flight.load(std::sync::atomic::Ordering::SeqCst) > 0 {
-                changed.await;
-                continue;
-            }
-            let since = self.last.lock().expect("lock").elapsed();
-            if since >= idle {
-                return;
-            }
-            tokio::select! {
-                _ = tokio::time::sleep(idle - since) => {}
-                _ = changed => {}
-            }
-        }
-    }
-}
-
-/// One request in flight; ends when dropped.
-struct Active(Arc<Activity>);
-
-impl Active {
-    fn start(activity: Arc<Activity>) -> Self {
-        activity
-            .in_flight
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        activity.changed.notify_waiters();
-        Self(activity)
-    }
-}
-
-impl Drop for Active {
-    fn drop(&mut self) {
-        *self.0.last.lock().expect("lock") = Instant::now();
-        self.0
-            .in_flight
-            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        self.0.changed.notify_waiters();
-    }
-}
-
-async fn read_more(stream: &mut TcpStream, buf: &mut Vec<u8>) -> std::io::Result<usize> {
-    let mut chunk = [0u8; 4096];
-    let n = stream.read(&mut chunk).await?;
-    buf.extend_from_slice(&chunk[..n]);
-    Ok(n)
-}
-
-/// Reads until the ClientHello is complete and returns its SNI. Everything read stays in `buf`.
-async fn read_client_hello(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Result<Option<String>> {
-    let mut acceptor = rustls::server::Acceptor::default();
-    let mut fed = 0;
-    loop {
-        let mut rest = &buf[fed..];
-        while !rest.is_empty() {
-            acceptor
-                .read_tls(&mut rest)
-                .context("read the ClientHello")?;
-        }
-        fed = buf.len();
-        match acceptor.accept() {
-            Ok(Some(accepted)) => {
-                return Ok(accepted.client_hello().server_name().map(str::to_string));
-            }
-            Ok(None) => {}
-            Err((error, _)) => return Err(anyhow::anyhow!("invalid ClientHello: {error}")),
-        }
-        if buf.len() > 64 * 1024 {
-            anyhow::bail!("the ClientHello is too large");
-        }
-        if read_more(stream, buf).await? == 0 {
-            anyhow::bail!("closed during the ClientHello");
-        }
-    }
-}
-
-struct RelayTarget {
-    client: Option<String>,
-    source: IpAddr,
-    host: String,
-    port: u16,
-    rule: String,
-    allow_private: bool,
-    kind: &'static str,
-}
-
-/// Relays a connection without looking at it (`passthrough`, `tunnel`).
-async fn relay(
-    app: Arc<App>,
-    mut stream: TcpStream,
-    prefix: Bytes,
-    target: RelayTarget,
-) -> Result<()> {
-    let started = Instant::now();
-    let mut record = ConnectionRecord {
-        phase: "open",
-        kind: target.kind,
-        client: target.client.clone(),
-        source: target.source.to_string(),
-        generation: app.generation(),
-        host: Some(target.host.clone()),
-        port: target.port,
-        decision: "allowed".into(),
-        rule: Some(target.rule.clone()),
-        ..Default::default()
-    };
-    // Registered before connecting, and checked again against the current snapshot: a
-    // configuration applied since the decision (or while connecting) closes it.
-    let kind = if target.kind == "tunnel" {
-        ConnKind::Tunnel {
-            host: target.host.clone(),
-            port: target.port,
-        }
-    } else {
-        ConnKind::Passthrough {
-            host: target.host.clone(),
-            port: target.port,
-        }
-    };
-    let guard = app
-        .conns
-        .register(target.client.clone(), target.source, kind);
-    if !app.conns.recheck(&guard, &app.snapshot(), now_unix()) {
-        record.decision = "blocked".into();
-        record.error = Some("the configuration changed".into());
-        app.logger.connection(record);
-        return Ok(());
-    }
-    let connect = app
-        .upstream
-        .connect_tcp(&target.host, target.port, target.allow_private);
-    let connected = tokio::select! {
-        r = connect => r,
-        _ = guard.cancel.cancelled() => {
-            record.decision = "blocked".into();
-            record.error = Some("closed by a configuration change".into());
-            app.logger.connection(record);
-            return Ok(());
-        }
-    };
-    let upstream = match connected {
-        Ok(u) => u,
-        Err(error) => {
-            let reason = match error {
-                crate::upstream::UpstreamError::Private(_) => {
-                    record.decision = "blocked".into();
-                    record.reason = Some(BlockReason::PrivateAddress.as_str().into());
-                    Some(BlockReason::PrivateAddress)
-                }
-                _ => None,
-            };
-            app.metrics
-                .request(&record.decision, reason.map(|r| r.as_str()));
-            record.error = Some(error.to_string());
-            app.logger.connection(record);
-            return Ok(());
-        }
-    };
-    app.metrics.request("allowed", None);
-    app.logger.connection(record.clone());
-    let mut upstream = upstream;
-    let mut sent = 0u64;
-    let result = async {
-        if !prefix.is_empty() {
-            tokio::io::AsyncWriteExt::write_all(&mut upstream, &prefix).await?;
-            sent = prefix.len() as u64;
-        }
-        tokio::io::copy_bidirectional(&mut stream, &mut upstream).await
-    };
-    let (error, bytes) = tokio::select! {
-        r = result => match r {
-            Ok((up, down)) => (None, Some((up, down))),
-            Err(e) => (Some(e.to_string()), None),
-        },
-        _ = guard.cancel.cancelled() => (Some("closed by a configuration change".into()), None),
-    };
-    record.phase = "close";
-    if let Some((up, down)) = bytes {
-        record.sent_bytes = Some(sent + up);
-        record.received_bytes = Some(down);
-    }
-    record.duration_ms = Some(started.elapsed().as_millis() as u64);
-    record.error = error;
-    app.logger.connection(record);
-    Ok(())
-}
-
-/// A stream that first returns bytes already read.
-pub struct Prefixed<S> {
-    prefix: Bytes,
-    inner: S,
-}
-
-impl<S> Prefixed<S> {
-    pub fn new(prefix: Bytes, inner: S) -> Self {
-        Self { prefix, inner }
-    }
-}
-
-impl<S: AsyncRead + Unpin> AsyncRead for Prefixed<S> {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        let this = self.get_mut();
-        if !this.prefix.is_empty() {
-            let n = this.prefix.len().min(buf.remaining());
-            buf.put_slice(&this.prefix[..n]);
-            this.prefix.advance(n);
-            return Poll::Ready(Ok(()));
-        }
-        Pin::new(&mut this.inner).poll_read(cx, buf)
-    }
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for Prefixed<S> {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
-    }
+    serve_http(ctx, stream, buf).await
 }
