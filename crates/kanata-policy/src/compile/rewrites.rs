@@ -41,9 +41,7 @@ fn check_slot_field_sources(
         }
         let not_grpc = slot.assignment.iter().any(|e| {
             config
-                .secrets
-                .get(&e.secret)
-                .and_then(|s| config.secret_sources.get(&s.source))
+                .source_of(&e.secret)
                 .is_some_and(|src| src.kind != SourceType::Grpc)
         });
         if not_grpc {
@@ -69,9 +67,7 @@ fn check_assignment(
         let single = rw.assignment.len() == 1 && rw.assignment[0].when.is_empty();
         let grpc = rw.assignment.iter().all(|e| {
             config
-                .secrets
-                .get(&e.secret)
-                .and_then(|s| config.secret_sources.get(&s.source))
+                .source_of(&e.secret)
                 .is_some_and(|src| src.kind == SourceType::Grpc)
         });
         if !single || !grpc {

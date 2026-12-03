@@ -48,6 +48,11 @@ impl Config {
     pub fn client(&self, name: &str) -> Option<&Client> {
         self.clients.iter().find(|c| c.name == name)
     }
+
+    /// The source of a secret, when both exist.
+    pub fn source_of(&self, secret: &str) -> Option<&SecretSource> {
+        self.secret_sources.get(&self.secrets.get(secret)?.source)
+    }
 }
 
 /// `api_version`. Only [`API_VERSION`] is accepted.
