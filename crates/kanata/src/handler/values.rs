@@ -166,3 +166,64 @@ pub(super) fn field_refs<'v>(
     }
     Ok(refs)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use kanata_policy::eval::Target;
+    use kanata_secrets::SecretBytes;
+
+    use super::*;
+
+    fn item(field: &str) -> PlanItem {
+        PlanItem {
+            inject: "r/inject/0".into(),
+            inject_index: 0,
+            slot: "r.s".into(),
+            field: field.into(),
+            secret: "s".into(),
+            entry: 0,
+            keys: BTreeMap::new(),
+            logged_keys: BTreeMap::new(),
+            key_names: vec![],
+            target: Target::Header { index: 0 },
+            placeholder: "ph".into(),
+        }
+    }
+
+    fn fields(pairs: &[(&str, &str)]) -> Option<Arc<Value>> {
+        Some(Arc::new(Value {
+            fields: pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), SecretBytes::new(v.as_bytes().to_vec())))
+                .collect(),
+            expires_at: None,
+        }))
+    }
+
+    #[test]
+    fn items_write_their_field() {
+        let values = [
+            Some(Arc::new(Value::single(b"v".to_vec()))),
+            fields(&[("user", "u"), ("pass", "p")]),
+            None,
+        ];
+        let refs = field_refs(&values, &[item(""), item("pass"), item("")]).unwrap();
+        assert_eq!(refs, [Some(&b"v"[..]), Some(&b"p"[..]), None]);
+    }
+
+    #[test]
+    fn a_missing_field_is_an_error() {
+        let values = [fields(&[("user", "u")])];
+        assert_eq!(
+            field_refs(&values, &[item("pass")]).unwrap_err(),
+            "the value has no field \"pass\""
+        );
+        let values = [fields(&[("user", "u"), ("pass", "p")])];
+        assert_eq!(
+            field_refs(&values, &[item("")]).unwrap_err(),
+            "the value has no `value` field"
+        );
+    }
+}

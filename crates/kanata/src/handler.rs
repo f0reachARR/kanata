@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use http::{HeaderName, HeaderValue, Request, Response};
+use http::{Request, Response};
 use hyper::body::Incoming;
 use hyper::upgrade::OnUpgrade;
 use kanata_policy::config::RewriteKind;
@@ -23,16 +23,15 @@ use kanata_policy::eval::OpenConnection;
 
 use crate::rewrite::HOP_BY_HOP;
 
+mod headers;
 mod respond;
 mod values;
 
 pub use respond::{broker_response, bytes_response};
 
+use headers::{forwarded_headers, is_websocket, scrub_reflected_headers, upstream_host};
 use respond::{answered, error_response, refuse, rewrite_failed, rewritten};
 use values::{Stop, fetch_values, field_refs};
-
-/// Response headers in which a reflected real value is turned back into the placeholder.
-const REFLECTING_HEADERS: &[&str] = &["location", "content-location", "link", "refresh"];
 
 /// A request as a sign rule's broker wants it sent: path and query, headers, body.
 type SignedRequest = (String, Vec<(String, Vec<u8>)>, Vec<u8>);
@@ -525,31 +524,8 @@ fn upstream_request(
     let mut builder = Request::builder()
         .method(method.clone())
         .uri(path_and_query);
-    for (name, value) in headers {
-        let lower = name.as_str();
-        // `te: trailers` is end-to-end in practice (gRPC needs it); other `te` values are not.
-        let te_trailers = lower == "te" && value.trim_ascii().eq_ignore_ascii_case(b"trailers");
-        if HOP_BY_HOP.contains(&lower)
-            && !te_trailers
-            && !(upgrade && (lower == "upgrade" || lower == "connection"))
-        {
-            continue;
-        }
-        if lower == "content-length" && body_changed {
-            continue;
-        }
-        // The Host sent upstream is always the name that was decided on (an absolute-form request
-        // line could otherwise name one host while Host routes to another behind the same CDN).
-        if lower == "host" {
-            continue;
-        }
-        let (Ok(n), Ok(v)) = (
-            HeaderName::from_bytes(name.as_bytes()),
-            HeaderValue::from_bytes(value),
-        ) else {
-            continue;
-        };
-        builder = builder.header(n, v);
+    for (name, value) in forwarded_headers(headers, upgrade, body_changed) {
+        builder = builder.header(name, value);
     }
     builder.header(http::header::HOST, upstream_host(host, ctx.port, ctx.tls))
 }
@@ -658,31 +634,6 @@ fn refresh_refused(
     }
 }
 
-/// Real values reflected in response headers go back to placeholders.
-fn scrub_reflected_headers(headers: &mut http::HeaderMap, reflections: &[eval::Reflection]) {
-    if reflections.is_empty() {
-        return;
-    }
-    for name in REFLECTING_HEADERS {
-        let values: Vec<HeaderValue> = headers.get_all(*name).iter().cloned().collect();
-        if values.is_empty() {
-            continue;
-        }
-        let replaced: Vec<HeaderValue> = values
-            .iter()
-            .map(|v| {
-                eval::scrub_reflection(v.as_bytes(), reflections)
-                    .and_then(|b| HeaderValue::from_bytes(&b).ok())
-                    .unwrap_or_else(|| v.clone())
-            })
-            .collect();
-        headers.remove(*name);
-        for v in replaced {
-            headers.append(*name, v);
-        }
-    }
-}
-
 /// An upgrade (WebSocket) the upstream agreed to: relays both sides.
 fn relay_upgrade(
     ctx: &ConnCtx,
@@ -739,30 +690,4 @@ fn relay_upgrade(
     });
     let (parts, _) = response.into_parts();
     Response::from_parts(parts, body::empty())
-}
-
-/// The Host sent upstream: the name the rules decided on, with the port the connection goes to
-/// unless it is the default for the scheme.
-fn upstream_host(host: &str, port: u16, tls: bool) -> String {
-    let name = if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]")
-    } else {
-        host.to_string()
-    };
-    if port == if tls { 443 } else { 80 } {
-        name
-    } else {
-        format!("{name}:{port}")
-    }
-}
-
-/// Whether the `upgrade` header asks for WebSocket (and nothing else).
-fn is_websocket(headers: &http::HeaderMap) -> bool {
-    let mut values = headers.get_all(http::header::UPGRADE).iter();
-    match (values.next(), values.next()) {
-        (Some(v), None) => v
-            .to_str()
-            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("websocket")),
-        _ => false,
-    }
 }

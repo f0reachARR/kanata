@@ -1,0 +1,204 @@
+//! Headers between the client and the upstream: what is forwarded, the Host sent, and real
+//! values reflected back.
+
+use http::{HeaderName, HeaderValue};
+use kanata_policy::eval;
+
+use crate::rewrite::HOP_BY_HOP;
+
+/// Response headers in which a reflected real value is turned back into the placeholder.
+const REFLECTING_HEADERS: &[&str] = &["location", "content-location", "link", "refresh"];
+
+/// The client's headers that go upstream: not hop-by-hop ones (but `te: trailers`, and the
+/// upgrade headers of an allowed upgrade), not `content-length` when the body changed, and not
+/// `host`. Headers that are not valid HTTP are dropped.
+pub(super) fn forwarded_headers(
+    headers: &[(String, Vec<u8>)],
+    upgrade: bool,
+    body_changed: bool,
+) -> Vec<(HeaderName, HeaderValue)> {
+    let mut out = Vec::new();
+    for (name, value) in headers {
+        let lower = name.as_str();
+        // `te: trailers` is end-to-end in practice (gRPC needs it); other `te` values are not.
+        let te_trailers = lower == "te" && value.trim_ascii().eq_ignore_ascii_case(b"trailers");
+        if HOP_BY_HOP.contains(&lower)
+            && !te_trailers
+            && !(upgrade && (lower == "upgrade" || lower == "connection"))
+        {
+            continue;
+        }
+        if lower == "content-length" && body_changed {
+            continue;
+        }
+        // The Host sent upstream is always the name that was decided on (an absolute-form request
+        // line could otherwise name one host while Host routes to another behind the same CDN).
+        if lower == "host" {
+            continue;
+        }
+        let (Ok(n), Ok(v)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_bytes(value),
+        ) else {
+            continue;
+        };
+        out.push((n, v));
+    }
+    out
+}
+
+/// The Host sent upstream: the name the rules decided on, with the port the connection goes to
+/// unless it is the default for the scheme.
+pub(super) fn upstream_host(host: &str, port: u16, tls: bool) -> String {
+    let name = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    if port == if tls { 443 } else { 80 } {
+        name
+    } else {
+        format!("{name}:{port}")
+    }
+}
+
+/// Real values reflected in response headers go back to placeholders.
+pub(super) fn scrub_reflected_headers(
+    headers: &mut http::HeaderMap,
+    reflections: &[eval::Reflection],
+) {
+    if reflections.is_empty() {
+        return;
+    }
+    for name in REFLECTING_HEADERS {
+        let values: Vec<HeaderValue> = headers.get_all(*name).iter().cloned().collect();
+        if values.is_empty() {
+            continue;
+        }
+        let replaced: Vec<HeaderValue> = values
+            .iter()
+            .map(|v| {
+                eval::scrub_reflection(v.as_bytes(), reflections)
+                    .and_then(|b| HeaderValue::from_bytes(&b).ok())
+                    .unwrap_or_else(|| v.clone())
+            })
+            .collect();
+        headers.remove(*name);
+        for v in replaced {
+            headers.append(*name, v);
+        }
+    }
+}
+
+/// Whether the `upgrade` header asks for WebSocket (and nothing else).
+pub(super) fn is_websocket(headers: &http::HeaderMap) -> bool {
+    let mut values = headers.get_all(http::header::UPGRADE).iter();
+    match (values.next(), values.next()) {
+        (Some(v), None) => v
+            .to_str()
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("websocket")),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn h(name: &str, value: &str) -> (String, Vec<u8>) {
+        (name.to_string(), value.as_bytes().to_vec())
+    }
+
+    fn names(headers: &[(String, Vec<u8>)], upgrade: bool, body_changed: bool) -> Vec<String> {
+        forwarded_headers(headers, upgrade, body_changed)
+            .into_iter()
+            .map(|(n, _)| n.as_str().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn forwards_end_to_end_headers_only() {
+        let headers = [
+            h("accept", "*/*"),
+            h("connection", "keep-alive"),
+            h("proxy-authorization", "Basic eDp5"),
+            h("host", "other.example"),
+            h("content-length", "3"),
+            h("bad header", "x"),
+        ];
+        assert_eq!(names(&headers, false, false), ["accept", "content-length"]);
+        // The length of a changed body is kanata's.
+        assert_eq!(names(&headers, false, true), ["accept"]);
+    }
+
+    #[test]
+    fn te_trailers_and_allowed_upgrades_pass() {
+        let headers = [
+            h("te", " Trailers "),
+            h("upgrade", "websocket"),
+            h("connection", "Upgrade"),
+        ];
+        assert_eq!(names(&headers, false, false), ["te"]);
+        assert_eq!(
+            names(&headers, true, false),
+            ["te", "upgrade", "connection"]
+        );
+        assert!(names(&[h("te", "gzip")], false, false).is_empty());
+    }
+
+    #[test]
+    fn upstream_host_has_the_port_unless_default() {
+        assert_eq!(upstream_host("a.example", 443, true), "a.example");
+        assert_eq!(upstream_host("a.example", 80, false), "a.example");
+        assert_eq!(upstream_host("a.example", 80, true), "a.example:80");
+        assert_eq!(upstream_host("a.example", 8443, true), "a.example:8443");
+        assert_eq!(upstream_host("2001:db8::1", 443, true), "[2001:db8::1]");
+        assert_eq!(
+            upstream_host("[2001:db8::1]", 8080, false),
+            "[2001:db8::1]:8080"
+        );
+    }
+
+    #[test]
+    fn reflected_values_go_back_to_placeholders() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            "location",
+            HeaderValue::from_static("https://a.example/?k=real-secret"),
+        );
+        headers.append("link", HeaderValue::from_static("<https://a.example/>"));
+        headers.append(
+            "link",
+            HeaderValue::from_static("<https://a.example/real-secret>"),
+        );
+        headers.insert("x-other", HeaderValue::from_static("real-secret"));
+        let reflections = [eval::Reflection {
+            real: b"real-secret".to_vec(),
+            placeholder: "ph-123".into(),
+        }];
+        scrub_reflected_headers(&mut headers, &reflections);
+        assert_eq!(headers["location"], "https://a.example/?k=ph-123");
+        let links: Vec<_> = headers.get_all("link").iter().collect();
+        assert_eq!(
+            links,
+            ["<https://a.example/>", "<https://a.example/ph-123>"]
+        );
+        // Only headers known to reflect URLs are looked at.
+        assert_eq!(headers["x-other"], "real-secret");
+    }
+
+    #[test]
+    fn websocket_upgrades_only() {
+        let upgrade = |values: &[&'static str]| {
+            let mut headers = http::HeaderMap::new();
+            for v in values {
+                headers.append("upgrade", HeaderValue::from_static(v));
+            }
+            is_websocket(&headers)
+        };
+        assert!(upgrade(&["WebSocket"]));
+        assert!(!upgrade(&[]));
+        assert!(!upgrade(&["h2c"]));
+        assert!(!upgrade(&["websocket", "h2c"]));
+    }
+}

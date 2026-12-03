@@ -172,3 +172,63 @@ pub fn bytes_response(content_type: &str, bytes: impl Into<Bytes>) -> Response<B
         .body(body::full(bytes))
         .expect("response")
 }
+
+#[cfg(test)]
+mod tests {
+    use http_body_util::BodyExt as _;
+
+    use super::*;
+
+    async fn body_of(response: Response<Body>) -> Vec<u8> {
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec()
+    }
+
+    #[tokio::test]
+    async fn broker_responses_keep_framing_to_kanata() {
+        let answer = HttpAnswer {
+            status: 200,
+            headers: vec![
+                ("content-type".into(), b"application/json".to_vec()),
+                ("content-length".into(), b"999".to_vec()),
+                ("connection".into(), b"close".to_vec()),
+                ("content-encoding".into(), b"gzip".to_vec()),
+            ],
+            body: b"{}".to_vec(),
+        };
+        let response = broker_response(&answer, false);
+        assert_eq!(response.status(), 200);
+        let names: Vec<_> = response.headers().keys().map(|n| n.as_str()).collect();
+        assert_eq!(names, ["content-type"]);
+        assert_eq!(body_of(response).await, b"{}");
+    }
+
+    #[tokio::test]
+    async fn broker_responses_without_a_body() {
+        let answer = |status| HttpAnswer {
+            status,
+            headers: vec![],
+            body: b"ignored".to_vec(),
+        };
+        assert!(
+            body_of(broker_response(&answer(200), true))
+                .await
+                .is_empty()
+        );
+        assert!(
+            body_of(broker_response(&answer(204), false))
+                .await
+                .is_empty()
+        );
+        assert!(
+            body_of(broker_response(&answer(304), false))
+                .await
+                .is_empty()
+        );
+    }
+}
