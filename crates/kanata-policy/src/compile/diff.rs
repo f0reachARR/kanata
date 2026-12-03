@@ -1,6 +1,7 @@
 //! What a change from one configuration to the next does to clients.
 
 use super::*;
+use crate::config::Secret;
 
 /// Warnings about a change from `old` to `new` (`nested-client-delete`): addresses a client
 /// loses that fall to another client.
@@ -89,5 +90,56 @@ pub fn purged_clients(old: &Config, new: &Config) -> Vec<String> {
             Some(n) => !n.source.includes(&c.source),
         })
         .map(|c| c.name.clone())
+        .collect()
+}
+
+/// The secrets whose reading may change from `old` to `new`: new or changed ones, and those
+/// whose source changed. Secrets of brokers (`grpc`) are left out: they answer per client.
+pub fn changed_secrets<'n>(old: &Config, new: &'n Config) -> Vec<(&'n String, &'n Secret)> {
+    new.secrets
+        .iter()
+        .filter(|(name, secret)| {
+            old.secrets.get(*name) != Some(secret)
+                || old.secret_sources.get(&secret.source) != new.secret_sources.get(&secret.source)
+        })
+        .filter(|(_, secret)| {
+            new.secret_sources
+                .get(&secret.source)
+                .is_some_and(|s| s.kind != SourceType::Grpc)
+        })
+        .collect()
+}
+
+/// The clients to purge when `new` replaces a stored configuration that cannot be read (`text`):
+/// of the clients with state and those named in `text`, every one that `new` does not keep at
+/// the same addresses. Names and sources are read leniently from `text`; a client whose old
+/// source cannot be read is purged.
+pub fn purged_from_text(text: &str, new: &Config, with_state: Vec<String>) -> Vec<String> {
+    let mut old: BTreeMap<String, Option<Sources>> = BTreeMap::new();
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(text)
+        && let Some(clients) = value.get("clients").and_then(|c| c.as_array())
+    {
+        for c in clients {
+            if let Some(name) = c.get("name").and_then(|n| n.as_str()) {
+                let source = c
+                    .get("source")
+                    .and_then(|s| serde_json::from_value(s.clone()).ok());
+                old.insert(name.to_string(), source);
+            }
+        }
+    }
+    let mut names = with_state;
+    names.extend(old.keys().cloned());
+    names.sort();
+    names.dedup();
+    names
+        .into_iter()
+        .filter(|name| {
+            let kept = match (new.client(name), old.get(name)) {
+                (Some(n), Some(Some(before))) => n.source.includes(before),
+                _ => false,
+            };
+            !kept
+        })
         .collect()
 }

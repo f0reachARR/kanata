@@ -21,7 +21,9 @@ mod effective;
 mod rewrites;
 mod validate;
 
-pub use diff::{affected_clients, diff_warnings, purged_clients};
+pub use diff::{
+    affected_clients, changed_secrets, diff_warnings, purged_clients, purged_from_text,
+};
 pub use validate::{file_allowed, valid_placeholder_format};
 
 use effective::{build_effective, check_effective};
