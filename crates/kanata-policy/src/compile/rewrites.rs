@@ -97,12 +97,7 @@ fn check_connection_rules(
     scope: &dyn Fn(Issue) -> Issue,
 ) {
     for rule in &effective.rules {
-        if rule.action.is_connection_level()
-            && rule
-                .hosts
-                .iter()
-                .any(|a| rw.hosts.iter().any(|b| hosts_overlap(a, b)))
-        {
+        if rule.action.is_connection_level() && lists_overlap(&rule.hosts, &rw.hosts) {
             report.error(scope(
                 Issue::new(
                     "connection-rule-overlap",

@@ -13,7 +13,7 @@ use crate::config::{
     ProfileMode, RewriteKind, Rule, SourceType, Sources,
 };
 use crate::eval::BlockReason;
-use crate::host::{host_pattern_covers, hosts_overlap, valid_host_pattern};
+use crate::host::{list_covers, lists_overlap, valid_host_pattern};
 use crate::issue::{Issue, Report};
 use crate::path;
 
@@ -110,15 +110,13 @@ impl CompiledRule {
     /// `host` is normalized, `method` upper-case, `path` normalized.
     pub fn matches(&self, host: &str, port: u16, method: &str, path: &[String]) -> bool {
         self.matches_host_port(host, port)
-            && (self.methods.is_empty() || self.methods.iter().any(|m| m == method))
+            && method_fits(&self.methods, method)
             && path::matches_any(&self.path_patterns, path)
     }
 
     /// Whether every request this rule matches is matched by `earlier`.
     fn covered_by(&self, earlier: &CompiledRule) -> bool {
-        self.hosts
-            .iter()
-            .all(|h| earlier.hosts.iter().any(|e| host_pattern_covers(e, h)))
+        list_covers(&earlier.hosts, &self.hosts)
             && self.ports.iter().all(|p| earlier.ports.contains(p))
             && (earlier.methods.is_empty()
                 || (!self.methods.is_empty()
@@ -128,11 +126,13 @@ impl CompiledRule {
 
     fn overlaps(&self, other: &CompiledRule) -> bool {
         self.ports.iter().any(|p| other.ports.contains(p))
-            && self
-                .hosts
-                .iter()
-                .any(|a| other.hosts.iter().any(|b| hosts_overlap(a, b)))
+            && lists_overlap(&self.hosts, &other.hosts)
     }
+}
+
+/// Whether `method` (upper-case) fits a rule's methods: any when there are none.
+fn method_fits(methods: &[String], method: &str) -> bool {
+    methods.is_empty() || methods.iter().any(|m| m == method)
 }
 
 /// A key source of an inject rule.
@@ -228,7 +228,7 @@ impl CompiledInject {
         (tls || self.plaintext)
             && self.ports.contains(&port)
             && crate::host::host_matches(host, &self.hosts)
-            && (self.methods.is_empty() || self.methods.iter().any(|m| m == method))
+            && method_fits(&self.methods, method)
             && path::matches_any(&self.path_patterns, path)
             && (self.query.is_empty()
                 || query.is_some_and(|pairs| path::query_matches(&self.query, pairs)))
@@ -265,16 +265,12 @@ impl CompiledRewrite {
     }
 
     fn may_overlap(&self, other: &CompiledRewrite) -> bool {
-        self.hosts
-            .iter()
-            .any(|a| other.hosts.iter().any(|b| hosts_overlap(a, b)))
+        lists_overlap(&self.hosts, &other.hosts)
             && path::pattern_sets_may_intersect(&self.path_patterns, &other.path_patterns)
     }
 
     fn covered_by(&self, other: &CompiledRewrite) -> bool {
-        self.hosts
-            .iter()
-            .all(|h| other.hosts.iter().any(|o| host_pattern_covers(o, h)))
+        list_covers(&other.hosts, &self.hosts)
             && path::patterns_cover(&other.path_patterns, &self.path_patterns)
     }
 }
