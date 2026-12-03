@@ -118,6 +118,19 @@ fn expired_clients_stay_and_block() {
         snap.client_for("10.250.0.5".parse().unwrap(), 1_700_000_000),
         ClientMatch::Expired(_)
     ));
+    // By name too, and only from its expiry on.
+    assert!(matches!(
+        snap.client_named("ws-12", 1_700_000_000),
+        ClientMatch::Expired(_)
+    ));
+    assert!(matches!(
+        snap.client_named("ws-12", 1_577_836_799),
+        ClientMatch::Client(_)
+    ));
+    assert!(matches!(
+        snap.client_named("nobody", 0),
+        ClientMatch::Unknown
+    ));
 }
 
 #[test]

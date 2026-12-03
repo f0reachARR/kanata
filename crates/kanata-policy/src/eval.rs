@@ -22,10 +22,12 @@ use crate::config::{
 use crate::host::normalize_host;
 use crate::path;
 mod apply;
+mod open;
 mod plan;
 mod read;
 
 pub use apply::{ApplyError, Parts, Reflection, apply, scrub_reflection};
+pub use open::OpenConnection;
 pub use read::json_top_level;
 
 use read::{

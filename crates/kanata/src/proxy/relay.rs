@@ -10,8 +10,8 @@ use kanata_policy::eval::BlockReason;
 use tokio::net::TcpStream;
 
 use crate::log::ConnectionRecord;
-use crate::state::conns::ConnKind;
 use crate::state::{App, now_unix};
+use kanata_policy::eval::OpenConnection;
 
 pub(super) struct RelayTarget {
     pub(super) client: Option<String>,
@@ -46,12 +46,12 @@ pub(super) async fn relay(
     // Registered before connecting, and checked again against the current snapshot: a
     // configuration applied since the decision (or while connecting) closes it.
     let kind = if target.kind == "tunnel" {
-        ConnKind::Tunnel {
+        OpenConnection::Tunnel {
             host: target.host.clone(),
             port: target.port,
         }
     } else {
-        ConnKind::Passthrough {
+        OpenConnection::Passthrough {
             host: target.host.clone(),
             port: target.port,
         }

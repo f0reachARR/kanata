@@ -17,9 +17,9 @@ use crate::body::{self, ReadBody};
 use crate::log::RequestRecord;
 use crate::proxy::ConnCtx;
 use crate::rewrite;
-use crate::state::conns::ConnKind;
 use crate::state::{App, now_unix};
 use crate::upstream::{Body, UpstreamError};
+use kanata_policy::eval::OpenConnection;
 
 use crate::rewrite::HOP_BY_HOP;
 
@@ -704,7 +704,7 @@ fn relay_upgrade(
     let upstream_upgrade = hyper::upgrade::on(&mut response);
     let app2 = app.clone();
     let source = ctx.source;
-    let kind = ConnKind::WebSocket {
+    let kind = OpenConnection::WebSocket {
         host: host.to_string(),
         port: ctx.port,
         tls: ctx.tls,

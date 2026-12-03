@@ -347,7 +347,15 @@ pub enum ClientMatch<'a> {
     Unknown,
 }
 
-impl ClientMatch<'_> {
+impl<'a> ClientMatch<'a> {
+    fn of(client: Option<&'a CompiledClient>, now_unix: i64) -> Self {
+        match client {
+            Some(c) if c.expires_at.is_some_and(|t| t <= now_unix) => ClientMatch::Expired(c),
+            Some(c) => ClientMatch::Client(c),
+            None => ClientMatch::Unknown,
+        }
+    }
+
     pub fn name(&self) -> Option<&str> {
         match self {
             Self::Client(c) | Self::Expired(c) => Some(&c.name),
@@ -382,11 +390,12 @@ impl Snapshot {
             .filter_map(|c| Some((c, c.source.longest_match(&ip)?)))
             .max_by_key(|(_, len)| *len)
             .map(|(c, _)| c);
-        match best {
-            Some(c) if c.expires_at.is_some_and(|t| t <= now_unix) => ClientMatch::Expired(c),
-            Some(c) => ClientMatch::Client(c),
-            None => ClientMatch::Unknown,
-        }
+        ClientMatch::of(best, now_unix)
+    }
+
+    /// The client named `name`, which may have expired.
+    pub fn client_named(&self, name: &str, now_unix: i64) -> ClientMatch<'_> {
+        ClientMatch::of(self.client(name), now_unix)
     }
 
     pub fn client(&self, name: &str) -> Option<&CompiledClient> {

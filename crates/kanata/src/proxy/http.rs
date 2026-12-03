@@ -10,7 +10,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::net::TcpStream;
 
 use super::{ConnCtx, Prefixed};
-use crate::state::conns::ConnKind;
+use kanata_policy::eval::OpenConnection;
 
 /// Serves HTTP over `stream`, whose first bytes were already read into `buf`.
 pub(super) async fn serve_http(ctx: Arc<ConnCtx>, stream: TcpStream, buf: Vec<u8>) -> Result<()> {
@@ -19,7 +19,7 @@ pub(super) async fn serve_http(ctx: Arc<ConnCtx>, stream: TcpStream, buf: Vec<u8
     let is_tls = ctx.tls;
     let guard = app
         .conns
-        .register(ctx.client.clone(), ctx.source, ConnKind::Http);
+        .register(ctx.client.clone(), ctx.source, OpenConnection::Http);
     // Accepted while the configuration was not usable, and it recovered before the connection
     // was registered: the recovery could not close it, so it is closed here.
     if ctx.outage.is_some_and(|r| r != app.recoveries()) {

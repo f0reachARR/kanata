@@ -115,10 +115,11 @@ pub(super) async fn evaluate(
     };
     let now = now_unix();
     let matched = match (&input.client, &input.source) {
-        (Some(name), _) => match snapshot.client(name) {
-            Some(c) if c.expires_at.is_some_and(|t| t <= now) => ClientMatch::Expired(c),
-            Some(c) => ClientMatch::Client(c),
-            None => return error(StatusCode::NOT_FOUND, format!("no client named {name:?}")),
+        (Some(name), _) => match snapshot.client_named(name, now) {
+            ClientMatch::Unknown => {
+                return error(StatusCode::NOT_FOUND, format!("no client named {name:?}"));
+            }
+            m => m,
         },
         (None, Some(source)) => match source.parse() {
             Ok(ip) => snapshot.client_for(canonical_ip(ip), now),
