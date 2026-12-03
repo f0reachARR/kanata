@@ -172,12 +172,7 @@ impl AdminClient {
 /// Reads a configuration file (TOML, or JSON by extension).
 pub fn read_config(path: &Path) -> Result<Config> {
     let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-    let config = if path.extension().is_some_and(|e| e == "json") {
-        Config::from_json(text.as_bytes())
-    } else {
-        Config::from_toml(&text)
-    };
-    config.map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
+    crate::source::parse_config(path, &text)
 }
 
 fn print_json(value: &Value) {
