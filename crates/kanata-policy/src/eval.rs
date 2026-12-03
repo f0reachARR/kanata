@@ -811,6 +811,32 @@ impl Effective {
     pub fn inject(&self, item: &PlanItem) -> &CompiledInject {
         &self.injects[item.inject_index]
     }
+
+    /// The inject rules whose conditions fit a request, whether or not it holds a placeholder
+    /// (for an operator evaluating a request). `host` is normalized; a path that cannot be read
+    /// fits none.
+    pub fn inject_candidates(
+        &self,
+        host: &str,
+        port: u16,
+        tls: bool,
+        method: &str,
+        path_and_query: &str,
+    ) -> Vec<&str> {
+        let readings = path::readings(path_and_query).unwrap_or_default();
+        let query = path::query_pairs(path_and_query);
+        let method = method.to_ascii_uppercase();
+        self.injects
+            .iter()
+            .filter(|i| {
+                !readings.is_empty()
+                    && readings
+                        .iter()
+                        .all(|p| i.matches(host, port, tls, &method, p, query.as_deref()))
+            })
+            .map(|i| i.id.as_str())
+            .collect()
+    }
 }
 
 /// The decoded strings of a JSON or form body, joined (empty for other bodies).

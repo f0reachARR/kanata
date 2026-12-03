@@ -217,26 +217,7 @@ pub(super) async fn evaluate(
         out["rule"] = serde_json::to_value(rule).unwrap_or_default();
     }
     // Inject rules whose conditions fit, whether or not a placeholder is present.
-    let readings = kanata_policy::path::readings(&path).unwrap_or_default();
-    let query = kanata_policy::path::query_pairs(&path);
-    let candidates: Vec<&str> = effective
-        .injects
-        .iter()
-        .filter(|i| {
-            !readings.is_empty()
-                && readings.iter().all(|p| {
-                    i.matches(
-                        &host,
-                        port,
-                        tls,
-                        &method.to_ascii_uppercase(),
-                        p,
-                        query.as_deref(),
-                    )
-                })
-        })
-        .map(|i| i.id.as_str())
-        .collect();
+    let candidates = effective.inject_candidates(&host, port, tls, &method, &path);
     out["candidates"] = json!(candidates);
     // The placeholders already issued to the client (none are created by evaluation).
     let placeholders: Vec<Placeholder> = match &client {
