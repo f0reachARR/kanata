@@ -161,6 +161,31 @@ fn purge(tx: &rusqlite::Transaction<'_>, client: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// The placeholder stored for the key, or `candidate` inserted for it, in one transaction.
+fn placeholder_get_or_insert(
+    conn: &mut Connection,
+    key: &PlaceholderKey,
+    candidate: String,
+) -> Result<String> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT value FROM placeholders WHERE client = ?1 AND slot = ?2 AND field = ?3",
+            params![key.client, key.slot, key.field],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(value) = existing {
+        return Ok(value);
+    }
+    unique(tx.execute(
+        "INSERT INTO placeholders (client, slot, field, value, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![key.client, key.slot, key.field, candidate, now()],
+    ))?;
+    tx.commit()?;
+    Ok(candidate)
+}
+
 #[async_trait]
 impl Store for SqliteStore {
     async fn current(&self) -> Result<Option<Committed>> {
@@ -290,52 +315,18 @@ impl Store for SqliteStore {
     ) -> Result<String> {
         let key = key.clone();
         let candidate = candidate.to_string();
-        self.with(move |conn| {
-            let tx = conn
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let existing: Option<String> = tx
-                .query_row(
-                    "SELECT value FROM placeholders WHERE client = ?1 AND slot = ?2 AND field = ?3",
-                    params![key.client, key.slot, key.field],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(value) = existing {
-                return Ok(value);
-            }
-            unique(tx.execute(
-                "INSERT INTO placeholders (client, slot, field, value, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![key.client, key.slot, key.field, candidate, now()],
-            ))?;
-            tx.commit()?;
-            Ok(candidate)
-        })
-        .await
+        self.with(move |conn| placeholder_get_or_insert(conn, &key, candidate))
+            .await
     }
 
     async fn placeholder_register(&self, key: &PlaceholderKey, value: &str) -> Result<()> {
         let key = key.clone();
         let value = value.to_string();
         self.with(move |conn| {
-            let tx = conn
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let existing: Option<String> = tx
-                .query_row(
-                    "SELECT value FROM placeholders WHERE client = ?1 AND slot = ?2 AND field = ?3",
-                    params![key.client, key.slot, key.field],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            match existing {
-                Some(v) if v == value => return Ok(()),
-                Some(_) => return Err(Error::Exists),
-                None => {}
+            if placeholder_get_or_insert(conn, &key, value.clone())? != value {
+                return Err(Error::Exists);
             }
-            unique(tx.execute(
-                "INSERT INTO placeholders (client, slot, field, value, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![key.client, key.slot, key.field, value, now()],
-            ))?;
-            Ok(tx.commit()?)
+            Ok(())
         })
         .await
     }
