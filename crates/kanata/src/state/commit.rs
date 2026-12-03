@@ -20,8 +20,6 @@ pub enum CommitError {
     Conflict {
         current: u64,
     },
-    /// Static mode: the API does not change the configuration.
-    ReadOnly,
     Store(String),
 }
 

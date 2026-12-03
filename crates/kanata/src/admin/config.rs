@@ -57,7 +57,6 @@ pub(super) async fn change(
                 .into_response(),
             current,
         ),
-        Err(CommitError::ReadOnly) => error(StatusCode::CONFLICT, "read-only"),
         Err(CommitError::Store(e)) => error(StatusCode::SERVICE_UNAVAILABLE, e),
     }
 }
