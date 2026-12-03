@@ -173,7 +173,7 @@ fn check_conditions(
         }
     }
     for method in methods {
-        if !valid_method(method) {
+        if !is_token(method) {
             let message = format!("{method:?} is not a valid method");
             report.error(rule_issue(res, id, "invalid-method", message));
         }
@@ -314,7 +314,7 @@ fn validate_inject(res: &str, id: &str, ruleset: &Ruleset, rule: &InjectRule, re
                 ),
                 Some(h) => {
                     let lower = h.to_ascii_lowercase();
-                    if !valid_header_name(h) || FORBIDDEN_HEADERS.contains(&lower.as_str()) {
+                    if !is_token(h) || FORBIDDEN_HEADERS.contains(&lower.as_str()) {
                         err(
                             "forbidden-header",
                             &format!("header {h:?} cannot be injected"),
