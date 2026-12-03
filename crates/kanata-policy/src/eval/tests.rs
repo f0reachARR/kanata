@@ -525,25 +525,6 @@ fn monitor_mode_lets_blocked_requests_through() {
 }
 
 #[test]
-fn json_top_level_keys() {
-    assert_eq!(
-        json_top_level(br#"{"a": {"b": 1}, "app": "x"}"#, "app"),
-        Ok("x".into())
-    );
-    assert_eq!(
-        json_top_level(br#"{"app": 1, "app": 2}"#, "app"),
-        Err("duplicate-key")
-    );
-    assert_eq!(json_top_level(br#"[1]"#, "app"), Err("invalid-json"));
-    assert_eq!(json_top_level(br#"{"app": 1"#, "app"), Err("invalid-json"));
-    assert_eq!(json_top_level(br#"{"other": 1}"#, "app"), Err("missing"));
-    assert_eq!(
-        json_top_level(br#"{"app": 1} x"#, "app"),
-        Err("invalid-json")
-    );
-}
-
-#[test]
 fn scrubs_reflected_values() {
     let reflections = vec![Reflection {
         real: b"secret/value".to_vec(),

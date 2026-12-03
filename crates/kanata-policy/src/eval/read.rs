@@ -226,3 +226,71 @@ pub(super) fn json_top_level_raw<'b>(
     de.end().map_err(|_| "invalid-json")?;
     result
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn basic_credentials_are_decoded() {
+        // "user:pa:ss"
+        assert_eq!(
+            basic_credentials(b" basic dXNlcjpwYTpzcw== "),
+            Some(("user".into(), "pa:ss".into()))
+        );
+        assert_eq!(basic_credentials(b"Bearer dXNlcjpwYXNz"), None);
+        assert_eq!(basic_credentials(b"Basic !!!"), None);
+        // "nocolon"
+        assert_eq!(basic_credentials(b"Basic bm9jb2xvbg=="), None);
+    }
+
+    #[test]
+    fn body_types() {
+        assert!(is_json_type(Some(b"application/json; charset=utf-8")));
+        assert!(is_json_type(Some(b"Application/Problem+JSON")));
+        assert!(!is_json_type(Some(b"text/plain")));
+        assert!(!is_json_type(None));
+        assert!(is_form_type(Some(
+            b"application/x-www-form-urlencoded;charset=UTF-8"
+        )));
+        assert!(!is_form_type(Some(b"multipart/form-data")));
+    }
+
+    #[test]
+    fn decoded_strings_unescape_json_and_forms() {
+        let json = decoded_strings(
+            br#"{"a": ["x\u002dy", 1], "k\u0065y": "v"}"#,
+            Some(b"application/json"),
+        );
+        assert_eq!(json, "a\nx-y\nkey\nv\n");
+        let form = decoded_strings(b"a=x%2Dy&b=c+d", Some(b"application/x-www-form-urlencoded"));
+        assert_eq!(form, "a=x-y\nb=c d\n");
+        assert_eq!(decoded_strings(b"x%2Dy", Some(b"text/plain")), "");
+    }
+
+    #[test]
+    fn contains_bytes_never_finds_nothing() {
+        assert!(contains_bytes(b"abc", b"bc"));
+        assert!(!contains_bytes(b"abc", b""));
+        assert!(!contains_bytes(b"ab", b"abc"));
+    }
+
+    #[test]
+    fn json_top_level_keys() {
+        assert_eq!(
+            json_top_level(br#"{"a": {"b": 1}, "app": "x"}"#, "app"),
+            Ok("x".into())
+        );
+        assert_eq!(
+            json_top_level(br#"{"app": 1, "app": 2}"#, "app"),
+            Err("duplicate-key")
+        );
+        assert_eq!(json_top_level(br#"[1]"#, "app"), Err("invalid-json"));
+        assert_eq!(json_top_level(br#"{"app": 1"#, "app"), Err("invalid-json"));
+        assert_eq!(json_top_level(br#"{"other": 1}"#, "app"), Err("missing"));
+        assert_eq!(
+            json_top_level(br#"{"app": 1} x"#, "app"),
+            Err("invalid-json")
+        );
+    }
+}
