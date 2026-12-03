@@ -1459,4 +1459,45 @@ mod tests {
         drop(guard);
         assert!(s.get("src", &req("k")).await.unwrap().from_cache);
     }
+
+    /// A stale value is served when fetching fails, but not once it was dropped meanwhile.
+    #[tokio::test(start_paused = true)]
+    async fn dropped_values_are_not_served_stale() {
+        let fake = Arc::new(Fake {
+            delay: Duration::from_secs(10),
+            ..Arc::into_inner(Fake::new(true)).unwrap()
+        });
+        let s = secrets(
+            &fake,
+            SourceSettings {
+                ttl: Duration::from_secs(60),
+                max_stale: Some(Duration::from_secs(3600)),
+                timeout: Duration::from_secs(60),
+                ..Default::default()
+            },
+        );
+        let first = tokio::spawn({
+            let s = s.clone();
+            async move { s.get("src", &req("k")).await }
+        });
+        tokio::time::advance(Duration::from_secs(11)).await;
+        first.await.unwrap().unwrap();
+        tokio::time::advance(Duration::from_secs(120)).await;
+        *fake.fail.lock().unwrap() = true;
+        let fetch = |s: &Secrets| {
+            let s = s.clone();
+            tokio::spawn(async move { s.get("src", &req("k")).await })
+        };
+        // Not dropped: the stale value.
+        let kept = fetch(&s);
+        tokio::time::advance(Duration::from_secs(11)).await;
+        assert_eq!(value(&kept.await.unwrap().unwrap()), "v0");
+        // Dropped during the fetch: an error.
+        let dropped = fetch(&s);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        s.drop_target("src", "k", "c");
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert!(dropped.await.unwrap().is_err());
+    }
 }

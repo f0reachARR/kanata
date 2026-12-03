@@ -1008,3 +1008,58 @@ fn still_allowed(effective: &Effective, kind: &ConnKind) -> bool {
             .is_ok(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An open WebSocket is closed when an exchange rule comes to own its path (an exchange
+    /// refuses upgrades), and kept under a sign rule.
+    #[test]
+    fn websockets_are_rechecked_as_upgrades() {
+        let text = r#"
+api_version = "v1"
+[secret_sources.b]
+type = "grpc"
+endpoint = "unix:/run/broker.sock"
+[secrets.s]
+source = "b"
+ref = "s"
+[rulesets.r.slots.session]
+placeholder = "s-{id}"
+[[rulesets.r.rewrite]]
+name = "token"
+kind = "exchange"
+slot = "session"
+hosts = ["idp.example"]
+[[rulesets.r.rewrite]]
+name = "sign"
+kind = "sign"
+slot = "session"
+hosts = ["sign.example"]
+[profiles.p]
+rulesets = ["r"]
+secrets = { "r.session" = "s" }
+[[clients]]
+name = "c"
+source = "10.0.0.1"
+profile = "p"
+"#;
+        let (snap, report) = compile(
+            &Config::from_toml(text).unwrap(),
+            &kanata_policy::Settings::default(),
+        );
+        assert!(report.is_ok(), "{:#?}", report.errors);
+        let snap = snap.unwrap();
+        let effective = &snap.client("c").unwrap().effective;
+        let ws = |host: &str| ConnKind::WebSocket {
+            host: host.into(),
+            port: 443,
+            tls: true,
+            method: "GET".into(),
+            path: "/ws".into(),
+        };
+        assert!(!still_allowed(effective, &ws("idp.example")));
+        assert!(still_allowed(effective, &ws("sign.example")));
+    }
+}
