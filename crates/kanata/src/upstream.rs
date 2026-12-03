@@ -16,9 +16,10 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use ipnet::IpNet;
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
+use tokio_util::either::Either;
 
 use crate::settings::Settings;
 
@@ -183,64 +184,14 @@ pub struct Upstream {
     connect_to: Vec<((String, u16), SocketAddr)>,
 }
 
-/// A connection to an upstream: plain or TLS.
-pub enum Stream {
-    Plain(TcpStream),
-    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
-}
+/// A connection to an upstream: TLS or plain.
+pub type Stream = Either<Box<tokio_rustls::client::TlsStream<TcpStream>>, TcpStream>;
 
-impl Stream {
-    pub fn alpn_h2(&self) -> bool {
-        match self {
-            Self::Plain(_) => false,
-            Self::Tls(t) => t.get_ref().1.alpn_protocol() == Some(b"h2"),
-        }
-    }
-}
-
-impl AsyncRead for Stream {
-    fn poll_read(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Self::Plain(s) => std::pin::Pin::new(s).poll_read(cx, buf),
-            Self::Tls(s) => std::pin::Pin::new(s).poll_read(cx, buf),
-        }
-    }
-}
-
-impl AsyncWrite for Stream {
-    fn poll_write(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        match self.get_mut() {
-            Self::Plain(s) => std::pin::Pin::new(s).poll_write(cx, buf),
-            Self::Tls(s) => std::pin::Pin::new(s).poll_write(cx, buf),
-        }
-    }
-
-    fn poll_flush(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Self::Plain(s) => std::pin::Pin::new(s).poll_flush(cx),
-            Self::Tls(s) => std::pin::Pin::new(s).poll_flush(cx),
-        }
-    }
-
-    fn poll_shutdown(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Self::Plain(s) => std::pin::Pin::new(s).poll_shutdown(cx),
-            Self::Tls(s) => std::pin::Pin::new(s).poll_shutdown(cx),
-        }
+/// Whether the upstream chose HTTP/2 in the TLS handshake.
+fn alpn_h2(stream: &Stream) -> bool {
+    match stream {
+        Either::Left(t) => t.get_ref().1.alpn_protocol() == Some(b"h2"),
+        Either::Right(_) => false,
     }
 }
 
@@ -359,7 +310,7 @@ impl Upstream {
     ) -> Result<Stream, UpstreamError> {
         let tcp = self.connect_tcp(host, port, allow_private).await?;
         if !tls {
-            return Ok(Stream::Plain(tcp));
+            return Ok(Either::Right(tcp));
         }
         let config = if h1_only {
             &self.tls_h1
@@ -379,7 +330,7 @@ impl Upstream {
         .await
         .map_err(|_| UpstreamError::Tls("handshake timed out".into()))?
         .map_err(|e| UpstreamError::Tls(e.to_string()))?;
-        Ok(Stream::Tls(Box::new(stream)))
+        Ok(Either::Left(Box::new(stream)))
     }
 }
 
@@ -496,7 +447,7 @@ impl Pool {
                 let stream = upstream
                     .connect(host, port, tls, allow_private, upgrade)
                     .await?;
-                if stream.alpn_h2() {
+                if alpn_h2(&stream) {
                     let (sender, conn) = http2::Builder::new(TokioExecutor::new())
                         .handshake(TokioIo::new(stream))
                         .await
