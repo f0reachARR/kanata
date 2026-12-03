@@ -2,6 +2,7 @@
 //! comes back.
 
 use super::*;
+use zeroize::Zeroizing;
 
 /// The parts of a request that [`apply`] rewrites.
 pub struct Parts<'a> {
@@ -13,14 +14,8 @@ pub struct Parts<'a> {
 
 /// A real value that was written, with its placeholder, to undo reflections in the response.
 pub struct Reflection {
-    pub real: Vec<u8>,
+    pub real: Zeroizing<Vec<u8>>,
     pub placeholder: String,
-}
-
-impl Drop for Reflection {
-    fn drop(&mut self) {
-        self.real.iter_mut().for_each(|b| *b = 0);
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,12 +46,17 @@ pub fn apply(
         let (item, value) = (&plan.items[i], &values[i]);
         let Some(value) = value else { continue };
         let inject = effective.inject(item);
-        let header_safe = !value.iter().any(|b| matches!(b, b'\r' | b'\n' | 0));
+        let invalid = || ApplyError::InvalidValue(item.secret.clone());
+        let utf8 = || std::str::from_utf8(value).map_err(|_| invalid());
+        if matches!(
+            item.target,
+            Target::Header { .. } | Target::SetHeader { .. }
+        ) && value.iter().any(|b| matches!(b, b'\r' | b'\n' | 0))
+        {
+            return Err(invalid());
+        }
         match &item.target {
             Target::Header { index } => {
-                if !header_safe {
-                    return Err(ApplyError::InvalidValue(item.secret.clone()));
-                }
                 let current = &headers[*index].1;
                 let new = match inject.format {
                     InjectFormat::Replace => {
@@ -66,48 +66,33 @@ pub fn apply(
                         let Some((user, _)) = basic_credentials(current) else {
                             continue;
                         };
-                        let user = inject.username.clone().unwrap_or(user);
-                        let mut raw = format!("{user}:").into_bytes();
-                        raw.extend_from_slice(value);
-                        let encoded = format!("Basic {}", BASE64.encode(&raw));
-                        raw.iter_mut().for_each(|b| *b = 0);
-                        encoded.into_bytes()
+                        basic_header(&inject.username.clone().unwrap_or(user), value)
                     }
                 };
                 headers[*index].1 = new;
             }
             Target::SetHeader { name } => {
-                if !header_safe {
-                    return Err(ApplyError::InvalidValue(item.secret.clone()));
-                }
                 headers.retain(|(n, _)| n != name);
                 let new = match inject.format {
                     InjectFormat::Replace => value.to_vec(),
                     InjectFormat::BasicPassword => {
-                        let mut raw = format!("{}:", inject.username.clone().unwrap_or_default())
-                            .into_bytes();
-                        raw.extend_from_slice(value);
-                        format!("Basic {}", BASE64.encode(&raw)).into_bytes()
+                        basic_header(inject.username.as_deref().unwrap_or_default(), value)
                     }
                 };
                 headers.push((name.clone(), new));
             }
             Target::Query { param } => {
-                let real = std::str::from_utf8(value)
-                    .map_err(|_| ApplyError::InvalidValue(item.secret.clone()))?;
-                *path_and_query = rewrite_query(path_and_query, param, &item.placeholder, real);
+                *path_and_query = rewrite_query(path_and_query, param, &item.placeholder, utf8()?);
             }
             Target::BodyForm { param } => {
-                let real = std::str::from_utf8(value)
-                    .map_err(|_| ApplyError::InvalidValue(item.secret.clone()))?;
+                let real = utf8()?;
                 if let Some(body) = body.as_deref_mut() {
                     let text = String::from_utf8_lossy(body).into_owned();
                     *body = rewrite_pairs(&text, param, &item.placeholder, real).into_bytes();
                 }
             }
             Target::BodyJson { param } => {
-                let real = std::str::from_utf8(value)
-                    .map_err(|_| ApplyError::InvalidValue(item.secret.clone()))?;
+                let real = utf8()?;
                 // Only the value's own bytes are replaced: the rest of the body is sent as written
                 // (re-serializing would change numbers, escapes and duplicate keys).
                 if let Some(body) = body.as_deref_mut()
@@ -125,7 +110,7 @@ pub fn apply(
         }
         if !item.placeholder.is_empty() || matches!(item.target, Target::SetHeader { .. }) {
             reflections.push(Reflection {
-                real: value.to_vec(),
+                real: Zeroizing::new(value.to_vec()),
                 placeholder: item.placeholder.clone(),
             });
         }
@@ -155,6 +140,13 @@ pub fn scrub_reflection(value: &[u8], reflections: &[Reflection]) -> Option<Vec<
         }
     }
     out
+}
+
+/// `Basic` credentials with `password`; the plain `user:password` is wiped once encoded.
+fn basic_header(user: &str, password: &[u8]) -> Vec<u8> {
+    let mut raw = Zeroizing::new(format!("{user}:").into_bytes());
+    raw.extend_from_slice(password);
+    format!("Basic {}", BASE64.encode(&*raw)).into_bytes()
 }
 
 fn replace_bytes(haystack: &[u8], needle: &[u8], with: &[u8]) -> Vec<u8> {

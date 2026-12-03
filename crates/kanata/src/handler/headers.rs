@@ -173,7 +173,7 @@ mod tests {
         );
         headers.insert("x-other", HeaderValue::from_static("real-secret"));
         let reflections = [eval::Reflection {
-            real: b"real-secret".to_vec(),
+            real: b"real-secret".to_vec().into(),
             placeholder: "ph-123".into(),
         }];
         scrub_reflected_headers(&mut headers, &reflections);

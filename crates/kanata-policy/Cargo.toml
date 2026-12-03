@@ -16,3 +16,4 @@ schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = { version = "1.0.154", features = ["preserve_order", "raw_value"] }
 toml = "1.2.3"
+zeroize = "1.9.2"

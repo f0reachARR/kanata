@@ -527,7 +527,7 @@ fn monitor_mode_lets_blocked_requests_through() {
 #[test]
 fn scrubs_reflected_values() {
     let reflections = vec![Reflection {
-        real: b"secret/value".to_vec(),
+        real: b"secret/value".to_vec().into(),
         placeholder: "ph-1".into(),
     }];
     assert_eq!(
