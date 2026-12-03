@@ -9,7 +9,32 @@ pub(super) fn check_rewrites(
     report: &mut Report,
     scope: &dyn Fn(Issue) -> Issue,
 ) {
-    // Only brokers answer with several fields; other sources have `value` alone.
+    check_slot_field_sources(effective, config, report, scope);
+    let rewrites = &effective.rewrites;
+    for (j, rw) in rewrites.iter().enumerate() {
+        check_assignment(rw, config, report, scope);
+        check_connection_rules(rw, effective, report, scope);
+        check_earlier_rewrites(rw, &rewrites[..j], report, scope);
+    }
+    check_shared_targets(effective, config, report, scope);
+    if effective.mode == ProfileMode::Monitor && !rewrites.is_empty() {
+        report.warn(scope(
+            Issue::new(
+                "rewrite-in-monitor",
+                "requests owned by rewrite rules are refused in monitor mode",
+            )
+            .resource(format!("profiles.{}", effective.profile)),
+        ));
+    }
+}
+
+/// Only brokers answer with several fields; other sources have `value` alone.
+fn check_slot_field_sources(
+    effective: &Effective,
+    config: &Config,
+    report: &mut Report,
+    scope: &dyn Fn(Issue) -> Issue,
+) {
     for slot in &effective.slots {
         if slot.fields.is_empty() {
             continue;
@@ -31,91 +56,122 @@ pub(super) fn check_rewrites(
             )));
         }
     }
-    let rewrites = &effective.rewrites;
-    for (j, rw) in rewrites.iter().enumerate() {
-        // One secret without conditions, from a broker: the broker binds logins to one target.
-        if !rw.assignment.is_empty() {
-            let single = rw.assignment.len() == 1 && rw.assignment[0].when.is_empty();
-            let grpc = rw.assignment.iter().all(|e| {
-                config
-                    .secrets
-                    .get(&e.secret)
-                    .and_then(|s| config.secret_sources.get(&s.source))
-                    .is_some_and(|src| src.kind == SourceType::Grpc)
-            });
-            if !single || !grpc {
-                report.error(scope(
-                    Issue::new(
-                        "rewrite-assignment",
-                        format!(
-                            "slot {} has rewrite rules: assign it one secret, without `when`, from a grpc source",
-                            rw.slot
-                        ),
-                    )
-                    .rule(&rw.id),
-                ));
-            }
-        }
-        // Passthrough and tunnel rules would relay owned requests without reading them.
-        for rule in &effective.rules {
-            if rule.action.is_connection_level()
-                && rule
-                    .hosts
-                    .iter()
-                    .any(|a| rw.hosts.iter().any(|b| hosts_overlap(a, b)))
-            {
-                report.error(scope(
-                    Issue::new(
-                        "connection-rule-overlap",
-                        format!(
-                            "{} rule {} overlaps rewrite rule {}",
-                            rule.action.as_str(),
-                            rule.id,
-                            rw.id
-                        ),
-                    )
-                    .rule(&rule.id)
-                    .related(&rw.id),
-                ));
-            }
-        }
-        for earlier in &rewrites[..j] {
-            if !rw.may_overlap(earlier) {
-                continue;
-            }
-            if rw.kind != earlier.kind {
-                // A sign rule would let an exchange's response through unrewritten.
-                report.error(scope(
-                    Issue::new(
-                        "rewrite-kind-overlap",
-                        format!(
-                            "{} rule {} and {} rule {} may own the same requests",
-                            earlier.kind.as_str(),
-                            earlier.id,
-                            rw.kind.as_str(),
-                            rw.id
-                        ),
-                    )
-                    .rule(&rw.id)
-                    .related(&earlier.id),
-                ));
-            } else if rw.covered_by(earlier) {
-                report.warn(scope(
-                    Issue::new(
-                        "rewrite-shadowed",
-                        format!(
-                            "rewrite rule {} never owns a request because of {}",
-                            rw.id, earlier.id
-                        ),
-                    )
-                    .rule(&rw.id)
-                    .related(&earlier.id),
-                ));
-            }
+}
+
+/// One secret without conditions, from a broker: the broker binds logins to one target.
+fn check_assignment(
+    rw: &CompiledRewrite,
+    config: &Config,
+    report: &mut Report,
+    scope: &dyn Fn(Issue) -> Issue,
+) {
+    if !rw.assignment.is_empty() {
+        let single = rw.assignment.len() == 1 && rw.assignment[0].when.is_empty();
+        let grpc = rw.assignment.iter().all(|e| {
+            config
+                .secrets
+                .get(&e.secret)
+                .and_then(|s| config.secret_sources.get(&s.source))
+                .is_some_and(|src| src.kind == SourceType::Grpc)
+        });
+        if !single || !grpc {
+            report.error(scope(
+                Issue::new(
+                    "rewrite-assignment",
+                    format!(
+                        "slot {} has rewrite rules: assign it one secret, without `when`, from a grpc source",
+                        rw.slot
+                    ),
+                )
+                .rule(&rw.id),
+            ));
         }
     }
-    // The broker stores values by (ref, client) and binds them to one slot's placeholders: the
-    // target of a slot with rewrite rules is that slot's alone.
+}
+
+/// Passthrough and tunnel rules would relay owned requests without reading them.
+fn check_connection_rules(
+    rw: &CompiledRewrite,
+    effective: &Effective,
+    report: &mut Report,
+    scope: &dyn Fn(Issue) -> Issue,
+) {
+    for rule in &effective.rules {
+        if rule.action.is_connection_level()
+            && rule
+                .hosts
+                .iter()
+                .any(|a| rw.hosts.iter().any(|b| hosts_overlap(a, b)))
+        {
+            report.error(scope(
+                Issue::new(
+                    "connection-rule-overlap",
+                    format!(
+                        "{} rule {} overlaps rewrite rule {}",
+                        rule.action.as_str(),
+                        rule.id,
+                        rw.id
+                    ),
+                )
+                .rule(&rule.id)
+                .related(&rw.id),
+            ));
+        }
+    }
+}
+
+/// Rewrite rules of another kind that may own the same requests, or that hide this one.
+fn check_earlier_rewrites(
+    rw: &CompiledRewrite,
+    earlier_rules: &[CompiledRewrite],
+    report: &mut Report,
+    scope: &dyn Fn(Issue) -> Issue,
+) {
+    for earlier in earlier_rules {
+        if !rw.may_overlap(earlier) {
+            continue;
+        }
+        if rw.kind != earlier.kind {
+            // A sign rule would let an exchange's response through unrewritten.
+            report.error(scope(
+                Issue::new(
+                    "rewrite-kind-overlap",
+                    format!(
+                        "{} rule {} and {} rule {} may own the same requests",
+                        earlier.kind.as_str(),
+                        earlier.id,
+                        rw.kind.as_str(),
+                        rw.id
+                    ),
+                )
+                .rule(&rw.id)
+                .related(&earlier.id),
+            ));
+        } else if rw.covered_by(earlier) {
+            report.warn(scope(
+                Issue::new(
+                    "rewrite-shadowed",
+                    format!(
+                        "rewrite rule {} never owns a request because of {}",
+                        rw.id, earlier.id
+                    ),
+                )
+                .rule(&rw.id)
+                .related(&earlier.id),
+            ));
+        }
+    }
+}
+
+/// The broker stores values by (ref, client) and binds them to one slot's placeholders: the
+/// target of a slot with rewrite rules is that slot's alone.
+fn check_shared_targets(
+    effective: &Effective,
+    config: &Config,
+    report: &mut Report,
+    scope: &dyn Fn(Issue) -> Issue,
+) {
+    let rewrites = &effective.rewrites;
     let target = |entry: &AssignmentEntry| {
         config
             .secrets
@@ -150,14 +206,5 @@ pub(super) fn check_rewrites(
                 ));
             }
         }
-    }
-    if effective.mode == ProfileMode::Monitor && !rewrites.is_empty() {
-        report.warn(scope(
-            Issue::new(
-                "rewrite-in-monitor",
-                "requests owned by rewrite rules are refused in monitor mode",
-            )
-            .resource(format!("profiles.{}", effective.profile)),
-        ));
     }
 }
