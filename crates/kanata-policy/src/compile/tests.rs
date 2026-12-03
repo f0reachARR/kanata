@@ -1,0 +1,745 @@
+use super::validate::connect_url_ok;
+use super::*;
+
+fn settings() -> Settings {
+    Settings {
+        dns_mode: DnsMode::FakeIp,
+        interception: true,
+        env_refs: vec!["KANATA_".into()],
+        file_refs: vec!["/etc/kanata/".into()],
+    }
+}
+
+fn compile_toml(text: &str) -> (Option<Snapshot>, Report) {
+    compile(&Config::from_toml(text).unwrap(), &settings())
+}
+
+fn ok(text: &str) -> (Snapshot, Report) {
+    let (snapshot, report) = compile_toml(text);
+    assert!(report.is_ok(), "{:#?}", report.errors);
+    (snapshot.unwrap(), report)
+}
+
+fn codes(issues: &[Issue]) -> Vec<&'static str> {
+    issues.iter().map(|i| i.code).collect()
+}
+
+const BASE: &str = r#"
+api_version = "v1"
+[secret_sources.env]
+type = "env"
+[secrets.anthropic-a]
+source = "env"
+ref = "KANATA_ANTHROPIC"
+[rulesets.anthropic.slots.api_key]
+placeholder = "sk-ant-api03-{id}"
+[[rulesets.anthropic.inject]]
+slot = "api_key"
+hosts = ["api.anthropic.com"]
+header = "x-api-key"
+[[rulesets.anthropic.inject]]
+slot = "api_key"
+hosts = ["api.anthropic.com"]
+header = "authorization"
+[rulesets.guard]
+[[rulesets.guard.rules]]
+name = "github-no-delete"
+hosts = ["api.github.com"]
+methods = ["DELETE"]
+action = "deny"
+[[rulesets.guard.rules]]
+hosts = ["api.github.com"]
+action = "allow"
+[profiles.team-a]
+rulesets = ["guard", "anthropic"]
+secrets = { "anthropic.api_key" = "anthropic-a" }
+[profiles.bare]
+rulesets = ["guard", "anthropic"]
+[[clients]]
+name = "ws-12"
+source = "10.250.0.4/30"
+profile = "team-a"
+[[clients]]
+name = "lab"
+source = "10.250.0.0/16"
+profile = "bare"
+"#;
+
+#[test]
+fn builds_effective_rules_with_derived_rules() {
+    let (snap, report) = ok(BASE);
+    let ws = &snap.client("ws-12").unwrap().effective;
+    let ids: Vec<&str> = ws.rules.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "guard/rules/github-no-delete",
+            "guard/rules/1",
+            "anthropic/inject/0/allow"
+        ]
+    );
+    // The two inject rules have the same destination, so one derived rule is made for both.
+    assert_eq!(
+        ws.rules[2].derived_from,
+        ["anthropic/inject/0", "anthropic/inject/1"]
+    );
+    assert_eq!(ws.rules[2].ports, [443]);
+    assert_eq!(ws.injects.len(), 2);
+    assert_eq!(ws.slots[0].key, "anthropic.api_key");
+    // Without an assignment the inject rules and the derived rule disappear.
+    let lab = &snap.client("lab").unwrap().effective;
+    assert_eq!(lab.rules.len(), 2);
+    assert!(lab.injects.is_empty());
+    assert!(codes(&report.warnings).contains(&"unassigned-slot"));
+}
+
+#[test]
+fn finds_clients_by_longest_prefix() {
+    let (snap, _) = ok(BASE);
+    let name = |ip: &str| {
+        snap.client_for(ip.parse().unwrap(), 0)
+            .name()
+            .map(str::to_string)
+    };
+    assert_eq!(name("10.250.0.5").as_deref(), Some("ws-12"));
+    assert_eq!(name("10.250.0.9").as_deref(), Some("lab"));
+    assert_eq!(name("::ffff:10.250.0.5").as_deref(), Some("ws-12"));
+    assert_eq!(name("192.0.2.1"), None);
+}
+
+#[test]
+fn expired_clients_stay_and_block() {
+    let text = BASE.replace(
+        "profile = \"team-a\"",
+        "profile = \"team-a\"\nexpires_at = \"2020-01-01T00:00:00Z\"",
+    );
+    let (snap, _) = ok(&text);
+    assert!(matches!(
+        snap.client_for("10.250.0.5".parse().unwrap(), 1_700_000_000),
+        ClientMatch::Expired(_)
+    ));
+}
+
+#[test]
+fn unknown_sources_have_no_client() {
+    let config = Config::from_toml(BASE).unwrap();
+    let (snap, report) = compile(&config, &settings());
+    assert!(report.is_ok());
+    let snap = snap.unwrap();
+    assert!(matches!(
+        snap.client_for("192.0.2.1".parse().unwrap(), 0),
+        ClientMatch::Unknown
+    ));
+}
+
+#[test]
+fn slots_with_fields() {
+    let text = r#"
+api_version = "v1"
+[secret_sources.b]
+type = "grpc"
+endpoint = "unix:/run/broker.sock"
+[secrets.s]
+source = "b"
+ref = "s"
+[rulesets.a.slots.session]
+fields = { access_token = "at-{id}", refresh_token = "rt-{id}" }
+[[rulesets.a.inject]]
+slot = "session"
+field = "access_token"
+hosts = ["api.example.com"]
+header = "authorization"
+[profiles.p]
+rulesets = ["a"]
+secrets = { "a.session" = "s" }
+[[clients]]
+name = "c"
+source = "10.0.0.1"
+profile = "p"
+"#;
+    let (snap, _) = ok(text);
+    let e = &snap.client("c").unwrap().effective;
+    assert_eq!(e.injects[0].field, "access_token");
+    assert_eq!(
+        e.slots[0].formats(),
+        [("access_token", "at-{id}"), ("refresh_token", "rt-{id}")]
+    );
+    // A slot with fields needs `field` on its inject rules, and an existing one.
+    for (from, to, code) in [
+        ("field = \"access_token\"\n", "", "missing-field"),
+        (
+            "field = \"access_token\"",
+            "field = \"other\"",
+            "unknown-reference",
+        ),
+        // Either a placeholder or fields.
+        (
+            "[rulesets.a.slots.session]\n",
+            "[rulesets.a.slots.session]\nplaceholder = \"x-{id}\"\n",
+            "invalid-slot",
+        ),
+        // `value` is reserved for slots without fields.
+        (
+            "refresh_token = \"rt-{id}\"",
+            "value = \"rt-{id}\"",
+            "invalid-slot",
+        ),
+        ("rt-{id}", "rt", "invalid-placeholder"),
+        // Only brokers answer with fields.
+        (
+            "type = \"grpc\"\nendpoint = \"unix:/run/broker.sock\"",
+            "type = \"aws-ssm\"",
+            "slot-fields-source",
+        ),
+    ] {
+        let (snap, report) = compile_toml(&text.replacen(from, to, 1));
+        assert!(snap.is_none(), "{code}");
+        assert!(
+            codes(&report.errors).contains(&code),
+            "{code}: {:?}",
+            report.errors
+        );
+    }
+    // A field on a slot without fields.
+    let plain = text.replace(
+        "fields = { access_token = \"at-{id}\", refresh_token = \"rt-{id}\" }",
+        "placeholder = \"p-{id}\"",
+    );
+    let (snap, report) = compile_toml(&plain);
+    assert!(snap.is_none());
+    assert!(codes(&report.errors).contains(&"unknown-reference"));
+}
+
+const REWRITE: &str = r#"
+api_version = "v1"
+[secret_sources.b]
+type = "grpc"
+endpoint = "unix:/run/broker.sock"
+[secret_sources.env]
+type = "env"
+[secrets.s]
+source = "b"
+ref = "claude"
+[secrets.e]
+source = "env"
+ref = "KANATA_X"
+[rulesets.claude.slots.session]
+fields = { access_token = "at-{id}", refresh_token = "rt-{id}" }
+[[rulesets.claude.rewrite]]
+name = "token"
+kind = "exchange"
+slot = "session"
+hosts = ["idp.example"]
+paths = ["/oauth/token"]
+[[rulesets.claude.inject]]
+slot = "session"
+field = "access_token"
+hosts = ["api.example"]
+header = "authorization"
+[profiles.p]
+rulesets = ["claude"]
+secrets = { "claude.session" = "s" }
+[[clients]]
+name = "c"
+source = "10.0.0.1"
+profile = "p"
+"#;
+
+#[test]
+fn compiles_rewrite_rules() {
+    let (snap, report) = ok(REWRITE);
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let e = &snap.client("c").unwrap().effective;
+    assert_eq!(e.rewrites[0].id, "claude/rewrite/token");
+    // A derived allow for port 443 and every method.
+    let derived = e
+        .rules
+        .iter()
+        .find(|r| r.id == "claude/rewrite/token/allow")
+        .unwrap();
+    assert_eq!(derived.ports, [443]);
+    assert!(derived.methods.is_empty());
+    // Without an assignment the rule stays (it refuses) but allows nothing.
+    let (snap, _) = ok(&REWRITE.replace("secrets = { \"claude.session\" = \"s\" }", ""));
+    let e = &snap.client("c").unwrap().effective;
+    assert!(e.rewrites[0].assignment.is_empty());
+    assert!(!e.rules.iter().any(|r| r.id.starts_with("claude/rewrite/")));
+    assert!(e.slots.is_empty());
+    // A rewrite rule alone makes its slot active.
+    let alone = REWRITE.replace(
+        "[[rulesets.claude.inject]]\nslot = \"session\"\nfield = \"access_token\"\nhosts = [\"api.example\"]\nheader = \"authorization\"\n",
+        "",
+    );
+    let (snap, _) = ok(&alone);
+    assert_eq!(
+        snap.client("c").unwrap().effective.slots[0].key,
+        "claude.session"
+    );
+}
+
+#[test]
+fn checks_rewrite_rules() {
+    let fails = |text: &str, code: &str| {
+        let (snap, report) = compile_toml(text);
+        assert!(snap.is_none(), "{code}");
+        assert!(
+            codes(&report.errors).contains(&code),
+            "{code}: {:?}",
+            report.errors
+        );
+    };
+    // The secret must be one, without conditions, from a broker.
+    fails(
+        &REWRITE.replace("\"claude.session\" = \"s\"", "\"claude.session\" = \"e\""),
+        "rewrite-assignment",
+    );
+    fails(
+        &REWRITE
+            .replace(
+                "\"claude.session\" = \"s\"",
+                "\"claude.session\" = [{ when = { a = \"1\" }, secret = \"s\" }]",
+            )
+            .replace(
+                "header = \"authorization\"",
+                "header = \"authorization\"\nkeys = { a = [\"query.a\"] }",
+            ),
+        "rewrite-assignment",
+    );
+    fails(
+        &REWRITE.replace(
+            "slot = \"session\"\nhosts = [\"idp",
+            "slot = \"nope\"\nhosts = [\"idp",
+        ),
+        "unknown-reference",
+    );
+    // A sign rule that may own an exchange's requests.
+    let sign = |paths: &str| {
+        REWRITE.replace(
+            "[[rulesets.claude.inject]]",
+            &format!(
+                "[[rulesets.claude.rewrite]]\nname = \"ctx\"\nkind = \"sign\"\nslot = \"session\"\nhosts = [\"idp.example\"]\n{paths}\n[[rulesets.claude.inject]]"
+            ),
+        )
+    };
+    fails(&sign(""), "rewrite-kind-overlap");
+    let (snap, _) = compile_toml(&sign("paths = [\"/api/**\"]"));
+    assert!(snap.is_some());
+    // A passthrough rule on the host would relay owned requests unread.
+    fails(
+        &REWRITE.replace(
+            "[[rulesets.claude.inject]]",
+            "[[rulesets.claude.rules]]\nhosts = [\"idp.example\"]\naction = \"passthrough\"\n[[rulesets.claude.inject]]",
+        ),
+        "connection-rule-overlap",
+    );
+    // Another slot with the same broker target.
+    fails(
+        &REWRITE.replace(
+            "[profiles.p]",
+            "[rulesets.other.slots.k]\nplaceholder = \"o-{id}\"\n[[rulesets.other.inject]]\nslot = \"k\"\nhosts = [\"o.example\"]\nheader = \"x-k\"\n[profiles.p]",
+        )
+        .replace("rulesets = [\"claude\"]", "rulesets = [\"claude\", \"other\"]")
+        .replace(
+            "secrets = { \"claude.session\" = \"s\" }",
+            "secrets = { \"claude.session\" = \"s\", \"other.k\" = \"s\" }",
+        ),
+        "rewrite-shared-target",
+    );
+    // Warnings: a shadowed rewrite rule, rewrite rules in monitor mode.
+    let (_, report) = ok(&REWRITE.replace(
+        "[[rulesets.claude.inject]]",
+        "[[rulesets.claude.rewrite]]\nname = \"again\"\nkind = \"exchange\"\nslot = \"session\"\nhosts = [\"idp.example\"]\npaths = [\"/oauth/token\"]\n[[rulesets.claude.inject]]",
+    ));
+    assert!(codes(&report.warnings).contains(&"rewrite-shadowed"));
+    let (_, report) = ok(&REWRITE.replace(
+        "rulesets = [\"claude\"]",
+        "rulesets = [\"claude\"]\nmode = \"monitor\"",
+    ));
+    assert!(codes(&report.warnings).contains(&"rewrite-in-monitor"));
+}
+
+#[test]
+fn reports_reference_errors() {
+    let (snap, report) = compile_toml(
+        r#"
+api_version = "v1"
+[rulesets.a.slots.s]
+placeholder = "no-id"
+[[rulesets.a.inject]]
+slot = "missing"
+hosts = ["x.com"]
+header = "Host"
+[profiles.p]
+rulesets = ["a", "nope"]
+secrets = { "a.s" = "ghost" }
+[[clients]]
+name = "c1"
+source = "10.0.0.0/24"
+profile = "p"
+[[clients]]
+name = "c2"
+source = "10.0.0.1/24"
+profile = "p"
+"#,
+    );
+    assert!(snap.is_none());
+    let codes = codes(&report.errors);
+    for code in [
+        "invalid-placeholder",
+        "unknown-reference",
+        "forbidden-header",
+        "duplicate-source",
+    ] {
+        assert!(codes.contains(&code), "{code} missing in {codes:?}");
+    }
+}
+
+#[test]
+fn passthrough_overlap_is_an_error() {
+    let (_, report) = compile_toml(
+        r#"
+api_version = "v1"
+[rulesets.a]
+[[rulesets.a.rules]]
+hosts = ["*.docker.io"]
+action = "passthrough"
+[rulesets.b]
+[[rulesets.b.rules]]
+hosts = ["registry-1.docker.io"]
+paths = ["/v2/**"]
+action = "allow"
+[profiles.p]
+rulesets = ["a", "b"]
+"#,
+    );
+    assert_eq!(codes(&report.errors), ["connection-rule-overlap"]);
+    assert_eq!(report.errors[0].profiles, ["p"]);
+}
+
+#[test]
+fn warns_about_shadowed_and_widening_rules() {
+    let (_, report) = ok(r#"
+api_version = "v1"
+[secret_sources.env]
+type = "env"
+[secrets.k]
+source = "env"
+ref = "KANATA_K"
+[rulesets.narrow]
+[[rulesets.narrow.rules]]
+hosts = ["api.example.com"]
+methods = ["GET"]
+action = "allow"
+[[rulesets.narrow.rules]]
+hosts = ["api.example.com"]
+methods = ["GET"]
+paths = ["/a"]
+action = "deny"
+[rulesets.key.slots.k]
+placeholder = "k-{id}"
+[[rulesets.key.inject]]
+slot = "k"
+hosts = ["api.example.com"]
+header = "authorization"
+[profiles.p]
+rulesets = ["narrow", "key"]
+secrets = { "key.k" = "k" }
+"#);
+    let codes = codes(&report.warnings);
+    assert!(codes.contains(&"rule-shadowed"), "{codes:?}");
+    assert!(codes.contains(&"derived-rule-widens"), "{codes:?}");
+    let widens = report
+        .warnings
+        .iter()
+        .find(|w| w.code == "derived-rule-widens")
+        .unwrap();
+    assert_eq!(widens.related_rule.as_deref(), Some("narrow/rules/0"));
+}
+
+/// An empty assignment list is no assignment: a client's `[]` removes the profile's.
+#[test]
+fn empty_assignments_assign_nothing() {
+    let text = r#"
+api_version = "v1"
+[secret_sources.env]
+type = "env"
+[secrets.k]
+source = "env"
+ref = "KANATA_K"
+[rulesets.key.slots.k]
+placeholder = "k-{id}"
+[[rulesets.key.inject]]
+slot = "k"
+hosts = ["api.example.com"]
+header = "authorization"
+[profiles.p]
+rulesets = ["key"]
+secrets = { "key.k" = "k" }
+[profiles.empty]
+rulesets = ["key"]
+secrets = { "key.k" = [] }
+[[clients]]
+name = "c"
+source = "10.0.0.1"
+profile = "p"
+secrets = { "key.k" = [] }
+"#;
+    let (snapshot, report) = ok(text);
+    assert!(codes(&report.warnings).contains(&"unassigned-slot"));
+    let c = &snapshot.client("c").unwrap().effective;
+    assert!(c.slots.is_empty());
+    assert!(c.rules.iter().all(|r| !r.is_derived()));
+}
+
+/// A derived rule behind an earlier allow still injects; behind a deny it never does.
+#[test]
+fn warns_about_derived_rules_only_when_injection_is_lost() {
+    let config = |action: &str| {
+        format!(
+            r#"
+api_version = "v1"
+[secret_sources.env]
+type = "env"
+[secrets.k]
+source = "env"
+ref = "KANATA_K"
+[rulesets.first]
+[[rulesets.first.rules]]
+hosts = ["api.example.com"]
+action = "{action}"
+[rulesets.key.slots.k]
+placeholder = "k-{{id}}"
+[[rulesets.key.inject]]
+slot = "k"
+hosts = ["api.example.com"]
+header = "authorization"
+[profiles.p]
+rulesets = ["first", "key"]
+secrets = {{ "key.k" = "k" }}
+"#
+        )
+    };
+    let (_, report) = ok(&config("allow"));
+    assert!(!codes(&report.warnings).contains(&"derived-rule-shadowed"));
+    let (_, report) = ok(&config("deny"));
+    assert!(codes(&report.warnings).contains(&"derived-rule-shadowed"));
+}
+
+#[test]
+fn checks_keys_and_when() {
+    let (_, report) = compile_toml(
+        r#"
+api_version = "v1"
+[secret_sources.env]
+type = "env"
+[secrets.k12]
+source = "env"
+ref = "KANATA_12"
+[rulesets.kintone.slots.token]
+placeholder = "kintone-{id}"
+[[rulesets.kintone.inject]]
+slot = "token"
+hosts = ["*.cybozu.com"]
+header = "x-cybozu-api-token"
+keys = { app = ["query.app", "body_json.app"] }
+[[rulesets.kintone.inject]]
+slot = "token"
+hosts = ["*.kintone.com"]
+header = "x-cybozu-api-token"
+keys = { tenant = ["host"] }
+[profiles.p]
+rulesets = ["kintone"]
+[profiles.p.secrets]
+"kintone.token" = [{ when = { region = "x" }, secret = "k12" }]
+"#,
+    );
+    let codes = codes(&report.errors);
+    assert!(codes.contains(&"inconsistent-keys"), "{codes:?}");
+    assert!(codes.contains(&"unknown-key"), "{codes:?}");
+}
+
+#[test]
+fn env_and_file_refs_are_limited() {
+    let (_, report) = compile_toml(
+        r#"
+api_version = "v1"
+[secret_sources.env]
+type = "env"
+[secret_sources.file]
+type = "file"
+[secrets.a]
+source = "env"
+ref = "HOME"
+[secrets.b]
+source = "file"
+ref = "/etc/shadow"
+"#,
+    );
+    assert_eq!(
+        codes(&report.errors),
+        ["ref-not-allowed", "ref-not-allowed"]
+    );
+}
+
+#[test]
+fn connect_tokens_are_limited() {
+    let (_, report) = compile_toml(
+        r#"
+api_version = "v1"
+[secret_sources.a]
+type = "1password-connect"
+url = "http://attacker.example"
+token_env = "AWS_SECRET_ACCESS_KEY"
+[secret_sources.b]
+type = "1password-connect"
+url = "https://connect.example"
+token_file = "/root/.ssh/id_ed25519"
+[secret_sources.ok]
+type = "1password-connect"
+url = "http://localhost:8080"
+token_env = "KANATA_OP_TOKEN"
+"#,
+    );
+    assert_eq!(
+        codes(&report.errors),
+        ["ref-not-allowed", "invalid-endpoint", "ref-not-allowed"]
+    );
+    assert!(
+        report
+            .errors
+            .iter()
+            .all(|e| e.resource.as_deref() != Some("secret_sources.ok"))
+    );
+    assert!(connect_url_ok("http://127.0.0.1:8080/"));
+    assert!(connect_url_ok("http://[::1]:8080"));
+    assert!(!connect_url_ok("http://localhost@evil.example"));
+    assert!(!connect_url_ok("ftp://localhost"));
+}
+
+#[test]
+fn file_refs_are_whole_directories() {
+    let prefixes = vec!["/etc/kanata".to_string(), "/run/secrets/".to_string()];
+    assert!(file_allowed(&prefixes, "/etc/kanata/key"));
+    assert!(file_allowed(&prefixes, "/run/secrets/a/b"));
+    assert!(!file_allowed(&prefixes, "/etc/kanata-other/key"));
+    assert!(!file_allowed(&prefixes, "/etc/kanata/../shadow"));
+    assert!(!file_allowed(&prefixes, "etc/kanata/key"));
+}
+
+#[test]
+fn numeric_rule_names_are_refused() {
+    let (_, report) = compile_toml(
+        r#"
+api_version = "v1"
+[rulesets.a]
+[[rulesets.a.rules]]
+hosts = ["x.com"]
+action = "allow"
+[[rulesets.a.rules]]
+name = "0"
+hosts = ["y.com"]
+action = "deny"
+"#,
+    );
+    assert_eq!(codes(&report.errors), ["invalid-name"]);
+    assert_eq!(report.errors[0].rule.as_deref(), Some("a/rules/0"));
+}
+
+#[test]
+fn tunnel_needs_fake_ip() {
+    let config = Config::from_toml(
+        r#"
+api_version = "v1"
+[rulesets.ssh]
+[[rulesets.ssh.rules]]
+hosts = ["github.com"]
+ports = [22]
+action = "tunnel"
+"#,
+    )
+    .unwrap();
+    let (_, report) = compile(&config, &Settings::default());
+    assert_eq!(
+        codes(&report.errors),
+        ["tunnel-needs-fake-ip", "tunnel-needs-interception"]
+    );
+    let (_, report) = compile(&config, &settings());
+    assert!(report.is_ok());
+}
+
+#[test]
+fn diff_and_affected_clients() {
+    let (old, _) = ok(BASE);
+    let text = BASE.replace(
+        "[[clients]]\nname = \"ws-12\"\nsource = \"10.250.0.4/30\"\nprofile = \"team-a\"\n",
+        "",
+    );
+    let (new, _) = ok(&text);
+    assert_eq!(affected_clients(&old, &new), ["ws-12"]);
+    assert_eq!(purged_clients(&old.config, &new.config), ["ws-12"]);
+    let mut report = Report::default();
+    diff_warnings(&old.config, &new.config, &mut report);
+    assert_eq!(codes(&report.warnings), ["nested-client-delete"]);
+}
+
+#[test]
+fn clients_with_several_sources() {
+    let one = "source = \"10.250.0.4/30\"";
+    assert!(BASE.contains(one));
+    let (old, _) = ok(BASE);
+    // Adding the IPv6 address of the same machine keeps the client's placeholders.
+    let (both, _) = ok(&BASE.replace(one, "source = [\"10.250.0.4/30\", \"fd00::4\"]"));
+    let c = both.client_for("fd00::4".parse().unwrap(), 0);
+    assert_eq!(c.name(), Some("ws-12"));
+    assert!(purged_clients(&old.config, &both.config).is_empty());
+    // Removing one of them drops them.
+    let (v6, _) = ok(&BASE.replace(one, "source = \"fd00::4\""));
+    assert_eq!(purged_clients(&both.config, &v6.config), ["ws-12"]);
+    // Every range of every client is checked for duplicates.
+    let (snap, report) = compile_toml(&format!(
+        "{BASE}\n[[clients]]\nname = \"other\"\nsource = [\"10.9.0.0/24\", \"10.250.0.4/30\"]\nprofile = \"team-a\"\n"
+    ));
+    assert!(snap.is_none());
+    assert!(codes(&report.errors).contains(&"duplicate-source"));
+}
+
+#[test]
+fn removing_a_nested_range_from_a_kept_client_warns() {
+    let text = |a: &str| {
+        format!(
+            "api_version = \"v1\"\n[profiles.p]\nrulesets = []\n\
+             [[clients]]\nname = \"a\"\nsource = {a}\nprofile = \"p\"\n\
+             [[clients]]\nname = \"b\"\nsource = \"10.0.0.0/16\"\nprofile = \"p\"\n"
+        )
+    };
+    let (old, _) = ok(&text("[\"10.0.1.4\", \"10.9.0.4\"]"));
+    let (new, _) = ok(&text("\"10.9.0.4\""));
+    let mut report = Report::default();
+    diff_warnings(&old.config, &new.config, &mut report);
+    assert_eq!(codes(&report.warnings), ["nested-client-delete"]);
+    assert!(report.warnings[0].message.contains("fall to client \"b\""));
+    // Ranges kept, or covered by the client's own wider range, do not warn.
+    let (wide, _) = ok(&text("[\"10.0.1.0/24\", \"10.0.1.4\", \"10.9.0.4\"]"));
+    let (narrowed, _) = ok(&text("[\"10.0.1.0/24\", \"10.9.0.4\"]"));
+    let mut report = Report::default();
+    diff_warnings(&wide.config, &narrowed.config, &mut report);
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    // A range moved as it is to another client (a rename) does not warn.
+    let renamed = |name: &str| {
+        format!(
+            "api_version = \"v1\"\n[profiles.p]\nrulesets = []\n\
+             [[clients]]\nname = \"{name}\"\nsource = \"10.9.0.4\"\nprofile = \"p\"\n"
+        )
+    };
+    let (old, _) = ok(&renamed("a"));
+    let (new, _) = ok(&renamed("c"));
+    let mut report = Report::default();
+    diff_warnings(&old.config, &new.config, &mut report);
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    // Addresses in no other client are refused: nothing falls anywhere.
+    let (old, _) = ok(&text("[\"10.9.0.4\", \"10.8.0.4\"]"));
+    let (new, _) = ok(&text("\"10.9.0.4\""));
+    let mut report = Report::default();
+    diff_warnings(&old.config, &new.config, &mut report);
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+}

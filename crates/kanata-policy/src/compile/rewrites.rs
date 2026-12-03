@@ -1,0 +1,163 @@
+//! Checks of rewrite rules against the effective rules they are part of.
+
+use super::*;
+
+/// Checks of rewrite rules on one client's (or profile's) effective rules.
+pub(super) fn check_rewrites(
+    effective: &Effective,
+    config: &Config,
+    report: &mut Report,
+    scope: &dyn Fn(Issue) -> Issue,
+) {
+    // Only brokers answer with several fields; other sources have `value` alone.
+    for slot in &effective.slots {
+        if slot.fields.is_empty() {
+            continue;
+        }
+        let not_grpc = slot.assignment.iter().any(|e| {
+            config
+                .secrets
+                .get(&e.secret)
+                .and_then(|s| config.secret_sources.get(&s.source))
+                .is_some_and(|src| src.kind != SourceType::Grpc)
+        });
+        if not_grpc {
+            report.error(scope(Issue::new(
+                "slot-fields-source",
+                format!(
+                    "slot {} has fields: assign it secrets from grpc sources only",
+                    slot.key
+                ),
+            )));
+        }
+    }
+    let rewrites = &effective.rewrites;
+    for (j, rw) in rewrites.iter().enumerate() {
+        // One secret without conditions, from a broker: the broker binds logins to one target.
+        if !rw.assignment.is_empty() {
+            let single = rw.assignment.len() == 1 && rw.assignment[0].when.is_empty();
+            let grpc = rw.assignment.iter().all(|e| {
+                config
+                    .secrets
+                    .get(&e.secret)
+                    .and_then(|s| config.secret_sources.get(&s.source))
+                    .is_some_and(|src| src.kind == SourceType::Grpc)
+            });
+            if !single || !grpc {
+                report.error(scope(
+                    Issue::new(
+                        "rewrite-assignment",
+                        format!(
+                            "slot {} has rewrite rules: assign it one secret, without `when`, from a grpc source",
+                            rw.slot
+                        ),
+                    )
+                    .rule(&rw.id),
+                ));
+            }
+        }
+        // Passthrough and tunnel rules would relay owned requests without reading them.
+        for rule in &effective.rules {
+            if rule.action.is_connection_level()
+                && rule
+                    .hosts
+                    .iter()
+                    .any(|a| rw.hosts.iter().any(|b| hosts_overlap(a, b)))
+            {
+                report.error(scope(
+                    Issue::new(
+                        "connection-rule-overlap",
+                        format!(
+                            "{} rule {} overlaps rewrite rule {}",
+                            rule.action.as_str(),
+                            rule.id,
+                            rw.id
+                        ),
+                    )
+                    .rule(&rule.id)
+                    .related(&rw.id),
+                ));
+            }
+        }
+        for earlier in &rewrites[..j] {
+            if !rw.may_overlap(earlier) {
+                continue;
+            }
+            if rw.kind != earlier.kind {
+                // A sign rule would let an exchange's response through unrewritten.
+                report.error(scope(
+                    Issue::new(
+                        "rewrite-kind-overlap",
+                        format!(
+                            "{} rule {} and {} rule {} may own the same requests",
+                            earlier.kind.as_str(),
+                            earlier.id,
+                            rw.kind.as_str(),
+                            rw.id
+                        ),
+                    )
+                    .rule(&rw.id)
+                    .related(&earlier.id),
+                ));
+            } else if rw.covered_by(earlier) {
+                report.warn(scope(
+                    Issue::new(
+                        "rewrite-shadowed",
+                        format!(
+                            "rewrite rule {} never owns a request because of {}",
+                            rw.id, earlier.id
+                        ),
+                    )
+                    .rule(&rw.id)
+                    .related(&earlier.id),
+                ));
+            }
+        }
+    }
+    // The broker stores values by (ref, client) and binds them to one slot's placeholders: the
+    // target of a slot with rewrite rules is that slot's alone.
+    let target = |entry: &AssignmentEntry| {
+        config
+            .secrets
+            .get(&entry.secret)
+            .map(|s| (s.source.clone(), s.reference.clone()))
+    };
+    let mut owners: BTreeMap<(String, String), &str> = BTreeMap::new();
+    for rw in rewrites {
+        for entry in &rw.assignment {
+            if let Some(t) = target(entry) {
+                owners.entry(t).or_insert(rw.slot.as_str());
+            }
+        }
+    }
+    let mut reported = BTreeSet::new();
+    for slot in &effective.slots {
+        for entry in &slot.assignment {
+            if let Some(t) = target(entry)
+                && let Some(owner) = owners.get(&t)
+                && *owner != slot.key
+                && reported.insert((slot.key.clone(), *owner))
+            {
+                report.error(scope(
+                    Issue::new(
+                        "rewrite-shared-target",
+                        format!(
+                            "slot {} uses the same secret source and ref as slot {}, which has rewrite rules",
+                            slot.key, owner
+                        ),
+                    )
+                    .resource(format!("profiles.{}", effective.profile)),
+                ));
+            }
+        }
+    }
+    if effective.mode == ProfileMode::Monitor && !rewrites.is_empty() {
+        report.warn(scope(
+            Issue::new(
+                "rewrite-in-monitor",
+                "requests owned by rewrite rules are refused in monitor mode",
+            )
+            .resource(format!("profiles.{}", effective.profile)),
+        ));
+    }
+}
