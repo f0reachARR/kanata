@@ -95,18 +95,7 @@ impl Provider for FileProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn request(reference: &str) -> ResolveRequest {
-        ResolveRequest {
-            secret: "s".into(),
-            reference: reference.into(),
-            client: "c".into(),
-            profile: "p".into(),
-            ruleset: "r".into(),
-            slot: "x".into(),
-            ..Default::default()
-        }
-    }
+    use crate::testing::request;
 
     #[tokio::test]
     async fn symbolic_links_cannot_leave_the_allowed_directories() {

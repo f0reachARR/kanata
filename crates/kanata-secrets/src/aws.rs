@@ -176,9 +176,9 @@ mod fake_ssm {
     use aws_sdk_ssm::config::Credentials;
     use bytes::Bytes;
     use http_body_util::{BodyExt as _, Full};
-    use hyper_util::rt::TokioIo;
 
     use super::*;
+    use crate::testing::{request, serve_http};
 
     /// Answers SSM GetParameter like the real service (awsJson1.1).
     async fn serve(
@@ -218,31 +218,9 @@ mod fake_ssm {
             .unwrap())
     }
 
-    fn request(reference: &str) -> ResolveRequest {
-        ResolveRequest {
-            secret: "s".into(),
-            reference: reference.into(),
-            client: "c".into(),
-            profile: "p".into(),
-            ruleset: "r".into(),
-            slot: "x".into(),
-            ..Default::default()
-        }
-    }
-
     #[tokio::test]
     async fn gets_parameters() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            loop {
-                let (stream, _) = listener.accept().await.unwrap();
-                tokio::spawn(
-                    hyper::server::conn::http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), hyper::service::service_fn(serve)),
-                );
-            }
-        });
+        let addr = serve_http(serve).await;
         let config = aws_config::defaults(BehaviorVersion::latest())
             .region(Region::new("ap-northeast-1"))
             .endpoint_url(format!("http://{addr}"))

@@ -11,6 +11,8 @@ mod cache;
 mod configure;
 pub mod grpc;
 pub mod onepassword;
+#[cfg(test)]
+mod testing;
 
 use std::collections::BTreeMap;
 use std::fmt;
