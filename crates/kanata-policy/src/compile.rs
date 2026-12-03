@@ -298,14 +298,7 @@ pub struct ActiveSlot {
 impl ActiveSlot {
     /// The placeholder formats by field (the empty field for a slot without fields).
     pub fn formats(&self) -> Vec<(&str, &str)> {
-        match &self.placeholder {
-            Some(format) => vec![("", format.as_str())],
-            None => self
-                .fields
-                .iter()
-                .map(|(f, p)| (f.as_str(), p.as_str()))
-                .collect(),
-        }
+        crate::config::slot_formats(self.placeholder.as_deref(), &self.fields)
     }
 }
 

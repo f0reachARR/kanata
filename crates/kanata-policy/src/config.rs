@@ -275,14 +275,22 @@ impl Slot {
     /// The placeholder formats by field: one with the empty field name for a slot without
     /// fields.
     pub fn formats(&self) -> Vec<(&str, &str)> {
-        match &self.placeholder {
-            Some(format) => vec![("", format.as_str())],
-            None => self
-                .fields
-                .iter()
-                .map(|(f, p)| (f.as_str(), p.as_str()))
-                .collect(),
-        }
+        slot_formats(self.placeholder.as_deref(), &self.fields)
+    }
+}
+
+/// The placeholder formats by field of a slot with either one `placeholder` or `fields`: the
+/// placeholder under the empty field name, or every field.
+pub(crate) fn slot_formats<'s>(
+    placeholder: Option<&'s str>,
+    fields: &'s BTreeMap<String, String>,
+) -> Vec<(&'s str, &'s str)> {
+    match placeholder {
+        Some(format) => vec![("", format)],
+        None => fields
+            .iter()
+            .map(|(f, p)| (f.as_str(), p.as_str()))
+            .collect(),
     }
 }
 
