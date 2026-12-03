@@ -18,7 +18,8 @@ use crate::body::{self, ReadBody};
 use crate::log::{Audit, Injected, RequestRecord};
 use crate::proxy::ConnCtx;
 use crate::rewrite;
-use crate::state::{ConnKind, now_unix};
+use crate::state::conns::ConnKind;
+use crate::state::now_unix;
 use crate::upstream::{Body, UpstreamError};
 
 use crate::rewrite::{BROKER_DROPPED, HOP_BY_HOP};

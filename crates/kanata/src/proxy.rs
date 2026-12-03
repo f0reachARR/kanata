@@ -25,7 +25,8 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::log::ConnectionRecord;
 use crate::settings::Interception;
-use crate::state::{App, ConnKind, now_unix};
+use crate::state::conns::ConnKind;
+use crate::state::{App, now_unix};
 use crate::upstream::Pool;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
