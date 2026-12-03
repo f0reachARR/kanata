@@ -386,9 +386,10 @@ impl Snapshot {
         }
     }
 
-    /// Finds the client for a source address: the longest matching range.
+    /// Finds the client for a source address (an IPv4-mapped IPv6 address as IPv4): the longest
+    /// matching range.
     pub fn client_for(&self, ip: IpAddr, now_unix: i64) -> ClientMatch<'_> {
-        let ip = canonical_ip(ip);
+        let ip = ip.to_canonical();
         let best = self
             .clients
             .iter()
@@ -426,14 +427,6 @@ impl Snapshot {
     /// The effective rules by client name.
     pub fn effective_for(&self, name: &str) -> Option<&Arc<Effective>> {
         self.client(name).map(|c| &c.effective)
-    }
-}
-
-/// IPv4-mapped IPv6 addresses are treated as IPv4.
-pub fn canonical_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
-        v4 => v4,
     }
 }
 

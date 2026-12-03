@@ -239,7 +239,7 @@ fn connect_url_ok(url: &str) -> bool {
     host.eq_ignore_ascii_case("localhost")
         || host
             .parse::<IpAddr>()
-            .is_ok_and(|ip| canonical_ip(ip).is_loopback())
+            .is_ok_and(|ip| ip.to_canonical().is_loopback())
 }
 
 /// Whether a file path is inside one of the allowed directories: an absolute path, compared by

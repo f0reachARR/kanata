@@ -18,7 +18,6 @@ use hickory_proto::op::{Message, MessageType, ResponseCode};
 use hickory_proto::rr::rdata::{A, AAAA};
 use hickory_proto::rr::{RData, Record, RecordType};
 use ipnet::IpNet;
-use kanata_policy::compile::canonical_ip;
 use kanata_policy::config::Action;
 use kanata_policy::{DnsMode, Effective};
 use kanata_store::Store;
@@ -431,7 +430,7 @@ pub async fn answer(
     if request.metadata.message_type != MessageType::Query {
         return None;
     }
-    let source = canonical_ip(source);
+    let source = source.to_canonical();
     if !app.config_ok() {
         app.metrics.dns("store-unavailable");
         let mut response = Message::response(request.metadata.id, request.metadata.op_code);

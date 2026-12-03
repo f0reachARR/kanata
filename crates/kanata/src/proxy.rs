@@ -12,7 +12,6 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use bytes::Bytes;
-use kanata_policy::compile::canonical_ip;
 use kanata_policy::eval::{BlockReason, Blocked, Connection};
 use kanata_policy::host::normalize_host;
 use kanata_policy::{ClientMatch, Effective};
@@ -134,7 +133,7 @@ fn destination(app: &App, stream: &TcpStream, kind: ListenerKind) -> Result<Dest
         (ListenerKind::Https, false) => 443,
     };
     Ok(Destination {
-        ip: canonical_ip(dst.ip()),
+        ip: dst.ip().to_canonical(),
         port,
         intercepted,
     })
@@ -207,7 +206,7 @@ async fn handle(
     kind: ListenerKind,
 ) -> Result<()> {
     let _ = stream.set_nodelay(true);
-    let source = canonical_ip(peer.ip());
+    let source = peer.ip().to_canonical();
     let dst = destination(&app, &stream, kind)?;
     let port = dst.port;
     let Admission {
