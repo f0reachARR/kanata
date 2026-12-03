@@ -15,8 +15,7 @@ use hyper::client::conn::{http1, http2};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use ipnet::IpNet;
 use rustls::ClientConfig;
-use rustls::pki_types::pem::PemObject as _;
-use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
@@ -261,13 +260,7 @@ impl Upstream {
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         for path in &settings.upstream.ca {
-            for cert in CertificateDer::pem_file_iter(path)
-                .map_err(|e| anyhow::anyhow!("read {}: {e}", path.display()))?
-            {
-                roots
-                    .add(cert.map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?)
-                    .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
-            }
+            crate::pem::add_roots(&mut roots, path)?;
         }
         if let Some(proxy) = &settings.upstream.proxy
             && !proxy.starts_with("http://")

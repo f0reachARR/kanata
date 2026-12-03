@@ -41,8 +41,7 @@ impl AdminClient {
 
     /// A client for `https://host:port` that trusts `ca` and presents `cert` and `key`.
     pub fn tls(url: &str, ca: &Path, cert: &Path, key: &Path) -> Result<Self> {
-        use rustls::pki_types::pem::PemObject as _;
-        use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+        use rustls::pki_types::ServerName;
         let addr = url
             .strip_prefix("https://")
             .context("the admin URL must be https://host:port")?
@@ -53,16 +52,9 @@ impl AdminClient {
             None => bail!("the admin URL needs a port"),
         };
         let mut roots = rustls::RootCertStore::empty();
-        for c in
-            CertificateDer::pem_file_iter(ca).with_context(|| format!("read {}", ca.display()))?
-        {
-            roots.add(c?)?;
-        }
-        let chain = CertificateDer::pem_file_iter(cert)
-            .with_context(|| format!("read {}", cert.display()))?
-            .collect::<Result<Vec<_>, _>>()?;
-        let key =
-            PrivateKeyDer::from_pem_file(key).with_context(|| format!("read {}", key.display()))?;
+        crate::pem::add_roots(&mut roots, ca)?;
+        let chain = crate::pem::certs(cert)?;
+        let key = crate::pem::key(key)?;
         let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
             rustls::crypto::ring::default_provider(),
         ))

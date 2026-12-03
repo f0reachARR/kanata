@@ -133,25 +133,16 @@ impl axum::serve::Listener for TlsListener {
 /// The server TLS configuration of the admin API: client certificates signed by `client_ca`
 /// are required.
 fn admin_tls(settings: &crate::settings::Admin) -> anyhow::Result<rustls::ServerConfig> {
-    use rustls::pki_types::pem::PemObject as _;
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     let read = |p: &Option<std::path::PathBuf>| p.clone().expect("checked by settings");
     let (cert, key, ca) = (
         read(&settings.tls_cert),
         read(&settings.tls_key),
         read(&settings.client_ca),
     );
-    let chain = CertificateDer::pem_file_iter(&cert)
-        .and_then(|i| i.collect::<Result<Vec<_>, _>>())
-        .map_err(|e| anyhow::anyhow!("{}: {e}", cert.display()))?;
-    let key = PrivateKeyDer::from_pem_file(&key)
-        .map_err(|e| anyhow::anyhow!("{}: {e}", key.display()))?;
+    let chain = crate::pem::certs(&cert)?;
+    let key = crate::pem::key(&key)?;
     let mut roots = rustls::RootCertStore::empty();
-    for c in
-        CertificateDer::pem_file_iter(&ca).map_err(|e| anyhow::anyhow!("{}: {e}", ca.display()))?
-    {
-        roots.add(c.map_err(|e| anyhow::anyhow!("{}: {e}", ca.display()))?)?;
-    }
+    crate::pem::add_roots(&mut roots, &ca)?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
         Arc::new(roots),
