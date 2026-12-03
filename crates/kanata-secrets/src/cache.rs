@@ -355,12 +355,15 @@ impl Secrets {
             .lock()
             .expect("lock")
             .retain(|(c, _), _| c != client);
-        // Locks nobody holds or waits for (the map has the only reference).
+        // Locks nobody holds (holders keep the mutex) or waits for (waiters keep the entry):
+        // removing a held one would let a second exchange of the target start.
         self.inner
             .exchanges
             .lock()
             .expect("lock")
-            .retain(|(_, _, c), lock| c != client || Arc::strong_count(lock) > 1);
+            .retain(|(_, _, c), lock| {
+                c != client || Arc::strong_count(lock) > 1 || Arc::strong_count(&lock.mutex) > 1
+            });
         self.inner
             .last_refresh
             .lock()
@@ -1374,6 +1377,17 @@ mod tests {
         // Not when the broker was not called.
         drop(s.lock_exchange("src", "k", "c", wait).await.unwrap());
         assert!(s.get("src", &req("k")).await.unwrap().from_cache);
+        // Dropping the client's state keeps a held lock.
+        let held = s.lock_exchange("src", "k", "c", wait).await.unwrap();
+        s.drop_client("c");
+        assert!(matches!(
+            s.lock_exchange("src", "k", "c", Duration::from_millis(10))
+                .await,
+            Err(FetchError::Busy)
+        ));
+        drop(held);
+        s.drop_client("c");
+        drop(s.lock_exchange("src", "k", "c", wait).await.unwrap());
     }
 
     /// A drop of another key does not keep a fetch in flight from being stored.

@@ -11,8 +11,8 @@ Differences from this design in the implementation:
   decoded; `accept-encoding: identity` is sent, so only servers that ignore it are affected.
 - Request records carry the rewrite rule's id in `rule`.
 - Unusual spellings of an owned path are refused (`rewrite-required`) before the broker: a path
-  with `%2F` that a rule owns in either reading (rules of different kinds could otherwise own
-  different readings of one request), and a path a rule owns only when read loosely (encoded
+  with `%2F` whose readings are owned differently (by different rules, or in one reading only;
+  rules of different kinds could otherwise own different readings of one request), and a path a rule owns only when read loosely (encoded
   white space, `?` or `#`, trailing dots; `path::loose_reading`), which would otherwise not be
   owned and could be sent as it is. Correct clients do not send them.
 - An exchange is admitted by the rewrite limits once, before the request step, and keeps its

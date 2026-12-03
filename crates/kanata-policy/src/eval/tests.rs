@@ -913,6 +913,11 @@ fn rewrite_rules_own_their_paths_whatever_the_spelling() {
             "{path}"
         );
     }
+    // A path with `%2F` that one rule owns in both readings is owned.
+    assert_eq!(
+        plan_rewrite(&e, &Req::https("sign.example", "/a%2Fb")),
+        Ok(Some("claude/rewrite/sign".to_string()))
+    );
     // Encoded paths elsewhere on the host are left to the traffic rules.
     assert_eq!(
         plan_rewrite(&e, &Req::https("idp.example", "/oauth/authorize%20")),

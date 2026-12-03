@@ -299,8 +299,9 @@ header = "authorization"
 A rewrite rule **owns** every request to its hosts and paths, whatever the method or port. An
 owned request is rewritten by the broker or refused (`rewrite-required`); it is never sent as the
 client sent it, and inject rules do not apply to it. Unusual spellings of an owned path are
-refused rather than owned or let through: an encoded `/` (`%2F`), and spellings that some servers
-read as the path (encoded white space, `?` or `#`, trailing dots).
+refused rather than owned or let through: a path with an encoded `/` (`%2F`) that is owned in one
+reading and not the other (or by different rules), and spellings that some servers read as the
+path (encoded white space, `?` or `#`, trailing dots).
 It is refused over plain HTTP, on a port other than 443, in `monitor` mode, without an
 assignment, with `TRACE`, as an upgrade (exchange), and with a body over `limits.body_scan`, still
 streaming or, for an exchange, compressed. An exchange's upstream response is read whole (up to

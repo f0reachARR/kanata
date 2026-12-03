@@ -483,8 +483,6 @@ impl Effective {
         }
     }
 
-    /// The rewrite rule that owns a request: the first whose hosts and paths match, on any
-    /// reading of the path.
     /// Whether a placeholder is one of a slot in effect, with its current shape (a slot that
     /// changed from `placeholder` to `fields`, or lost a field, leaves former ones behind).
     pub fn is_current(&self, placeholder: &Placeholder) -> bool {
@@ -493,23 +491,31 @@ impl Effective {
         })
     }
 
-    /// The rewrite rule that owns a request, the first in order. A path that a rule owns in
-    /// one reading only through an unusual spelling is refused (`Err` with that rule): an
-    /// encoded `/` in an owned path (rules of different kinds could own different readings),
-    /// or a path the rule owns only when read loosely ([`path::loose_reading`]: `%20`, `%3F`, a
-    /// trailing dot, ...). Correct clients do not send such paths.
+    /// The rewrite rule that owns a request, the first in order whose hosts and paths match. A
+    /// path owned only through an unusual spelling is refused (`Err` with a rule that would own
+    /// it): readings of a path with `%2F` owned differently (by different rules, or in one
+    /// reading only), or a path a rule owns only when read loosely ([`path::loose_reading`]:
+    /// `%20`, `%3F`, a trailing dot, ...). Correct clients do not send such paths to an owned
+    /// endpoint.
     pub fn owner(
         &self,
         host: &str,
         readings: &[Vec<String>],
         path_and_query: &str,
     ) -> Result<Option<&CompiledRewrite>, &CompiledRewrite> {
-        if let Some(rw) = self.rewrites.iter().find(|rw| rw.owns(host, readings)) {
-            return if readings.len() > 1 {
-                Err(rw)
-            } else {
-                Ok(Some(rw))
-            };
+        let owners: Vec<Option<&CompiledRewrite>> = readings
+            .iter()
+            .map(|r| {
+                self.rewrites
+                    .iter()
+                    .find(|rw| rw.owns(host, std::slice::from_ref(r)))
+            })
+            .collect();
+        if let Some(rw) = owners.iter().flatten().next() {
+            let same = owners
+                .iter()
+                .all(|o| o.is_some_and(|o| std::ptr::eq(o, *rw)));
+            return if same { Ok(Some(rw)) } else { Err(rw) };
         }
         let loose = [path::loose_reading(path_and_query)];
         match self.rewrites.iter().find(|rw| rw.owns(host, &loose)) {
