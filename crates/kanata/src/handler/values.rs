@@ -3,12 +3,19 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use kanata_policy::eval::{BlockReason, Placeholder, Plan, PlanItem};
+use http::Response;
+use kanata_policy::eval::{self, BlockReason, Blocked, Parts, Placeholder, Plan, PlanItem};
 use kanata_policy::{Config, Effective};
 use kanata_secrets::{HttpAnswer, Outcome, ResolveRequest, Value};
 
+use crate::body::ReadBody;
 use crate::log::{Audit, Injected, RequestRecord};
 use crate::proxy::ConnCtx;
+use crate::upstream::Body;
+
+use super::owned::SignedRequest;
+use super::respond::{answered, refuse};
+use super::{Planned, Written};
 
 /// Why a request is not sent after fetching its values.
 pub(super) enum Stop {
@@ -165,6 +172,98 @@ pub(super) fn field_refs<'v>(
         });
     }
     Ok(refs)
+}
+
+/// Fetches the plan's real values and writes them into the request. The values are dropped
+/// once written; only what is needed to scrub them from the response is kept.
+// Ends early with a ready-made response, like the handlers of the admin API.
+#[allow(clippy::result_large_err)]
+pub(super) async fn write_values(
+    ctx: &ConnCtx,
+    p: &mut Planned,
+    signed: Option<SignedRequest>,
+    mut record: RequestRecord,
+    head_only: bool,
+    started: Instant,
+) -> Result<(RequestRecord, Written), Response<Body>> {
+    let values = match fetch_values(
+        ctx,
+        &p.snapshot.config,
+        &p.effective,
+        &p.client,
+        &p.plan,
+        &p.placeholders,
+        &mut record,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(Stop::Refuse(reason, error)) => {
+            record.error = Some(error);
+            return Err(refuse(ctx, record, Blocked::new(reason), None, started));
+        }
+        Err(Stop::Answer(answer)) => {
+            return Err(answered(ctx, record, &answer, head_only, started));
+        }
+    };
+    let mut headers = std::mem::take(&mut p.headers);
+    let mut path_and_query = std::mem::take(&mut p.path_and_query);
+    let mut body_bytes: Option<Vec<u8>> = match (&p.read, p.plan.touches_body()) {
+        (Some(ReadBody::Complete(b, _)), true) => Some(b.to_vec()),
+        _ => None,
+    };
+    let signing = signed.is_some();
+    if let Some((pq, h, b)) = signed {
+        path_and_query = pq;
+        headers = h;
+        body_bytes = Some(b);
+    }
+    let refs = match field_refs(&values, &p.plan.items) {
+        Ok(r) => r,
+        Err(error) => {
+            record.error = Some(error);
+            return Err(refuse(
+                ctx,
+                record,
+                Blocked::new(BlockReason::SecretUnavailable),
+                None,
+                started,
+            ));
+        }
+    };
+    let reflections = match eval::apply(
+        &p.effective,
+        &p.plan,
+        Parts {
+            headers: &mut headers,
+            path_and_query: &mut path_and_query,
+            body: body_bytes.as_mut(),
+        },
+        &refs,
+    ) {
+        Ok(r) => r,
+        Err(eval::ApplyError::InvalidValue(secret)) => {
+            record.error = Some(format!("the value of {secret} cannot be sent"));
+            return Err(refuse(
+                ctx,
+                record,
+                Blocked::new(BlockReason::SecretUnavailable),
+                None,
+                started,
+            ));
+        }
+    };
+    drop(values);
+    Ok((
+        record,
+        Written {
+            headers,
+            path_and_query,
+            body: body_bytes,
+            reflections,
+            signing,
+        },
+    ))
 }
 
 #[cfg(test)]
