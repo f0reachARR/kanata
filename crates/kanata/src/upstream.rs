@@ -373,6 +373,22 @@ pub enum Sender {
     H2(http2::SendRequest<Body>),
 }
 
+impl Sender {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::H1(s) => s.is_closed(),
+            Self::H2(s) => s.is_closed(),
+        }
+    }
+
+    fn is_ready(&self) -> bool {
+        match self {
+            Self::H1(s) => s.is_ready(),
+            Self::H2(s) => s.is_ready(),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct PoolKey {
     host: String,
@@ -391,17 +407,8 @@ pub struct Pool {
 impl Pool {
     fn take(&self, key: &PoolKey) -> Option<Sender> {
         let mut idle = self.idle.lock().expect("lock");
-        idle.retain(|(_, s)| match s {
-            Sender::H1(s) => !s.is_closed(),
-            Sender::H2(s) => !s.is_closed(),
-        });
-        let index = idle.iter().position(|(k, s)| {
-            k == key
-                && match s {
-                    Sender::H1(s) => s.is_ready(),
-                    Sender::H2(s) => s.is_ready(),
-                }
-        })?;
+        idle.retain(|(_, s)| !s.is_closed());
+        let index = idle.iter().position(|(k, s)| k == key && s.is_ready())?;
         match &idle[index].1 {
             Sender::H2(s) => Some(Sender::H2(s.clone())),
             Sender::H1(_) => Some(idle.swap_remove(index).1),
