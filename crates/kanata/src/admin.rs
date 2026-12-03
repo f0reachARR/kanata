@@ -20,8 +20,8 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use kanata_policy::compile::{canonical_ip, diff_warnings};
-use kanata_policy::eval::{Body as BodyView, Connection, Head, Placeholder};
+use kanata_policy::compile::diff_warnings;
+use kanata_policy::eval::{BlockReason, Body as BodyView, Connection, Head, Placeholder};
 use kanata_policy::{ClientMatch, Config, compile};
 use kanata_store::PlaceholderKey;
 use serde::Deserialize;
@@ -128,8 +128,16 @@ pub fn routes() -> Router<Arc<App>> {
         .merge(crate::health::routes())
 }
 
+/// What a handler answers: `Err` holds a ready-made error response, so that `?` returns it.
+type Answer = Result<Response, Response>;
+
 fn error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({ "error": message.into() }))).into_response()
+}
+
+/// The store (or another part the request needs) cannot be used now.
+fn unavailable(e: impl ToString) -> Response {
+    error(StatusCode::SERVICE_UNAVAILABLE, e.to_string())
 }
 
 fn with_etag(mut response: Response, generation: u64) -> Response {

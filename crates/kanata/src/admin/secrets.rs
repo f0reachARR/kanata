@@ -77,20 +77,19 @@ pub(super) async fn refresh_secret(
     State(app): State<Arc<App>>,
     ConnectInfo(peer): ConnectInfo<Peer>,
     UrlPath(name): UrlPath<String>,
-) -> Response {
+) -> Answer {
     if !app.snapshot().config.secrets.contains_key(&name) {
-        return error(StatusCode::NOT_FOUND, format!("no secret named {name:?}"));
+        return Err(error(
+            StatusCode::NOT_FOUND,
+            format!("no secret named {name:?}"),
+        ));
     }
     // Through the store, so that every proxy sharing it drops the value.
-    match app
+    let seq = app
         .store
         .post(kanata_store::Event::RefreshSecret(name.clone()))
         .await
-    {
-        Ok(seq) => {
-            tracing::info!(actor = %peer.actor(), secret = %name, "refresh requested");
-            Json(json!({ "refreshed": name, "sequence": seq })).into_response()
-        }
-        Err(e) => error(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
-    }
+        .map_err(unavailable)?;
+    tracing::info!(actor = %peer.actor(), secret = %name, "refresh requested");
+    Ok(Json(json!({ "refreshed": name, "sequence": seq })).into_response())
 }
