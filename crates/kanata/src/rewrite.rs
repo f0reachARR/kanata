@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use http::{HeaderName, HeaderValue, Request};
 use http_body_util::BodyExt as _;
+use kanata_policy::Effective;
 use kanata_policy::eval::{BlockReason, Placeholder};
 use kanata_secrets::{
     ExchangeGuard, FetchError, HttpAnswer, HttpRequestMessage, RewriteCall, RewriteKind,
@@ -48,7 +49,7 @@ pub struct Failure {
 }
 
 impl Failure {
-    fn failed(error: impl Into<String>) -> Self {
+    pub fn failed(error: impl Into<String>) -> Self {
         Self {
             reason: BlockReason::RewriteFailed,
             status: 502,
@@ -95,11 +96,16 @@ pub struct Owned {
 }
 
 impl Owned {
-    /// The client's placeholders of a slot, by field (`value` for a slot without fields).
-    pub fn placeholders_of(slot: &str, placeholders: &[Placeholder]) -> BTreeMap<String, String> {
+    /// The client's placeholders of a slot in its current shape, by field (`value` for a slot
+    /// without fields).
+    pub fn placeholders_of(
+        effective: &Effective,
+        slot: &str,
+        placeholders: &[Placeholder],
+    ) -> BTreeMap<String, String> {
         placeholders
             .iter()
-            .filter(|p| p.slot == slot)
+            .filter(|p| p.slot == slot && effective.is_current(p))
             .map(|p| {
                 let field = if p.field.is_empty() {
                     "value"
@@ -190,6 +196,12 @@ pub async fn sign(app: &App, owned: &Owned) -> Result<Signed, Failure> {
                     !HOP_BY_HOP.contains(&n.as_str()) && !BROKER_DROPPED.contains(&n.as_str())
                 })
                 .collect();
+            // `te: trailers` is end-to-end in practice (gRPC needs it): the client's goes on.
+            for (name, value) in &owned.headers {
+                if name == "te" && value.trim_ascii().eq_ignore_ascii_case(b"trailers") {
+                    headers.push((name.clone(), value.clone()));
+                }
+            }
             // An encoded body is the client's: it goes as it was, with its encoding.
             if let Some((_, encoding)) = owned.headers.iter().find(|(n, _)| n == "content-encoding")
             {
@@ -213,15 +225,27 @@ pub async fn sign(app: &App, owned: &Owned) -> Result<Signed, Failure> {
     }
 }
 
-/// Runs an exchange in its own task and waits for it. The lock guard goes with the task.
+/// Runs an exchange in its own task and waits for it. The lock guard goes with the task. When
+/// the caller went away before the end (the client disconnected), `abandoned` gets the result
+/// in the task, so that it is still recorded.
 pub async fn exchange(
     app: Arc<App>,
     owned: Owned,
     guard: ExchangeGuard,
+    abandoned: impl FnOnce(Result<HttpAnswer, Failure>) + Send + 'static,
 ) -> Result<HttpAnswer, Failure> {
-    let task = app.rewrites.spawn(run_exchange(app.clone(), owned, guard));
-    task.await
-        .unwrap_or_else(|e| Err(Failure::failed(format!("the exchange failed: {e}"))))
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.rewrites.spawn({
+        let app = app.clone();
+        async move {
+            let result = run_exchange(app, owned, guard).await;
+            if let Err(result) = tx.send(result) {
+                abandoned(result);
+            }
+        }
+    });
+    rx.await
+        .unwrap_or_else(|_| Err(Failure::failed("the exchange task failed")))
 }
 
 async fn run_exchange(
@@ -229,10 +253,13 @@ async fn run_exchange(
     owned: Owned,
     mut guard: ExchangeGuard,
 ) -> Result<HttpAnswer, Failure> {
-    guard.calling();
+    // Once for both steps: the response step, after the upstream may have rotated tokens, is
+    // never refused by the limits.
+    guard.admit().map_err(Failure::from_fetch)?;
     let answer = app
         .secrets
-        .rewrite(
+        .exchange_step(
+            &guard,
             &owned.source,
             owned.call(
                 Zeroizing::new(Vec::new()),
@@ -258,7 +285,8 @@ async fn run_exchange(
     .await?;
     let answer = app
         .secrets
-        .rewrite(
+        .exchange_step(
+            &guard,
             &owned.source,
             owned.call(state, RewriteMessage::Response(response)),
         )
@@ -337,8 +365,12 @@ async fn send_whole(
         }
         let encoded = response
             .headers()
-            .get(http::header::CONTENT_ENCODING)
-            .is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"));
+            .get_all(http::header::CONTENT_ENCODING)
+            .iter()
+            .flat_map(|v| v.as_bytes().split(|b| *b == b','))
+            .any(|v| {
+                !v.trim_ascii().is_empty() && !v.trim_ascii().eq_ignore_ascii_case(b"identity")
+            });
         if encoded {
             return Err(Failure::failed(
                 "the upstream answered with a compressed body",

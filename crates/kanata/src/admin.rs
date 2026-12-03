@@ -973,13 +973,17 @@ async fn list_placeholders(State(app): State<Arc<App>>, Query(q): Query<ClientQu
                     .find(|s| s.key == key.slot)
                     .and_then(|s| s.hints.clone())
             });
-            json!({
+            let mut item = json!({
                 "client": key.client,
                 "slot": key.slot,
-                "field": key.field,
                 "placeholder": value,
                 "hints": hints,
-            })
+            });
+            // Only for slots with fields, as `POST /v1/placeholders` takes it.
+            if !key.field.is_empty() {
+                item["field"] = key.field.into();
+            }
+            item
         })
         .collect();
     Json(json!({ "placeholders": items })).into_response()

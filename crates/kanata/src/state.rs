@@ -1002,7 +1002,8 @@ fn still_allowed(effective: &Effective, kind: &ConnKind) -> bool {
                 dns_name: None,
                 method,
                 path_and_query: path,
-                headers: &[],
+                // An upgrade: a rule that refuses upgrades (an exchange's) closes it.
+                headers: &[("upgrade".to_string(), b"websocket".to_vec())],
             })
             .is_ok(),
     }

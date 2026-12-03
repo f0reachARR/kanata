@@ -21,20 +21,7 @@ use crate::rewrite;
 use crate::state::{ConnKind, now_unix};
 use crate::upstream::{Body, UpstreamError};
 
-/// Hop-by-hop headers that are never forwarded.
-const HOP_BY_HOP: &[&str] = &[
-    "connection",
-    "keep-alive",
-    "proxy-connection",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "te",
-    "transfer-encoding",
-    "upgrade",
-];
-
-/// Headers dropped from a broker's answer: kanata frames the message itself.
-const BROKER_DROPPED: &[&str] = &["host", "content-encoding", "content-length", "trailer"];
+use crate::rewrite::{BROKER_DROPPED, HOP_BY_HOP};
 
 /// Response headers in which a reflected real value is turned back into the placeholder.
 const REFLECTING_HEADERS: &[&str] = &["location", "content-location", "link", "refresh"];
@@ -262,7 +249,7 @@ pub async fn handle(ctx: Arc<ConnCtx>, mut req: Request<Incoming>) -> Response<B
                 RewriteKind::Exchange => kanata_secrets::RewriteKind::Exchange,
                 RewriteKind::Sign => kanata_secrets::RewriteKind::Sign,
             },
-            placeholders: rewrite::Owned::placeholders_of(&rw.slot, &placeholders),
+            placeholders: rewrite::Owned::placeholders_of(&effective, &rw.slot, &placeholders),
             host: host.clone(),
             allow_private: verdict.allow_private(),
             method: method.clone(),
@@ -296,7 +283,24 @@ pub async fn handle(ctx: Arc<ConnCtx>, mut req: Request<Incoming>) -> Response<B
                         );
                     }
                 };
-                return match rewrite::exchange(app.clone(), owned, guard).await {
+                // Recorded by the task when the client went away before the end.
+                let abandoned = {
+                    let ctx = ctx.clone();
+                    let mut record = record.clone();
+                    move |result: Result<HttpAnswer, rewrite::Failure>| {
+                        record.error = Some("the client went away".into());
+                        match result {
+                            Ok(answer) => {
+                                rewritten(&ctx, record, &answer, head_only, started);
+                            }
+                            Err(mut failure) => {
+                                failure.error = format!("{} (the client went away)", failure.error);
+                                rewrite_failed(&ctx, record, failure, started);
+                            }
+                        }
+                    }
+                };
+                return match rewrite::exchange(app.clone(), owned, guard, abandoned).await {
                     Ok(answer) => rewritten(&ctx, record, &answer, head_only, started),
                     Err(failure) => rewrite_failed(&ctx, record, failure, started),
                 };
@@ -348,7 +352,9 @@ pub async fn handle(ctx: Arc<ConnCtx>, mut req: Request<Incoming>) -> Response<B
         (Some(ReadBody::Complete(b, _)), true) => Some(b.to_vec()),
         _ => None,
     };
-    // A sign rule's request as the broker wants it sent.
+    // A sign rule's request as the broker wants it sent; failures from here on are the
+    // rewrite's.
+    let signing = signed.is_some();
     if let Some((p, h, b)) = signed {
         path_and_query = p;
         headers = h;
@@ -456,6 +462,10 @@ pub async fn handle(ctx: Arc<ConnCtx>, mut req: Request<Incoming>) -> Response<B
     let upstream_body = body::notify_on_end(upstream_body, sent_tx);
     let upstream_req = match builder.body(upstream_body) {
         Ok(r) => r,
+        Err(error) if signing => {
+            let failure = rewrite::Failure::failed(format!("the broker's request: {error}"));
+            return rewrite_failed(&ctx, record, failure, started);
+        }
         Err(error) => {
             record.error = Some(error.to_string());
             return error_response(&ctx, record, 400, "invalid request", started);
@@ -484,6 +494,14 @@ pub async fn handle(ctx: Arc<ConnCtx>, mut req: Request<Incoming>) -> Response<B
     };
     let mut response = match response {
         Ok(r) => r,
+        Err(UpstreamError::Timeout) if signing => {
+            let failure = rewrite::Failure {
+                reason: BlockReason::RewriteFailed,
+                status: 504,
+                error: "the upstream did not answer in time".into(),
+            };
+            return rewrite_failed(&ctx, record, failure, started);
+        }
         Err(UpstreamError::Timeout) => {
             record.error = Some("the upstream did not answer in time".into());
             return error_response(&ctx, record, 504, "upstream timed out", started);
@@ -497,6 +515,10 @@ pub async fn handle(ctx: Arc<ConnCtx>, mut req: Request<Incoming>) -> Response<B
                 None,
                 started,
             );
+        }
+        Err(error) if signing => {
+            let failure = rewrite::Failure::failed(format!("upstream: {error}"));
+            return rewrite_failed(&ctx, record, failure, started);
         }
         Err(error) => {
             record.error = Some(error.to_string());
@@ -647,18 +669,11 @@ async fn fetch_values(
                     ruleset: inject.ruleset.clone(),
                     slot: slot.to_string(),
                     keys: item.keys.clone(),
-                    placeholders: placeholders
-                        .iter()
-                        .filter(|p| p.slot == item.slot)
-                        .map(|p| {
-                            let field = if p.field.is_empty() {
-                                "value"
-                            } else {
-                                &p.field
-                            };
-                            (field.to_string(), p.value.clone())
-                        })
-                        .collect(),
+                    placeholders: crate::rewrite::Owned::placeholders_of(
+                        effective,
+                        &item.slot,
+                        placeholders,
+                    ),
                 },
             )
         })
@@ -736,9 +751,10 @@ async fn fetch_values(
         }
         record.injected.push(injected);
     }
-    match (failure, answer) {
-        (Some((reason, error)), _) => Err(Stop::Refuse(reason, error)),
-        (None, Some(answer)) => Err(Stop::Answer(answer)),
+    // Nothing is sent either way; a broker's answer tells the client more than a refusal.
+    match (answer, failure) {
+        (Some(answer), _) => Err(Stop::Answer(answer)),
+        (None, Some((reason, error))) => Err(Stop::Refuse(reason, error)),
         (None, None) => Ok(values),
     }
 }

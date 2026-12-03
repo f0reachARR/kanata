@@ -255,6 +255,13 @@ impl pb::broker_server::Broker for Broker {
         let answer = match (call.rule.as_str(), call.message) {
             ("token", Some(pb::rewrite_request::Message::Request(r))) => {
                 assert_eq!(call.kind, pb::Kind::Exchange as i32);
+                // Slow enough for the client to go away meanwhile.
+                if form(&r.body)
+                    .get("code")
+                    .is_some_and(|c| c.starts_with("slow"))
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
                 self.exchange_request(&target, r)
             }
             ("token", Some(pb::rewrite_request::Message::Response(r))) => {
@@ -712,6 +719,60 @@ async fn owned_requests_are_never_sent_as_they_are() {
     assert_eq!(reply.status, 403);
     assert_eq!(reply.body["reason"], "rewrite-required");
     assert_eq!(token_hits("gzipped-1"), 0);
+    // Spellings an upstream may read as the endpoint are refused before the broker.
+    for (path, code) in [
+        ("/oauth%2Ftoken", "slash-1"),
+        ("/oauth/token%20", "space-1"),
+        ("/oauth/token.", "dot-1"),
+    ] {
+        let reply = env
+            .https(
+                "POST",
+                path,
+                &[FORM],
+                &format!("grant_type=authorization_code&code={code}"),
+            )
+            .await;
+        assert_eq!(reply.status, 403, "{path}: {:?}", reply.body);
+        assert_eq!(reply.body["reason"], "rewrite-required");
+        assert_eq!(token_hits(code), 0);
+    }
+}
+
+/// An exchange whose client went away still completes, so that rotated tokens reach the broker,
+/// and is recorded.
+#[tokio::test]
+async fn exchanges_outlive_their_clients() {
+    let env = start().await;
+    let gone = tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        env.https(
+            "POST",
+            "/oauth/token",
+            &[FORM],
+            "grant_type=authorization_code&code=slow-1",
+        ),
+    )
+    .await;
+    assert!(gone.is_err(), "the exchange answered too early");
+    let log = env.dir.path().join("requests.jsonl");
+    for _ in 0..50 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains("the client went away")
+        {
+            break;
+        }
+    }
+    let received = env.broker.received.lock().unwrap().clone();
+    assert!(
+        received.iter().any(|r| r.contains("code=slow-1")),
+        "{received:?}"
+    );
+    let log = std::fs::read_to_string(&log).unwrap();
+    assert!(log.contains("the client went away"), "{log}");
+    assert!(!log.contains("real-access") && !log.contains("real-refresh"));
 }
 
 /// A sign rule: the broker's request is sent and the response comes back as it is.

@@ -73,19 +73,21 @@ pub async fn handle(
                         .slots
                         .iter()
                         .flat_map(|slot| {
-                            list.iter().filter(|p| p.slot == slot.key).map(|p| {
-                                let mut item = serde_json::json!({
-                                    "slot": slot.key,
-                                    "ruleset": slot.ruleset,
-                                    "name": slot.slot,
-                                    "placeholder": p.value,
-                                    "hints": slot.hints,
-                                });
-                                if !p.field.is_empty() {
-                                    item["field"] = p.field.clone().into();
-                                }
-                                item
-                            })
+                            list.iter()
+                                .filter(|p| p.slot == slot.key && effective.is_current(p))
+                                .map(|p| {
+                                    let mut item = serde_json::json!({
+                                        "slot": slot.key,
+                                        "ruleset": slot.ruleset,
+                                        "name": slot.slot,
+                                        "placeholder": p.value,
+                                        "hints": slot.hints,
+                                    });
+                                    if !p.field.is_empty() {
+                                        item["field"] = p.field.clone().into();
+                                    }
+                                    item
+                                })
                         })
                         .collect();
                     body::json(200, &serde_json::json!({ "placeholders": items }))
