@@ -1,0 +1,362 @@
+//! Step 3: checking where placeholders go and planning which to replace with which secret.
+
+use super::*;
+
+/// A request as planning reads it, computed once.
+struct Scan<'r> {
+    head: &'r Head<'r>,
+    body: Body<'r>,
+    /// Normalized.
+    host: String,
+    readings: Vec<Vec<String>>,
+    /// Upper-case.
+    method: String,
+    query: Option<Vec<(String, String)>>,
+    /// The body has a `content-encoding`: its bytes cannot be read as they are.
+    encoded: bool,
+}
+
+impl<'r> Scan<'r> {
+    fn new(head: &'r Head<'r>, body: Body<'r>) -> Self {
+        Scan {
+            head,
+            body,
+            host: normalize_host(head.host),
+            readings: path::readings(head.path_and_query).unwrap_or_default(),
+            method: head.method.to_ascii_uppercase(),
+            query: path::query_pairs(head.path_and_query),
+            encoded: header(head.headers, "content-encoding").is_some(),
+        }
+    }
+
+    /// The body when its bytes can be read (complete and not encoded).
+    fn readable_body(&self) -> Option<&'r [u8]> {
+        match self.body {
+            Body::Complete(b) if !self.encoded => Some(b),
+            _ => None,
+        }
+    }
+}
+
+/// Destinations already planned; the first inject rule to claim one wins.
+#[derive(Default)]
+struct Claims<'c> {
+    /// (header index, placeholder).
+    headers: Vec<(usize, &'c str)>,
+    /// Headers set whatever the client sent.
+    set_headers: Vec<&'c str>,
+    /// (0 for the query, 1 for the body, parameter).
+    params: Vec<(u8, &'c str)>,
+}
+
+impl Effective {
+    /// Checks placeholders and plans the replacements.
+    pub fn plan(
+        &self,
+        head: &Head<'_>,
+        verdict: &Verdict<'_>,
+        body: Body<'_>,
+        placeholders: &[Placeholder],
+    ) -> Result<Plan, Blocked> {
+        let scan = Scan::new(head, body);
+        self.check_placeholders(&scan, verdict, placeholders)?;
+        // A body that cannot be inspected, from a client that holds placeholders.
+        let unscannable =
+            matches!(body, Body::TooLarge) || (scan.encoded && !matches!(body, Body::Empty));
+        if unscannable
+            && !placeholders.is_empty()
+            && let Some(rule) = verdict.rule
+            && rule.on_unscannable == OnUnscannable::Block
+        {
+            return Err(Blocked::by(BlockReason::UnscannableBody, &rule.id));
+        }
+
+        // An owned request goes to the broker as a whole; inject rules do not apply.
+        if let Some(rw) = verdict.rewrite {
+            return self.plan_rewrite(rw, &scan);
+        }
+        let mut plan = Plan::default();
+        // Monitor mode never injects.
+        if verdict.monitored.is_some() || self.mode == ProfileMode::Monitor {
+            return Ok(plan);
+        }
+        let mut claims = Claims::default();
+        for (inject_index, inject) in self.injects.iter().enumerate() {
+            // Injected only when every reading of the path fits the rule.
+            if scan.readings.is_empty()
+                || !scan.readings.iter().all(|path| {
+                    inject.matches(
+                        &scan.host,
+                        head.port,
+                        head.tls,
+                        &scan.method,
+                        path,
+                        scan.query.as_deref(),
+                    )
+                })
+            {
+                continue;
+            }
+            let Some(slot) = self.slots.iter().find(|s| s.key == inject.slot) else {
+                continue;
+            };
+            let placeholder = placeholders
+                .iter()
+                .find(|p| p.slot == inject.slot && p.field == inject.field)
+                .map(|p| p.value.as_str());
+            let targets = inject_targets(inject, placeholder, &scan, &mut claims);
+            if targets.is_empty() {
+                continue;
+            }
+            // Take the keys out and choose the secret.
+            let keys = take_keys(inject, &scan, &mut plan.key_notes);
+            let chosen = slot.assignment.iter().enumerate().find(|(_, entry)| {
+                entry.when.iter().all(|(k, pattern)| {
+                    keys.get(k)
+                        .is_some_and(|v| path::segment_matches(pattern, v))
+                })
+            });
+            let Some((entry_index, entry)) = chosen else {
+                plan.unassigned.push(inject.id.clone());
+                continue;
+            };
+            let logged_keys: BTreeMap<String, String> = entry
+                .when
+                .iter()
+                .filter(|(_, pattern)| !pattern.contains('*'))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            for target in targets {
+                plan.items.push(PlanItem {
+                    inject: inject.id.clone(),
+                    inject_index,
+                    slot: inject.slot.clone(),
+                    field: inject.field.clone(),
+                    secret: entry.secret.clone(),
+                    entry: entry_index,
+                    keys: keys.clone(),
+                    logged_keys: logged_keys.clone(),
+                    key_names: inject.keys.iter().map(|(k, _)| k.clone()).collect(),
+                    target,
+                    placeholder: placeholder.unwrap_or_default().to_string(),
+                });
+            }
+        }
+        Ok(plan)
+    }
+
+    /// Placeholders may only go to destinations of an inject rule of their slot.
+    /// Also look at decoded forms, so that encoding does not hide a placeholder: the URL
+    /// percent-decoded, JSON strings unescaped, form values decoded. Compressed bodies and
+    /// bodies over the limit cannot be looked at (see `on_unscannable`).
+    fn check_placeholders(
+        &self,
+        scan: &Scan<'_>,
+        verdict: &Verdict<'_>,
+        placeholders: &[Placeholder],
+    ) -> Result<(), Blocked> {
+        let head = scan.head;
+        let mut decoded_query: String = scan
+            .query
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|(k, v)| format!("{k}={v}&"))
+            .collect();
+        if let Some(p) = path::decode_component(
+            head.path_and_query
+                .split(['?', '#'])
+                .next()
+                .unwrap_or_default(),
+        ) {
+            decoded_query.push_str(&p);
+        }
+        let decoded_body: String = match scan.readable_body() {
+            Some(b) => decoded_strings(b, header(head.headers, "content-type")),
+            None => String::new(),
+        };
+        for ph in placeholders {
+            let needle = ph.value.as_bytes();
+            let in_headers = head.headers.iter().any(|(_, v)| {
+                contains_bytes(v, needle)
+                    || basic_credentials(v)
+                        .is_some_and(|(u, p)| u.contains(&ph.value) || p.contains(&ph.value))
+            });
+            let in_url =
+                head.path_and_query.contains(&ph.value) || decoded_query.contains(&ph.value);
+            let in_body = matches!(scan.body, Body::Complete(b) if contains_bytes(b, needle))
+                || decoded_body.contains(&ph.value);
+            if !(in_headers || in_url || in_body) {
+                continue;
+            }
+            // The owner's slot is bound to the requests it owns, every field of it.
+            let owned = verdict.rewrite.is_some_and(|rw| rw.slot == ph.slot) && self.is_current(ph);
+            let bound = owned
+                || self.injects.iter().any(|i| {
+                    i.slot == ph.slot
+                        && i.field == ph.field
+                        && crate::host::host_matches(&scan.host, &i.hosts)
+                });
+            if !bound {
+                let rule = self
+                    .injects
+                    .iter()
+                    .find(|i| i.slot == ph.slot)
+                    .map(|i| i.id.as_str());
+                return Err(Blocked {
+                    reason: BlockReason::PlaceholderToUnboundHost,
+                    rule: rule.map(str::to_string),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// The plan of a request owned by a rewrite rule: handed to the broker as a whole.
+    fn plan_rewrite(&self, rw: &CompiledRewrite, scan: &Scan<'_>) -> Result<Plan, Blocked> {
+        let refuse = || Err(Blocked::by(BlockReason::RewriteRequired, &rw.id));
+        match scan.body {
+            Body::TooLarge | Body::Skipped => return refuse(),
+            Body::Complete(_) if scan.encoded && rw.kind == RewriteKind::Exchange => {
+                return refuse();
+            }
+            _ => {}
+        }
+        let index = self
+            .rewrites
+            .iter()
+            .position(|r| std::ptr::eq(r, rw))
+            .expect("a rewrite rule of this effective");
+        Ok(Plan {
+            rewrite: Some(PlannedRewrite {
+                rewrite: rw.id.clone(),
+                rewrite_index: index,
+                slot: rw.slot.clone(),
+                secret: rw.assignment[0].secret.clone(),
+            }),
+            ..Default::default()
+        })
+    }
+}
+
+/// Where an inject rule writes its value in this request, claiming each destination: the header
+/// to set, or where its placeholder is. Empty when there is nowhere to write.
+fn inject_targets<'c>(
+    inject: &'c CompiledInject,
+    placeholder: Option<&'c str>,
+    scan: &Scan<'_>,
+    claims: &mut Claims<'c>,
+) -> Vec<Target> {
+    let mut targets: Vec<Target> = Vec::new();
+    match (inject.location, inject.mode) {
+        (InjectIn::Header, InjectMode::Set) => {
+            let name = inject.header.as_deref().unwrap_or_default();
+            if !claims.set_headers.contains(&name) {
+                claims.set_headers.push(name);
+                targets.push(Target::SetHeader {
+                    name: name.to_string(),
+                });
+            }
+        }
+        (InjectIn::Header, InjectMode::Replace) => {
+            let Some(ph) = placeholder else {
+                return targets;
+            };
+            let name = inject.header.as_deref().unwrap_or_default();
+            for (index, (n, value)) in scan.head.headers.iter().enumerate() {
+                if n != name || claims.headers.contains(&(index, ph)) {
+                    continue;
+                }
+                let found = match inject.format {
+                    InjectFormat::Replace => contains_bytes(value, ph.as_bytes()),
+                    InjectFormat::BasicPassword => {
+                        basic_credentials(value).is_some_and(|(_, p)| p == ph)
+                    }
+                };
+                if found {
+                    claims.headers.push((index, ph));
+                    targets.push(Target::Header { index });
+                }
+            }
+        }
+        (InjectIn::Query, _) => {
+            let Some(ph) = placeholder else {
+                return targets;
+            };
+            let param = inject.param.as_deref().unwrap_or_default();
+            let present = scan
+                .query
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(|(k, v)| k == param && v.contains(ph));
+            if present && !claims.params.contains(&(0, param)) {
+                claims.params.push((0, param));
+                targets.push(Target::Query {
+                    param: param.to_string(),
+                });
+            }
+        }
+        (InjectIn::Body, _) => {
+            let Some(ph) = placeholder else {
+                return targets;
+            };
+            let param = inject.param.as_deref().unwrap_or_default();
+            let Some(bytes) = scan.readable_body() else {
+                return targets;
+            };
+            if claims.params.contains(&(1, param)) {
+                return targets;
+            }
+            let content_type = header(scan.head.headers, "content-type");
+            if is_form_type(content_type) {
+                let text = std::str::from_utf8(bytes).unwrap_or_default();
+                let pairs = path::form_pairs(text).unwrap_or_default();
+                if pairs.iter().any(|(k, v)| k == param && v.contains(ph)) {
+                    claims.params.push((1, param));
+                    targets.push(Target::BodyForm {
+                        param: param.to_string(),
+                    });
+                }
+            } else if is_json_type(content_type)
+                && json_top_level(bytes, param)
+                    .is_ok_and(|v| v.as_str().is_some_and(|s| s.contains(ph)))
+            {
+                claims.params.push((1, param));
+                targets.push(Target::BodyJson {
+                    param: param.to_string(),
+                });
+            }
+        }
+    }
+    targets
+}
+
+/// The keys of an inject rule taken out of the request; the ones that could not be are noted.
+fn take_keys(
+    inject: &CompiledInject,
+    scan: &Scan<'_>,
+    notes: &mut Vec<KeyNote>,
+) -> BTreeMap<String, String> {
+    let mut keys = BTreeMap::new();
+    for (name, sources) in &inject.keys {
+        match extract_key(
+            sources,
+            scan.head,
+            &scan.host,
+            scan.query.as_deref(),
+            scan.body,
+            scan.encoded,
+        ) {
+            Ok(value) => {
+                keys.insert(name.clone(), value);
+            }
+            Err(reason) => notes.push(KeyNote {
+                inject: inject.id.clone(),
+                key: name.clone(),
+                reason,
+            }),
+        }
+    }
+    keys
+}
