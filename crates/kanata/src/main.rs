@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use kanata::settings::Settings;
+use kanata::settings::{self, Settings};
 
 #[derive(Parser)]
 #[command(
@@ -19,7 +19,7 @@ struct Cli {
         long,
         global = true,
         env = "KANATA_SOCKET",
-        default_value = "/run/kanata/admin.sock"
+        default_value = settings::DEFAULT_ADMIN_SOCKET
     )]
     socket: PathBuf,
     /// The admin API over mutual TLS (`https://host:port`) instead of the socket.
@@ -45,7 +45,7 @@ enum Command {
             long,
             short,
             env = "KANATA_SETTINGS",
-            default_value = "/etc/kanata/kanata.toml"
+            default_value = settings::DEFAULT_SETTINGS
         )]
         settings: PathBuf,
     },
@@ -125,7 +125,7 @@ enum Command {
             long,
             short,
             env = "KANATA_SETTINGS",
-            default_value = "/etc/kanata/kanata.toml"
+            default_value = settings::DEFAULT_SETTINGS
         )]
         settings: PathBuf,
         /// Client source ranges (default in static mode: the clients of the configuration file).
