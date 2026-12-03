@@ -77,13 +77,11 @@ fn req(reference: &str) -> ResolveRequest {
     ResolveRequest {
         secret: format!("s-{reference}"),
         reference: reference.into(),
-        field: None,
         client: "c".into(),
         profile: "p".into(),
         ruleset: "r".into(),
         slot: "x".into(),
-        keys: Default::default(),
-        placeholders: Default::default(),
+        ..Default::default()
     }
 }
 

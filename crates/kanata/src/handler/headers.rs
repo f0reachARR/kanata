@@ -4,7 +4,7 @@
 use http::{HeaderName, HeaderValue};
 use kanata_policy::eval;
 
-use crate::rewrite::HOP_BY_HOP;
+use crate::rewrite::{HOP_BY_HOP, connection_options};
 
 /// Response headers in which a reflected real value is turned back into the placeholder.
 const REFLECTING_HEADERS: &[&str] = &["location", "content-location", "link", "refresh"];
@@ -17,15 +17,20 @@ pub(super) fn forwarded_headers(
     upgrade: bool,
     body_changed: bool,
 ) -> Vec<(HeaderName, HeaderValue)> {
+    let named = connection_options(
+        headers
+            .iter()
+            .filter(|(n, _)| n == "connection")
+            .map(|(_, v)| v.as_slice()),
+    );
     let mut out = Vec::new();
     for (name, value) in headers {
         let lower = name.as_str();
         // `te: trailers` is end-to-end in practice (gRPC needs it); other `te` values are not.
         let te_trailers = lower == "te" && value.trim_ascii().eq_ignore_ascii_case(b"trailers");
-        if HOP_BY_HOP.contains(&lower)
-            && !te_trailers
-            && !(upgrade && (lower == "upgrade" || lower == "connection"))
-        {
+        let kept_upgrade = upgrade && (lower == "upgrade" || lower == "connection");
+        let hop_by_hop = HOP_BY_HOP.contains(&lower) || named.iter().any(|n| n == lower);
+        if hop_by_hop && !te_trailers && !kept_upgrade {
             continue;
         }
         if lower == "content-length" && body_changed {
@@ -147,6 +152,22 @@ mod tests {
     }
 
     #[test]
+    fn headers_named_by_connection_are_hop_by_hop() {
+        let headers = [
+            h("connection", "close, X-Internal-Auth"),
+            h("connection", "te,host , content-length"),
+            h("x-internal-auth", "admin"),
+            h("te", "trailers"),
+            h("accept", "*/*"),
+            h("content-length", "3"),
+        ];
+        assert_eq!(
+            names(&headers, false, false),
+            ["te", "accept", "content-length"]
+        );
+    }
+
+    #[test]
     fn upstream_host_has_the_port_unless_default() {
         assert_eq!(upstream_host("a.example", 443, true), "a.example");
         assert_eq!(upstream_host("a.example", 80, false), "a.example");
@@ -173,7 +194,7 @@ mod tests {
         );
         headers.insert("x-other", HeaderValue::from_static("real-secret"));
         let reflections = [eval::Reflection {
-            real: b"real-secret".to_vec(),
+            real: b"real-secret".to_vec().into(),
             placeholder: "ph-123".into(),
         }];
         scrub_reflected_headers(&mut headers, &reflections);

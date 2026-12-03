@@ -20,8 +20,6 @@ pub enum CommitError {
     Conflict {
         current: u64,
     },
-    /// Static mode: the API does not change the configuration.
-    ReadOnly,
     Store(String),
 }
 
@@ -219,12 +217,7 @@ impl App {
                 secret: (*name).clone(),
                 reference: secret.reference.clone(),
                 field: secret.field.clone(),
-                client: String::new(),
-                profile: String::new(),
-                ruleset: String::new(),
-                slot: String::new(),
-                keys: Default::default(),
-                placeholders: Default::default(),
+                ..Default::default()
             };
             let probe = &probe;
             async move {

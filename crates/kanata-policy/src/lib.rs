@@ -9,6 +9,8 @@ pub mod config;
 pub mod host;
 pub mod issue;
 pub mod path;
+#[cfg(test)]
+pub(crate) mod testutil;
 
 pub use compile::{
     ClientMatch, CompiledClient, CompiledInject, CompiledRule, DnsMode, Effective, KeySource,

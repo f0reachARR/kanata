@@ -23,38 +23,29 @@ pub struct ValidateInput {
 pub(super) async fn validate(
     State(app): State<Arc<App>>,
     Json(input): Json<ValidateInput>,
-) -> Response {
-    let base = match app.base().await {
-        Ok(b) => b,
-        Err(e) => return error(StatusCode::SERVICE_UNAVAILABLE, e),
-    };
+) -> Answer {
+    let base = app.base().await.map_err(unavailable)?;
     let empty = Config::default();
     let current = base.config.as_deref().unwrap_or(&empty);
     let config = match (input.config, input.kind, input.name) {
-        (Some(config), None, None) => match serde_json::from_value::<Config>(config) {
-            Ok(c) => c,
-            Err(e) => return invalid(e.to_string()),
-        },
+        (Some(config), None, None) => {
+            serde_json::from_value::<Config>(config).map_err(|e| invalid(e.to_string()))?
+        }
         (None, Some(kind), Some(name)) => {
-            if let Err(r) = kind_ok(&kind) {
-                return r;
-            }
+            kind_ok(&kind)?;
             if base.config.is_none() {
-                return error(
+                return Err(error(
                     StatusCode::CONFLICT,
                     "the stored configuration cannot be read; validate a whole configuration",
-                );
+                ));
             }
-            match with_resource(current, &kind, &name, input.resource) {
-                Ok(c) => c,
-                Err(e) => return invalid(e),
-            }
+            with_resource(current, &kind, &name, input.resource).map_err(invalid)?
         }
         _ => {
-            return error(
+            return Err(error(
                 StatusCode::BAD_REQUEST,
                 "send either config, or kind and name (and resource)",
-            );
+            ));
         }
     };
     let (snapshot, mut report) = compile(&config, &app.policy_settings);
@@ -65,7 +56,7 @@ pub(super) async fn validate(
     } else {
         StatusCode::UNPROCESSABLE_ENTITY
     };
-    (
+    Ok((
         status,
         Json(json!({
             "errors": report.errors,
@@ -73,7 +64,7 @@ pub(super) async fn validate(
             "affected_clients": affected,
         })),
     )
-        .into_response()
+        .into_response())
 }
 
 /// `POST /v1/evaluate`: what would happen to a request. Accepts a request log line as is.
@@ -98,46 +89,48 @@ pub struct EvalInput {
 pub(super) async fn evaluate(
     State(app): State<Arc<App>>,
     Json(mut input): Json<EvalInput>,
-) -> Response {
-    let current = app.snapshot();
+) -> Answer {
     let snapshot = match input.config.take() {
         Some(config) => {
-            let config: Config = match serde_json::from_value(config) {
-                Ok(c) => c,
-                Err(e) => return invalid(e.to_string()),
-            };
+            let config: Config =
+                serde_json::from_value(config).map_err(|e| invalid(e.to_string()))?;
             match compile(&config, &app.policy_settings) {
                 (Some(s), _) => Arc::new(s),
                 (None, report) => {
-                    return (StatusCode::UNPROCESSABLE_ENTITY, Json(report)).into_response();
+                    return Err((StatusCode::UNPROCESSABLE_ENTITY, Json(report)).into_response());
                 }
             }
         }
-        None => current,
+        None => app.snapshot(),
     };
     let now = now_unix();
     let matched = match (&input.client, &input.source) {
         (Some(name), _) => match snapshot.client_named(name, now) {
             ClientMatch::Unknown => {
-                return error(StatusCode::NOT_FOUND, format!("no client named {name:?}"));
+                return Err(error(
+                    StatusCode::NOT_FOUND,
+                    format!("no client named {name:?}"),
+                ));
             }
             m => m,
         },
-        (None, Some(source)) => match source.parse() {
-            Ok(ip) => snapshot.client_for(canonical_ip(ip), now),
-            Err(_) => return error(StatusCode::BAD_REQUEST, "source must be an IP address"),
-        },
-        (None, None) => return error(StatusCode::BAD_REQUEST, "give client or source"),
+        (None, Some(source)) => {
+            let ip = source
+                .parse()
+                .map_err(|_| error(StatusCode::BAD_REQUEST, "source must be an IP address"))?;
+            snapshot.client_for(ip, now)
+        }
+        (None, None) => return Err(error(StatusCode::BAD_REQUEST, "give client or source")),
     };
     let client = matched.name().map(str::to_string);
     let Some(effective) = matched.effective().cloned() else {
         let reason = if matches!(matched, ClientMatch::Expired(_)) {
-            "client-expired"
+            BlockReason::ClientExpired
         } else {
-            "client-unknown"
+            BlockReason::ClientUnknown
         };
-        return Json(json!({ "client": client, "decision": "blocked", "reason": reason }))
-            .into_response();
+        let blocked = json!({ "client": client, "decision": "blocked", "reason": reason.as_str() });
+        return Ok(Json(blocked).into_response());
     };
     // The placeholders already issued to the client (none are created by evaluation).
     let placeholders: Vec<Placeholder> = match &client {
@@ -156,14 +149,14 @@ pub(super) async fn evaluate(
         None => vec![],
     };
     let request = EvalRequest::new(input);
-    Json(evaluation(
+    Ok(Json(evaluation(
         &effective,
         client,
         snapshot.generation,
         &request,
         &placeholders,
     ))
-    .into_response()
+    .into_response())
 }
 
 /// A request to evaluate, with the defaults filled in.
@@ -315,25 +308,22 @@ fn evaluation(
 pub(super) async fn effective(
     State(app): State<Arc<App>>,
     UrlPath(name): UrlPath<String>,
-) -> Response {
+) -> Answer {
     let snapshot = app.snapshot();
-    match snapshot.effective_for(&name) {
-        Some(e) => {
-            let client = snapshot.client(&name);
-            with_etag(
-                Json(json!({
-                    "client": name,
-                    "source": client.map(|c| &c.source),
-                    "expires_at": client.and_then(|c| c.expires_at),
-                    "generation": snapshot.generation,
-                    "effective": e,
-                }))
-                .into_response(),
-                snapshot.generation,
-            )
-        }
-        None => error(StatusCode::NOT_FOUND, format!("no client named {name:?}")),
-    }
+    let client = snapshot
+        .client(&name)
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, format!("no client named {name:?}")))?;
+    Ok(with_etag(
+        Json(json!({
+            "client": name,
+            "source": client.source,
+            "expires_at": client.expires_at,
+            "generation": snapshot.generation,
+            "effective": client.effective,
+        }))
+        .into_response(),
+        snapshot.generation,
+    ))
 }
 
 #[cfg(test)]

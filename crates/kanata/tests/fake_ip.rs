@@ -10,7 +10,6 @@ use std::net::{IpAddr, SocketAddr};
 use hickory_proto::op::{Message, MessageType, OpCode, Query};
 use hickory_proto::rr::{Name, RData, RecordType};
 use kanata::server;
-use kanata::settings::Settings;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 const CONFIG: &str = r#"
@@ -76,13 +75,12 @@ async fn names_connections_by_fake_addresses() {
             });
         }
     });
-    let config = dir.path().join("config.toml");
-    std::fs::write(&config, CONFIG).unwrap();
-    let settings: Settings = toml::from_str(&format!(
-        r#"
-state_dir = "{dir}/state"
+    let settings = common::settings(
+        dir.path(),
+        CONFIG,
+        &format!(
+            r#"
 mode = "static"
-config_file = "{config}"
 [listen]
 http = ["0.0.0.0:0"]
 https = ["0.0.0.0:0"]
@@ -92,21 +90,19 @@ mode = "fake-ip"
 listen = ["127.0.0.1:0"]
 range = "127.100.0.0/16"
 [admin]
-socket = "{dir}/admin.sock"
+socket = "{{dir}}/admin.sock"
 [private]
 allow = ["127.0.0.1/32"]
 [upstream]
 connect_to = ["ssh.example:443={echo}", "web.example:80={plain}", "other.example:80={plain}"]
 [log]
-file = "{dir}/requests.jsonl"
-audit = "{dir}/audit.jsonl"
+file = "{{dir}}/requests.jsonl"
+audit = "{{dir}}/audit.jsonl"
 "#,
-        dir = dir.path().display(),
-        config = config.display(),
-        echo = echo_addr,
-        plain = upstream.plain,
-    ))
-    .unwrap();
+            echo = echo_addr,
+            plain = upstream.plain,
+        ),
+    );
     let running = server::start(settings).await.unwrap();
     let dns = running.dns[0];
 
@@ -154,13 +150,11 @@ audit = "{dir}/audit.jsonl"
 #[tokio::test]
 async fn limits_logs_of_unknown_sources() {
     let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("config.toml");
-    std::fs::write(&config, CONFIG).unwrap();
-    let settings: Settings = toml::from_str(&format!(
+    let settings = common::settings(
+        dir.path(),
+        CONFIG,
         r#"
-state_dir = "{dir}/state"
 mode = "static"
-config_file = "{config}"
 [listen]
 http = ["127.0.0.1:0"]
 interception = "none"
@@ -174,10 +168,7 @@ socket = "{dir}/admin.sock"
 [log]
 file = "{dir}/requests.jsonl"
 "#,
-        dir = dir.path().display(),
-        config = config.display(),
-    ))
-    .unwrap();
+    );
     let running = server::start(settings).await.unwrap();
     let dns = running.dns[0];
     // 127.0.0.2 and 127.0.0.3 are no clients; they share one limit.

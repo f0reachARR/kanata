@@ -12,6 +12,7 @@ pub mod log;
 pub mod metrics;
 pub mod nft;
 pub mod openapi;
+pub mod pem;
 pub mod proxy;
 pub mod rewrite;
 pub mod server;

@@ -47,20 +47,16 @@ impl Snapshot {
 impl Effective {
     /// Whether these rules still allow a connection opened under earlier ones.
     pub fn still_allows(&self, conn: &OpenConnection) -> bool {
-        let effective = self;
         match conn {
             OpenConnection::Http => true,
             OpenConnection::Passthrough { host, port } => {
                 matches!(
-                    effective.connection(Some(host), *port),
+                    self.connection(Some(host), *port),
                     Connection::Passthrough(_)
                 )
             }
             OpenConnection::Tunnel { host, port } => {
-                matches!(
-                    effective.connection(Some(host), *port),
-                    Connection::Tunnel(_)
-                )
+                matches!(self.connection(Some(host), *port), Connection::Tunnel(_))
             }
             OpenConnection::WebSocket {
                 host,
@@ -68,7 +64,7 @@ impl Effective {
                 tls,
                 method,
                 path,
-            } => effective
+            } => self
                 .check(&Head {
                     host,
                     sni: tls.then_some(host.as_str()),
@@ -88,7 +84,8 @@ impl Effective {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Config, Settings, compile};
+    use crate::Settings;
+    use crate::testutil;
 
     /// An open WebSocket is closed when an exchange rule comes to own its path (an exchange
     /// refuses upgrades), and kept under a sign rule.
@@ -122,9 +119,7 @@ name = "c"
 source = "10.0.0.1"
 profile = "p"
 "#;
-        let (snap, report) = compile(&Config::from_toml(text).unwrap(), &Settings::default());
-        assert!(report.is_ok(), "{:#?}", report.errors);
-        let snap = snap.unwrap();
+        let snap = testutil::snapshot(text, &Settings::default());
         let effective = &snap.client("c").unwrap().effective;
         let ws = |host: &str| OpenConnection::WebSocket {
             host: host.into(),
@@ -155,9 +150,7 @@ source = "10.0.0.1"
 profile = "p"
 expires_at = "2030-01-01T00:00:00Z"
 "#;
-        let (snap, report) = compile(&Config::from_toml(text).unwrap(), &Settings::default());
-        assert!(report.is_ok(), "{:#?}", report.errors);
-        let snap = snap.unwrap();
+        let snap = testutil::snapshot(text, &Settings::default());
         let ip: IpAddr = "10.0.0.1".parse().unwrap();
         let now = 1_700_000_000;
         let expiry = 1_893_456_000;

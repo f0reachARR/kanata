@@ -21,8 +21,6 @@ use crate::state::{App, now_unix};
 use crate::upstream::{Body, UpstreamError};
 use kanata_policy::eval::OpenConnection;
 
-use crate::rewrite::HOP_BY_HOP;
-
 mod headers;
 mod owned;
 mod respond;

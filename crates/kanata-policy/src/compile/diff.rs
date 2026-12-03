@@ -135,11 +135,10 @@ pub fn purged_from_text(text: &str, new: &Config, with_state: Vec<String>) -> Ve
     names
         .into_iter()
         .filter(|name| {
-            let kept = match (new.client(name), old.get(name)) {
-                (Some(n), Some(Some(before))) => n.source.includes(before),
-                _ => false,
-            };
-            !kept
+            !matches!(
+                (new.client(name), old.get(name)),
+                (Some(n), Some(Some(before))) if n.source.includes(before)
+            )
         })
         .collect()
 }

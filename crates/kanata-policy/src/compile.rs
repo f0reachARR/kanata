@@ -13,7 +13,7 @@ use crate::config::{
     ProfileMode, RewriteKind, Rule, SourceType, Sources,
 };
 use crate::eval::BlockReason;
-use crate::host::{host_pattern_covers, hosts_overlap, valid_host_pattern};
+use crate::host::{list_covers, lists_overlap, valid_host_pattern};
 use crate::issue::{Issue, Report};
 use crate::path;
 
@@ -110,15 +110,13 @@ impl CompiledRule {
     /// `host` is normalized, `method` upper-case, `path` normalized.
     pub fn matches(&self, host: &str, port: u16, method: &str, path: &[String]) -> bool {
         self.matches_host_port(host, port)
-            && (self.methods.is_empty() || self.methods.iter().any(|m| m == method))
+            && method_fits(&self.methods, method)
             && path::matches_any(&self.path_patterns, path)
     }
 
     /// Whether every request this rule matches is matched by `earlier`.
     fn covered_by(&self, earlier: &CompiledRule) -> bool {
-        self.hosts
-            .iter()
-            .all(|h| earlier.hosts.iter().any(|e| host_pattern_covers(e, h)))
+        list_covers(&earlier.hosts, &self.hosts)
             && self.ports.iter().all(|p| earlier.ports.contains(p))
             && (earlier.methods.is_empty()
                 || (!self.methods.is_empty()
@@ -128,11 +126,13 @@ impl CompiledRule {
 
     fn overlaps(&self, other: &CompiledRule) -> bool {
         self.ports.iter().any(|p| other.ports.contains(p))
-            && self
-                .hosts
-                .iter()
-                .any(|a| other.hosts.iter().any(|b| hosts_overlap(a, b)))
+            && lists_overlap(&self.hosts, &other.hosts)
     }
+}
+
+/// Whether `method` (upper-case) fits a rule's methods: any when there are none.
+fn method_fits(methods: &[String], method: &str) -> bool {
+    methods.is_empty() || methods.iter().any(|m| m == method)
 }
 
 /// A key source of an inject rule.
@@ -228,10 +228,26 @@ impl CompiledInject {
         (tls || self.plaintext)
             && self.ports.contains(&port)
             && crate::host::host_matches(host, &self.hosts)
-            && (self.methods.is_empty() || self.methods.iter().any(|m| m == method))
+            && method_fits(&self.methods, method)
             && path::matches_any(&self.path_patterns, path)
             && (self.query.is_empty()
                 || query.is_some_and(|pairs| path::query_matches(&self.query, pairs)))
+    }
+
+    /// Whether a request fits this rule in every reading of its path (and there is one).
+    pub fn matches_all(
+        &self,
+        host: &str,
+        port: u16,
+        tls: bool,
+        method: &str,
+        readings: &[Vec<String>],
+        query: Option<&[(String, String)]>,
+    ) -> bool {
+        !readings.is_empty()
+            && readings
+                .iter()
+                .all(|path| self.matches(host, port, tls, method, path, query))
     }
 }
 
@@ -255,26 +271,19 @@ pub struct CompiledRewrite {
 }
 
 impl CompiledRewrite {
-    /// Whether the rule owns a request to `host` with one of these path readings (any reading:
-    /// missing the rule would send the request unrewritten).
-    pub fn owns(&self, host: &str, readings: &[Vec<String>]) -> bool {
+    /// Whether the rule owns a request to `host` with this reading of the path.
+    pub fn owns(&self, host: &str, reading: &[String]) -> bool {
         crate::host::host_matches(host, &self.hosts)
-            && readings
-                .iter()
-                .any(|p| path::matches_any(&self.path_patterns, p))
+            && path::matches_any(&self.path_patterns, reading)
     }
 
     fn may_overlap(&self, other: &CompiledRewrite) -> bool {
-        self.hosts
-            .iter()
-            .any(|a| other.hosts.iter().any(|b| hosts_overlap(a, b)))
+        lists_overlap(&self.hosts, &other.hosts)
             && path::pattern_sets_may_intersect(&self.path_patterns, &other.path_patterns)
     }
 
     fn covered_by(&self, other: &CompiledRewrite) -> bool {
-        self.hosts
-            .iter()
-            .all(|h| other.hosts.iter().any(|o| host_pattern_covers(o, h)))
+        list_covers(&other.hosts, &self.hosts)
             && path::patterns_cover(&other.path_patterns, &self.path_patterns)
     }
 }
@@ -298,14 +307,7 @@ pub struct ActiveSlot {
 impl ActiveSlot {
     /// The placeholder formats by field (the empty field for a slot without fields).
     pub fn formats(&self) -> Vec<(&str, &str)> {
-        match &self.placeholder {
-            Some(format) => vec![("", format.as_str())],
-            None => self
-                .fields
-                .iter()
-                .map(|(f, p)| (f.as_str(), p.as_str()))
-                .collect(),
-        }
+        crate::config::slot_formats(self.placeholder.as_deref(), &self.fields)
     }
 }
 
@@ -384,9 +386,10 @@ impl Snapshot {
         }
     }
 
-    /// Finds the client for a source address: the longest matching range.
+    /// Finds the client for a source address (an IPv4-mapped IPv6 address as IPv4): the longest
+    /// matching range.
     pub fn client_for(&self, ip: IpAddr, now_unix: i64) -> ClientMatch<'_> {
-        let ip = canonical_ip(ip);
+        let ip = ip.to_canonical();
         let best = self
             .clients
             .iter()
@@ -427,14 +430,6 @@ impl Snapshot {
     }
 }
 
-/// IPv4-mapped IPv6 addresses are treated as IPv4.
-pub fn canonical_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
-        v4 => v4,
-    }
-}
-
 /// Validates and compiles a configuration. Errors prevent the snapshot from being produced.
 pub fn compile(config: &Config, settings: &Settings) -> (Option<Snapshot>, Report) {
     let mut report = Report::default();
@@ -452,13 +447,7 @@ pub fn compile(config: &Config, settings: &Settings) -> (Option<Snapshot>, Repor
         // A client's assignment replaces the profile's for that slot as a whole.
         secrets.extend(client.secrets.clone());
         let effective = build_effective(config, &client.profile, &rulesets, &secrets);
-        check_effective(
-            &effective,
-            config,
-            settings,
-            &mut report,
-            Some(&client.name),
-        );
+        check_effective(&effective, config, &mut report, Some(&client.name));
         clients.push(CompiledClient {
             name: client.name.clone(),
             source: client.source.clone(),
@@ -472,7 +461,7 @@ pub fn compile(config: &Config, settings: &Settings) -> (Option<Snapshot>, Repor
         let used = config.clients.iter().any(|c| &c.profile == name);
         if !used {
             let effective = build_effective(config, name, &profile.rulesets, &profile.secrets);
-            check_effective(&effective, config, settings, &mut report, None);
+            check_effective(&effective, config, &mut report, None);
         }
     }
     if !report.is_ok() {

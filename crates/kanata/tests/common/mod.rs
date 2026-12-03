@@ -277,3 +277,44 @@ pub async fn send(
         body,
     }
 }
+
+/// The placeholders the proxy lists to the client at `proxy`'s address.
+pub async fn placeholders(proxy: SocketAddr) -> Vec<serde_json::Value> {
+    let reply = send(
+        proxy,
+        None,
+        "proxy.internal",
+        "GET",
+        "/v1/placeholders",
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    reply.body["placeholders"].as_array().unwrap().clone()
+}
+
+/// The placeholder of `slot` (`<ruleset>.<slot>`).
+pub async fn placeholder(proxy: SocketAddr, slot: &str) -> String {
+    placeholders(proxy)
+        .await
+        .iter()
+        .find(|p| p["slot"] == slot)
+        .unwrap()["placeholder"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// Settings with the state in `dir/state` and the configuration file `dir/config.toml`, which
+/// gets `config`. `rest` is the remaining settings (top-level keys first, then tables); `{dir}`
+/// in it is the directory.
+pub fn settings(dir: &Path, config: &str, rest: &str) -> kanata::settings::Settings {
+    let dir = dir.display().to_string();
+    std::fs::write(format!("{dir}/config.toml"), config).unwrap();
+    let text = format!(
+        "state_dir = \"{dir}/state\"\nconfig_file = \"{dir}/config.toml\"\n{}",
+        rest.replace("{dir}", &dir)
+    );
+    toml::from_str(&text).unwrap_or_else(|e| panic!("{e}\n{text}"))
+}

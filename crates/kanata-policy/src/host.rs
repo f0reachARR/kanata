@@ -63,6 +63,18 @@ pub fn host_pattern_covers(outer: &str, inner: &str) -> bool {
     }
 }
 
+/// Whether some host matches a pattern of each list.
+pub fn lists_overlap(a: &[String], b: &[String]) -> bool {
+    a.iter().any(|x| b.iter().any(|y| hosts_overlap(x, y)))
+}
+
+/// Whether every host matched by a pattern of `inner` is matched by a pattern of `outer`.
+pub fn list_covers(outer: &[String], inner: &[String]) -> bool {
+    inner
+        .iter()
+        .all(|i| outer.iter().any(|o| host_pattern_covers(o, i)))
+}
+
 /// Whether `pattern` is a valid host pattern: an exact name, an IP address, or `*.` followed by a
 /// name. Wildcards in other positions are not allowed.
 pub fn valid_host_pattern(pattern: &str) -> bool {

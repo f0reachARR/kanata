@@ -14,16 +14,10 @@ fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
-fn valid_method(method: &str) -> bool {
-    !method.is_empty()
-        && method
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
-}
-
-fn valid_header_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
+/// Whether `text` is an RFC 7230 token, as methods and header names are.
+fn is_token(text: &str) -> bool {
+    !text.is_empty()
+        && text
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
@@ -107,29 +101,15 @@ fn validate_source(
             );
             // The token is sent to `url`: it may only come from what the settings let
             // configuration writers read, and only go over TLS (or to this host).
-            let refuse = |message: String, report: &mut Report| {
-                report.error(Issue::new("ref-not-allowed", message).resource(&res));
-            };
             if let Some(var) = &source.token_env
-                && !settings
-                    .env_refs
-                    .iter()
-                    .any(|p| var.starts_with(p.as_str()))
+                && !has_prefix(&settings.env_refs, var)
             {
-                refuse(
-                    format!(
-                        "environment variable {var:?} is outside what the proxy settings allow"
-                    ),
-                    report,
-                );
+                report.error(env_not_allowed(&res, var));
             }
             if let Some(file) = &source.token_file
                 && !file_allowed(&settings.file_refs, file)
             {
-                refuse(
-                    format!("file {file:?} is outside the paths the proxy settings allow"),
-                    report,
-                );
+                report.error(file_not_allowed(&res, file));
             }
             if let Some(url) = &source.url
                 && !connect_url_ok(url)
@@ -162,12 +142,7 @@ fn validate_secret(
         report.error(unknown_ref(&res, "secret source", &secret.source));
         return;
     };
-    if !source.allow_refs.is_empty()
-        && !source
-            .allow_refs
-            .iter()
-            .any(|p| secret.reference.starts_with(p.as_str()))
-    {
+    if !source.allow_refs.is_empty() && !has_prefix(&source.allow_refs, &secret.reference) {
         report.error(
             Issue::new(
                 "ref-not-allowed",
@@ -179,35 +154,12 @@ fn validate_secret(
             .resource(&res),
         );
     }
-    let allowed = |prefixes: &[String]| {
-        prefixes
-            .iter()
-            .any(|p| secret.reference.starts_with(p.as_str()))
-    };
     match source.kind {
         SourceType::File if !file_allowed(&settings.file_refs, &secret.reference) => {
-            report.error(
-                Issue::new(
-                    "ref-not-allowed",
-                    format!(
-                        "file {:?} is outside the paths the proxy settings allow",
-                        secret.reference
-                    ),
-                )
-                .resource(&res),
-            );
+            report.error(file_not_allowed(&res, &secret.reference));
         }
-        SourceType::Env if !allowed(&settings.env_refs) => {
-            report.error(
-                Issue::new(
-                    "ref-not-allowed",
-                    format!(
-                        "environment variable {:?} is outside what the proxy settings allow",
-                        secret.reference
-                    ),
-                )
-                .resource(&res),
-            );
+        SourceType::Env if !has_prefix(&settings.env_refs, &secret.reference) => {
+            report.error(env_not_allowed(&res, &secret.reference));
         }
         _ => {}
     }
@@ -287,7 +239,7 @@ fn connect_url_ok(url: &str) -> bool {
     host.eq_ignore_ascii_case("localhost")
         || host
             .parse::<IpAddr>()
-            .is_ok_and(|ip| canonical_ip(ip).is_loopback())
+            .is_ok_and(|ip| ip.to_canonical().is_loopback())
 }
 
 /// Whether a file path is inside one of the allowed directories: an absolute path, compared by
@@ -300,6 +252,27 @@ pub fn file_allowed(prefixes: &[String], path: &str) -> bool {
             .components()
             .any(|c| matches!(c, std::path::Component::ParentDir))
         && prefixes.iter().any(|p| path.starts_with(p))
+}
+
+/// Whether `text` starts with one of `prefixes`.
+fn has_prefix(prefixes: &[String], text: &str) -> bool {
+    prefixes.iter().any(|p| text.starts_with(p.as_str()))
+}
+
+fn env_not_allowed(res: &str, var: &str) -> Issue {
+    Issue::new(
+        "ref-not-allowed",
+        format!("environment variable {var:?} is outside what the proxy settings allow"),
+    )
+    .resource(res)
+}
+
+fn file_not_allowed(res: &str, file: &str) -> Issue {
+    Issue::new(
+        "ref-not-allowed",
+        format!("file {file:?} is outside the paths the proxy settings allow"),
+    )
+    .resource(res)
 }
 
 fn invalid_name(res: &str, name: &str) -> Issue {

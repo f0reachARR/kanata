@@ -28,30 +28,24 @@ pub(super) fn basic_credentials(value: &[u8]) -> Option<(String, String)> {
     Some((user.to_string(), password.to_string()))
 }
 
+/// The lower-case media type of a `content-type` value, without parameters.
+fn media_type(content_type: Option<&[u8]>) -> Option<String> {
+    let ct = std::str::from_utf8(content_type?).ok()?;
+    Some(
+        ct.split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase(),
+    )
+}
+
 pub(super) fn is_json_type(content_type: Option<&[u8]>) -> bool {
-    let Some(ct) = content_type.and_then(|v| std::str::from_utf8(v).ok()) else {
-        return false;
-    };
-    let mime = ct
-        .split(';')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    mime == "application/json" || mime.ends_with("+json")
+    media_type(content_type).is_some_and(|m| m == "application/json" || m.ends_with("+json"))
 }
 
 pub(super) fn is_form_type(content_type: Option<&[u8]>) -> bool {
-    content_type
-        .and_then(|v| std::str::from_utf8(v).ok())
-        .map(|ct| {
-            ct.split(';')
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase()
-        })
-        .is_some_and(|m| m == "application/x-www-form-urlencoded")
+    media_type(content_type).is_some_and(|m| m == "application/x-www-form-urlencoded")
 }
 
 /// The decoded strings of a JSON or form body, joined (empty for other bodies).
@@ -192,35 +186,9 @@ pub(super) fn json_top_level_raw<'b>(
                 (false, None) => Err("missing"),
             })
         }
-
-        // Anything but an object at the top level.
-        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-            Ok(Err("invalid-json"))
-        }
-        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-            Ok(Err("invalid-json"))
-        }
-        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-            Ok(Err("invalid-json"))
-        }
-        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-            Ok(Err("invalid-json"))
-        }
-        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
-            Ok(Err("invalid-json"))
-        }
-        fn visit_unit<E>(self) -> Result<Self::Value, E> {
-            Ok(Err("invalid-json"))
-        }
-        fn visit_seq<A: serde::de::SeqAccess<'de>>(
-            self,
-            mut seq: A,
-        ) -> Result<Self::Value, A::Error> {
-            while seq.next_element::<IgnoredAny>()?.is_some() {}
-            Ok(Err("invalid-json"))
-        }
     }
 
+    // Anything but an object at the top level is a type error from the visitor.
     let mut de = serde_json::Deserializer::from_slice(body);
     let result = de.deserialize_any(Find(key)).map_err(|_| "invalid-json")?;
     de.end().map_err(|_| "invalid-json")?;
@@ -285,7 +253,13 @@ mod tests {
             json_top_level(br#"{"app": 1, "app": 2}"#, "app"),
             Err("duplicate-key")
         );
-        assert_eq!(json_top_level(br#"[1]"#, "app"), Err("invalid-json"));
+        for other in ["[1]", "1", "-1", "1.5", r#""x""#, "null", "true"] {
+            assert_eq!(
+                json_top_level(other.as_bytes(), "app"),
+                Err("invalid-json"),
+                "{other}"
+            );
+        }
         assert_eq!(json_top_level(br#"{"app": 1"#, "app"), Err("invalid-json"));
         assert_eq!(json_top_level(br#"{"other": 1}"#, "app"), Err("missing"));
         assert_eq!(

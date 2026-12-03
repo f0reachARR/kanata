@@ -57,7 +57,14 @@ impl GrpcProvider {
             let path = PathBuf::from(path);
             Endpoint::try_from("http://broker.invalid")
                 .map_err(|e| e.to_string())?
-                .connect_with_connector_lazy(UnixConnector(path))
+                .connect_with_connector_lazy(tower::service_fn(move |_: tonic::transport::Uri| {
+                    let path = path.clone();
+                    async move {
+                        Ok::<_, std::io::Error>(TokioIo::new(
+                            tokio::net::UnixStream::connect(path).await?,
+                        ))
+                    }
+                }))
         } else if endpoint.starts_with("https://") {
             let mut config = ClientTlsConfig::new();
             if let Some(ca) = &tls.ca {
@@ -104,35 +111,6 @@ impl GrpcProvider {
     }
 }
 
-#[derive(Clone)]
-struct UnixConnector(PathBuf);
-
-impl tower_service::Service<tonic::transport::Uri> for UnixConnector {
-    type Response = TokioIo<tokio::net::UnixStream>;
-    type Error = std::io::Error;
-    type Future = std::pin::Pin<
-        Box<dyn std::future::Future<Output = std::io::Result<Self::Response>> + Send>,
-    >;
-
-    fn poll_ready(
-        &mut self,
-        _: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<(), Self::Error>> {
-        std::task::Poll::Ready(Ok(()))
-    }
-
-    fn call(&mut self, _: tonic::transport::Uri) -> Self::Future {
-        let path = self.0.clone();
-        Box::pin(async move { Ok(TokioIo::new(tokio::net::UnixStream::connect(path).await?)) })
-    }
-}
-
-fn to_system_time(t: prost_types::Timestamp) -> Option<SystemTime> {
-    let secs = u64::try_from(t.seconds).ok()?;
-    let nanos = u32::try_from(t.nanos).ok()?;
-    Some(SystemTime::UNIX_EPOCH + Duration::new(secs, nanos))
-}
-
 /// Maps a gRPC status to a fetch error. The message is the broker's and is logged.
 fn fetch_error(status: tonic::Status) -> FetchError {
     match status.code() {
@@ -164,17 +142,7 @@ pub fn http_answer(
                 statuses.end()
             ))
         })?;
-    let mut headers = Vec::with_capacity(response.headers.len());
-    for h in response.headers {
-        if http::HeaderName::from_bytes(h.name.as_bytes()).is_err()
-            || http::HeaderValue::from_bytes(&h.value).is_err()
-        {
-            return Err(FetchError::Failed(
-                "the broker answered with an invalid header".into(),
-            ));
-        }
-        headers.push((h.name.to_ascii_lowercase(), h.value));
-    }
+    let headers = headers_in(response.headers)?;
     Ok(HttpAnswer {
         status,
         headers,
@@ -192,10 +160,10 @@ fn headers_out(headers: &[(String, Vec<u8>)]) -> Vec<pb::Header> {
         .collect()
 }
 
-/// A request from a broker, checked: headers that are valid HTTP.
-fn request_in(request: pb::HttpRequest) -> Result<HttpRequestMessage, FetchError> {
-    let mut headers = Vec::with_capacity(request.headers.len());
-    for h in request.headers {
+/// Headers from a broker, checked: valid HTTP, names in lower case.
+fn headers_in(headers: Vec<pb::Header>) -> Result<Vec<(String, Vec<u8>)>, FetchError> {
+    let mut out = Vec::with_capacity(headers.len());
+    for h in headers {
         if http::HeaderName::from_bytes(h.name.as_bytes()).is_err()
             || http::HeaderValue::from_bytes(&h.value).is_err()
         {
@@ -203,8 +171,14 @@ fn request_in(request: pb::HttpRequest) -> Result<HttpRequestMessage, FetchError
                 "the broker answered with an invalid header".into(),
             ));
         }
-        headers.push((h.name.to_ascii_lowercase(), h.value));
+        out.push((h.name.to_ascii_lowercase(), h.value));
     }
+    Ok(out)
+}
+
+/// A request from a broker, checked: headers that are valid HTTP.
+fn request_in(request: pb::HttpRequest) -> Result<HttpRequestMessage, FetchError> {
+    let headers = headers_in(request.headers)?;
     Ok(HttpRequestMessage {
         method: request.method,
         url: request.url,
@@ -309,7 +283,8 @@ impl Provider for GrpcProvider {
                         .into_iter()
                         .map(|(k, bytes)| (k, SecretBytes::new(bytes)))
                         .collect(),
-                    expires_at: v.expires_at.and_then(to_system_time),
+                    // A time before 1970 has passed; one beyond what the system can hold never comes.
+                    expires_at: v.expires_at.and_then(|t| SystemTime::try_from(t).ok()),
                 };
                 Ok((Answer::Value(value), hint))
             }
@@ -410,6 +385,26 @@ mod tests {
                 ("both", _) => pb::Resolution {
                     value: Some(value("v".into())),
                     response: Some(response(401, vec![])),
+                    ..Default::default()
+                },
+                // An expiry beyond what the system can hold, and one before 1970.
+                ("far-future" | "before-1970", _) => pb::Resolution {
+                    value: Some(pb::Value {
+                        expires_at: Some(prost_types::Timestamp {
+                            seconds: if t.r#ref == "far-future" {
+                                i64::MAX
+                            } else {
+                                -86_400
+                            },
+                            // Carries into the seconds: past what SystemTime holds for the first.
+                            nanos: if t.r#ref == "far-future" {
+                                1_500_000_000
+                            } else {
+                                0
+                            },
+                        }),
+                        ..value("v".into())
+                    }),
                     ..Default::default()
                 },
                 ("no-fields", _) => pb::Resolution {
@@ -513,6 +508,11 @@ mod tests {
                 "{reference}"
             );
         }
+        assert_eq!(value(get("far-future", None).await.unwrap()), "v");
+        assert!(matches!(
+            get("before-1970", None).await,
+            Err(FetchError::Failed(_))
+        ));
         assert_eq!(get("other", None).await.unwrap_err(), FetchError::Denied);
     }
 

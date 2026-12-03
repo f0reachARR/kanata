@@ -6,8 +6,8 @@ kanata reads two kinds of configuration.
   DNS, the CA, the state directory. The admin API never changes them; restart to apply changes.
 - **The configuration** (resources): secret sources, secrets, rulesets, profiles and clients.
   It changes while the proxy runs, through the admin API (`managed` mode) or a file (`static`
-  mode). Files are TOML, the API speaks JSON, and both follow the same schema
-  ([docs/schema/config.schema.json](schema/config.schema.json), also `kanata schema`).
+  mode). Files are TOML (or JSON, by a `.json` extension), the API speaks JSON, and all follow the
+  same schema ([docs/schema/config.schema.json](schema/config.schema.json), also `kanata schema`).
 
 Unknown keys and unknown `api_version`s are refused everywhere, so an older proxy never reads a
 newer configuration loosely.

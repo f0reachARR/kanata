@@ -24,7 +24,7 @@ impl Drop for Waiter<'_> {
 pub struct ExchangeGuard {
     pub(super) secrets: Secrets,
     pub(super) target: (String, String, String),
-    pub(super) slot: Option<RewriteSlot>,
+    pub(super) slot: Option<Slot>,
     pub(super) _held: tokio::sync::OwnedMutexGuard<()>,
 }
 
@@ -33,9 +33,9 @@ impl ExchangeGuard {
     /// then on stored values may change. A refused exchange drops nothing.
     pub fn admit(&mut self) -> Result<(), FetchError> {
         if self.slot.is_none() {
-            self.slot = Some(RewriteSlot::admit(
+            self.slot = Some(Inner::admit(
                 &self.secrets.inner,
-                (self.target.2.clone(), RewriteKind::Exchange),
+                (self.target.2.clone(), Some(RewriteKind::Exchange)),
             )?);
         }
         Ok(())
@@ -51,36 +51,16 @@ impl Drop for ExchangeGuard {
     }
 }
 
-/// A rewrite in progress, counted against the client's limit until dropped.
-pub(super) struct RewriteSlot {
-    inner: Arc<Inner>,
-    key: (String, RewriteKind),
+/// A fetch or rewrite in progress, counted against the client's limit until dropped
+/// (however it ended, including cancellation).
+pub(super) struct Slot {
+    pub(super) inner: Arc<Inner>,
+    pub(super) key: LimitKey,
 }
 
-impl RewriteSlot {
-    pub(super) fn admit(
-        inner: &Arc<Inner>,
-        key: (String, RewriteKind),
-    ) -> Result<Self, FetchError> {
-        inner.admit_rewrite(&key)?;
-        Ok(Self {
-            inner: inner.clone(),
-            key,
-        })
-    }
-}
-
-impl Drop for RewriteSlot {
+impl Drop for Slot {
     fn drop(&mut self) {
-        if let Some(b) = self
-            .inner
-            .rewrite_buckets
-            .lock()
-            .expect("lock")
-            .get_mut(&self.key)
-        {
-            b.running = b.running.saturating_sub(1);
-        }
+        self.inner.release(&self.key);
     }
 }
 
@@ -102,17 +82,5 @@ impl Drop for FlightGuard<'_> {
         {
             inflight.remove(self.key);
         }
-    }
-}
-
-/// A slot of a client's concurrent fetches, given back when dropped.
-pub(super) struct Admission<'a> {
-    pub(super) inner: &'a Inner,
-    pub(super) client: &'a str,
-}
-
-impl Drop for Admission<'_> {
-    fn drop(&mut self) {
-        self.inner.release(self.client);
     }
 }

@@ -57,6 +57,12 @@ fn backend(e: impl std::fmt::Display) -> Error {
     Error::Backend(e.to_string())
 }
 
+impl From<rusqlite::Error> for Error {
+    fn from(e: rusqlite::Error) -> Self {
+        backend(e)
+    }
+}
+
 fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -72,30 +78,33 @@ fn is_unique_violation(e: &rusqlite::Error) -> bool {
     )
 }
 
+/// The result of an insert, with a unique violation reported as [`Error::Duplicate`].
+fn unique(r: rusqlite::Result<usize>) -> Result<usize> {
+    match r {
+        Err(e) if is_unique_violation(&e) => Err(Error::Duplicate),
+        r => Ok(r?),
+    }
+}
+
 impl SqliteStore {
     /// Opens (creating if needed) the database file.
     pub fn open(path: &Path) -> Result<Self> {
-        Self::from_connection(Connection::open(path).map_err(backend)?)
+        Self::from_connection(Connection::open(path)?)
     }
 
     /// An in-memory store (for tests and `eval` without a state directory).
     pub fn memory() -> Result<Self> {
-        Self::from_connection(Connection::open_in_memory().map_err(backend)?)
+        Self::from_connection(Connection::open_in_memory()?)
     }
 
     fn from_connection(conn: Connection) -> Result<Self> {
-        conn.pragma_update(None, "journal_mode", "WAL")
-            .map_err(backend)?;
-        conn.pragma_update(None, "synchronous", "NORMAL")
-            .map_err(backend)?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))
-            .map_err(backend)?;
-        conn.execute_batch(SCHEMA).map_err(backend)?;
-        let latest: u64 = conn
-            .query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| {
-                r.get::<_, i64>(0)
-            })
-            .map_err(backend)? as u64;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch(SCHEMA)?;
+        let latest: u64 = conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| {
+            r.get::<_, i64>(0)
+        })? as u64;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             latest: watch::Sender::new(latest),
@@ -152,6 +161,31 @@ fn purge(tx: &rusqlite::Transaction<'_>, client: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// The placeholder stored for the key, or `candidate` inserted for it, in one transaction.
+fn placeholder_get_or_insert(
+    conn: &mut Connection,
+    key: &PlaceholderKey,
+    candidate: String,
+) -> Result<String> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT value FROM placeholders WHERE client = ?1 AND slot = ?2 AND field = ?3",
+            params![key.client, key.slot, key.field],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(value) = existing {
+        return Ok(value);
+    }
+    unique(tx.execute(
+        "INSERT INTO placeholders (client, slot, field, value, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![key.client, key.slot, key.field, candidate, now()],
+    ))?;
+    tx.commit()?;
+    Ok(candidate)
+}
+
 #[async_trait]
 impl Store for SqliteStore {
     async fn current(&self) -> Result<Option<Committed>> {
@@ -162,7 +196,7 @@ impl Store for SqliteStore {
                 committed,
             )
             .optional()
-            .map_err(backend)
+            .map_err(Error::from)
         })
         .await
     }
@@ -171,29 +205,26 @@ impl Store for SqliteStore {
         let seq = self
             .with(move |conn| {
                 let tx = conn
-                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                    .map_err(backend)?;
-                let current = current_generation(&tx).map_err(backend)?;
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let current = current_generation(&tx)?;
                 if current != expected {
                     return Err(Error::Conflict { current });
                 }
                 tx.execute(
                     "INSERT INTO events (kind, at, actor, detail, config) VALUES ('config', ?1, ?2, ?3, ?4)",
                     params![now(), commit.actor, commit.change, commit.config],
-                )
-                .map_err(backend)?;
+                )?;
                 let seq = tx.last_insert_rowid() as u64;
                 for client in &commit.purge_clients {
-                    purge(&tx, client).map_err(backend)?;
+                    purge(&tx, client)?;
                 }
                 // Keep the content of the latest configurations only.
                 tx.execute(
                     "UPDATE events SET config = NULL WHERE kind = 'config' AND config IS NOT NULL AND seq NOT IN \
                      (SELECT seq FROM events WHERE kind = 'config' ORDER BY seq DESC LIMIT ?1)",
                     [HISTORY],
-                )
-                .map_err(backend)?;
-                tx.commit().map_err(backend)?;
+                )?;
+                tx.commit()?;
                 Ok(seq)
             })
             .await?;
@@ -209,7 +240,7 @@ impl Store for SqliteStore {
                 committed,
             )
             .optional()
-            .map_err(backend)
+            .map_err(Error::from)
         })
         .await
     }
@@ -217,13 +248,10 @@ impl Store for SqliteStore {
     async fn history(&self, limit: usize) -> Result<Vec<Committed>> {
         self.with(move |conn| {
             let mut stmt = conn
-                .prepare("SELECT seq, config, at, actor, detail FROM events WHERE kind = 'config' ORDER BY seq DESC LIMIT ?1")
-                .map_err(backend)?;
+                .prepare("SELECT seq, config, at, actor, detail FROM events WHERE kind = 'config' ORDER BY seq DESC LIMIT ?1")?;
             let rows = stmt
-                .query_map([limit as i64], committed)
-                .map_err(backend)?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(backend)?;
+                .query_map([limit as i64], committed)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
         })
         .await
@@ -239,14 +267,12 @@ impl Store for SqliteStore {
                 conn.execute(
                     "INSERT INTO events (kind, at, detail) VALUES (?1, ?2, ?3)",
                     params![kind, now(), detail],
-                )
-                .map_err(backend)?;
+                )?;
                 // Old non-configuration events are not needed once seen.
                 conn.execute(
                     "DELETE FROM events WHERE kind != 'config' AND at < ?1",
                     [now() - 86400],
-                )
-                .map_err(backend)?;
+                )?;
                 Ok(conn.last_insert_rowid() as u64)
             })
             .await?;
@@ -260,19 +286,16 @@ impl Store for SqliteStore {
             .await
             .map_err(backend)?;
         self.with(move |conn| {
-            let mut stmt = conn
-                .prepare("SELECT seq, kind, detail FROM events WHERE seq > ?1 ORDER BY seq")
-                .map_err(backend)?;
+            let mut stmt =
+                conn.prepare("SELECT seq, kind, detail FROM events WHERE seq > ?1 ORDER BY seq")?;
             let rows = stmt
                 .query_map([after as i64], |r| {
                     let seq = r.get::<_, i64>(0)? as u64;
                     let kind: String = r.get(1)?;
                     let detail: String = r.get(2)?;
                     Ok((seq, kind, detail))
-                })
-                .map_err(backend)?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(backend)?;
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows
                 .into_iter()
                 .filter_map(|(seq, kind, detail)| match kind.as_str() {
@@ -292,64 +315,18 @@ impl Store for SqliteStore {
     ) -> Result<String> {
         let key = key.clone();
         let candidate = candidate.to_string();
-        self.with(move |conn| {
-            let tx = conn
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(backend)?;
-            let existing: Option<String> = tx
-                .query_row(
-                    "SELECT value FROM placeholders WHERE client = ?1 AND slot = ?2 AND field = ?3",
-                    params![key.client, key.slot, key.field],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(backend)?;
-            if let Some(value) = existing {
-                return Ok(value);
-            }
-            match tx.execute(
-                "INSERT INTO placeholders (client, slot, field, value, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![key.client, key.slot, key.field, candidate, now()],
-            ) {
-                Ok(_) => {}
-                Err(e) if is_unique_violation(&e) => return Err(Error::Duplicate),
-                Err(e) => return Err(backend(e)),
-            }
-            tx.commit().map_err(backend)?;
-            Ok(candidate)
-        })
-        .await
+        self.with(move |conn| placeholder_get_or_insert(conn, &key, candidate))
+            .await
     }
 
     async fn placeholder_register(&self, key: &PlaceholderKey, value: &str) -> Result<()> {
         let key = key.clone();
         let value = value.to_string();
         self.with(move |conn| {
-            let tx = conn
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(backend)?;
-            let existing: Option<String> = tx
-                .query_row(
-                    "SELECT value FROM placeholders WHERE client = ?1 AND slot = ?2 AND field = ?3",
-                    params![key.client, key.slot, key.field],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(backend)?;
-            match existing {
-                Some(v) if v == value => return Ok(()),
-                Some(_) => return Err(Error::Exists),
-                None => {}
+            if placeholder_get_or_insert(conn, &key, value.clone())? != value {
+                return Err(Error::Exists);
             }
-            match tx.execute(
-                "INSERT INTO placeholders (client, slot, field, value, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![key.client, key.slot, key.field, value, now()],
-            ) {
-                Ok(_) => {}
-                Err(e) if is_unique_violation(&e) => return Err(Error::Duplicate),
-                Err(e) => return Err(backend(e)),
-            }
-            tx.commit().map_err(backend)
+            Ok(())
         })
         .await
     }
@@ -360,8 +337,7 @@ impl Store for SqliteStore {
             let mut stmt = conn
                 .prepare(
                     "SELECT client, slot, field, value FROM placeholders WHERE ?1 IS NULL OR client = ?1 ORDER BY client, slot, field",
-                )
-                .map_err(backend)?;
+                )?;
             let rows = stmt
                 .query_map([client], |r| {
                     Ok((
@@ -372,10 +348,8 @@ impl Store for SqliteStore {
                         },
                         r.get(3)?,
                     ))
-                })
-                .map_err(backend)?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(backend)?;
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
         })
         .await
@@ -384,24 +358,21 @@ impl Store for SqliteStore {
     async fn purge_client(&self, client: &str) -> Result<()> {
         let client = client.to_string();
         self.with(move |conn| {
-            let tx = conn.transaction().map_err(backend)?;
-            purge(&tx, &client).map_err(backend)?;
-            tx.commit().map_err(backend)
+            let tx = conn.transaction()?;
+            purge(&tx, &client)?;
+            Ok(tx.commit()?)
         })
         .await
     }
 
     async fn clients_with_state(&self) -> Result<Vec<String>> {
         self.with(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT client FROM placeholders UNION SELECT client FROM fake_ips ORDER BY 1",
-                )
-                .map_err(backend)?;
-            stmt.query_map([], |r| r.get(0))
-                .map_err(backend)?
+            let mut stmt = conn.prepare(
+                "SELECT client FROM placeholders UNION SELECT client FROM fake_ips ORDER BY 1",
+            )?;
+            stmt.query_map([], |r| r.get(0))?
                 .collect::<rusqlite::Result<Vec<String>>>()
-                .map_err(backend)
+                .map_err(Error::from)
         })
         .await
     }
@@ -416,40 +387,31 @@ impl Store for SqliteStore {
     ) -> Result<IpAddr> {
         let (client, name) = (client.to_string(), name.to_string());
         self.with(move |conn| {
-            let tx = conn
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(backend)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let existing: Option<String> = tx
                 .query_row(
                     "SELECT addr FROM fake_ips WHERE client = ?1 AND name = ?2",
                     params![client, name],
                     |r| r.get(0),
                 )
-                .optional()
-                .map_err(backend)?;
+                .optional()?;
             if let Some(addr) = existing {
                 return addr.parse().map_err(backend);
             }
             // Addresses are stored as text: IPv6 ones contain ':'.
-            let held: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM fake_ips WHERE client = ?1 AND (instr(addr, ':') > 0) = ?2",
-                    params![client, candidate.is_ipv6()],
-                    |r| r.get(0),
-                )
-                .map_err(backend)?;
+            let held: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM fake_ips WHERE client = ?1 AND (instr(addr, ':') > 0) = ?2",
+                params![client, candidate.is_ipv6()],
+                |r| r.get(0),
+            )?;
             if usize::try_from(held).unwrap_or(usize::MAX) >= limit {
                 return Err(Error::Full);
             }
-            match tx.execute(
+            unique(tx.execute(
                 "INSERT INTO fake_ips (client, name, addr, last_used) VALUES (?1, ?2, ?3, ?4)",
                 params![client, name, candidate.to_string(), now],
-            ) {
-                Ok(_) => {}
-                Err(e) if is_unique_violation(&e) => return Err(Error::Duplicate),
-                Err(e) => return Err(backend(e)),
-            }
-            tx.commit().map_err(backend)?;
+            ))?;
+            tx.commit()?;
             Ok(candidate)
         })
         .await
@@ -470,22 +432,19 @@ impl Store for SqliteStore {
         );
         self.with(move |conn| {
             let tx = conn
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(backend)?;
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             // The new name must not hold another address.
             tx.execute(
                 "DELETE FROM fake_ips WHERE client = ?1 AND name = ?2 AND addr != ?3",
                 params![client, new_name, addr.to_string()],
-            )
-            .map_err(backend)?;
+            )?;
             let changed = tx
                 .execute(
                     "UPDATE fake_ips SET name = ?1, last_used = ?2 WHERE client = ?3 AND addr = ?4 AND name = ?5",
                     params![new_name, now, client, addr.to_string(), old_name],
-                )
-                .map_err(backend)?;
+                )?;
             if changed == 1 {
-                tx.commit().map_err(backend)?;
+                tx.commit()?;
             }
             Ok(changed == 1)
         })
@@ -501,7 +460,7 @@ impl Store for SqliteStore {
                 |r| r.get(0),
             )
             .optional()
-            .map_err(backend)
+            .map_err(Error::from)
         })
         .await
     }
@@ -509,16 +468,18 @@ impl Store for SqliteStore {
     async fn fake_ips(&self, client: &str) -> Result<Vec<FakeIp>> {
         let client = client.to_string();
         self.with(move |conn| {
-            let mut stmt = conn
-                .prepare("SELECT name, addr, last_used FROM fake_ips WHERE client = ?1 ORDER BY last_used")
-                .map_err(backend)?;
+            let mut stmt = conn.prepare(
+                "SELECT name, addr, last_used FROM fake_ips WHERE client = ?1 ORDER BY last_used",
+            )?;
             let rows = stmt
                 .query_map([client], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
-                })
-                .map_err(backend)?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(backend)?;
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
             rows.into_iter()
                 .map(|(name, addr, last_used)| {
                     Ok(FakeIp {
@@ -535,15 +496,14 @@ impl Store for SqliteStore {
     async fn fake_ip_touch(&self, uses: &[(String, IpAddr, i64)]) -> Result<()> {
         let uses = uses.to_vec();
         self.with(move |conn| {
-            let tx = conn.transaction().map_err(backend)?;
+            let tx = conn.transaction()?;
             for (client, addr, at) in &uses {
                 tx.execute(
                     "UPDATE fake_ips SET last_used = MAX(last_used, ?1) WHERE client = ?2 AND addr = ?3",
                     params![at, client, addr.to_string()],
-                )
-                .map_err(backend)?;
+                )?;
             }
-            tx.commit().map_err(backend)
+            Ok(tx.commit()?)
         })
         .await
     }
@@ -555,8 +515,7 @@ impl Store for SqliteStore {
                 "INSERT INTO nodes (node, generation, at) VALUES (?1, ?2, ?3) \
                  ON CONFLICT (node) DO UPDATE SET generation = excluded.generation, at = excluded.at",
                 params![node, generation as i64, now()],
-            )
-            .map_err(backend)?;
+            )?;
             Ok(())
         })
         .await
@@ -564,9 +523,7 @@ impl Store for SqliteStore {
 
     async fn nodes(&self) -> Result<Vec<NodeStatus>> {
         self.with(|conn| {
-            let mut stmt = conn
-                .prepare("SELECT node, generation, at FROM nodes ORDER BY node")
-                .map_err(backend)?;
+            let mut stmt = conn.prepare("SELECT node, generation, at FROM nodes ORDER BY node")?;
             let rows = stmt
                 .query_map([], |r| {
                     Ok(NodeStatus {
@@ -574,10 +531,8 @@ impl Store for SqliteStore {
                         generation: r.get::<_, i64>(1)? as u64,
                         at: r.get(2)?,
                     })
-                })
-                .map_err(backend)?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(backend)?;
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
         })
         .await

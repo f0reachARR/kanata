@@ -37,6 +37,34 @@ pub const HOP_BY_HOP: &[&str] = &[
     "upgrade",
 ];
 
+/// The headers a message's `Connection` header names, lowercased: they are hop-by-hop too
+/// (RFC 9110 §7.6.1). Never `host` or `content-length`, which the proxy sets or frames itself.
+pub fn connection_options<'a>(values: impl IntoIterator<Item = &'a [u8]>) -> Vec<String> {
+    values
+        .into_iter()
+        .flat_map(|v| v.split(|b| *b == b','))
+        .filter_map(|name| std::str::from_utf8(name.trim_ascii()).ok())
+        .map(str::to_ascii_lowercase)
+        .filter(|n| !n.is_empty() && n != "host" && n != "content-length")
+        .collect()
+}
+
+/// Removes the hop-by-hop headers of a message, and the ones its `Connection` header names.
+pub fn strip_hop_by_hop(headers: &mut http::HeaderMap) {
+    let named = connection_options(
+        headers
+            .get_all(http::header::CONNECTION)
+            .iter()
+            .map(|v| v.as_bytes()),
+    );
+    for name in HOP_BY_HOP {
+        headers.remove(*name);
+    }
+    for name in named {
+        headers.remove(name.as_str());
+    }
+}
+
 /// Headers dropped from a broker's answer: kanata frames the message itself.
 pub const BROKER_DROPPED: &[&str] = &["host", "content-encoding", "content-length", "trailer"];
 
@@ -401,4 +429,30 @@ async fn send_whole(
                 error: "the upstream did not answer in time".into(),
             })
         })
+}
+
+#[cfg(test)]
+mod hop_by_hop_tests {
+    use super::*;
+
+    #[test]
+    fn strips_hop_by_hop_and_named_headers() {
+        let mut headers = http::HeaderMap::new();
+        headers.append("connection", "keep-alive, X-Secret".parse().unwrap());
+        headers.append("connection", "x-other".parse().unwrap());
+        for name in [
+            "x-secret",
+            "x-other",
+            "keep-alive",
+            "proxy-authenticate",
+            "content-length",
+        ] {
+            headers.insert(name, "1".parse().unwrap());
+        }
+        headers.insert("content-type", "text/plain".parse().unwrap());
+        strip_hop_by_hop(&mut headers);
+        let mut left: Vec<_> = headers.keys().map(|n| n.as_str()).collect();
+        left.sort();
+        assert_eq!(left, ["content-length", "content-type"]);
+    }
 }

@@ -217,9 +217,9 @@ mod tests {
 
     use bytes::Bytes;
     use http_body_util::Full;
-    use hyper_util::rt::TokioIo;
 
     use super::*;
+    use crate::testing::{request, serve_http};
 
     #[test]
     fn parses_refs() {
@@ -294,35 +294,9 @@ mod tests {
             .unwrap())
     }
 
-    fn request(reference: &str) -> ResolveRequest {
-        ResolveRequest {
-            secret: "s".into(),
-            reference: reference.into(),
-            field: None,
-            client: "c".into(),
-            profile: "p".into(),
-            ruleset: "r".into(),
-            slot: "x".into(),
-            keys: Default::default(),
-            placeholders: Default::default(),
-        }
-    }
-
     #[tokio::test]
     async fn reads_fields_through_connect() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            loop {
-                let (stream, _) = listener.accept().await.unwrap();
-                tokio::spawn(
-                    hyper::server::conn::http1::Builder::new().serve_connection(
-                        TokioIo::new(stream),
-                        hyper::service::service_fn(connect),
-                    ),
-                );
-            }
-        });
+        let addr = serve_http(connect).await;
         let provider =
             OnePasswordProvider::new(&format!("http://{addr}"), "test-token".into(), None).unwrap();
         let value = |a: Answer| match a {

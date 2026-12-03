@@ -8,7 +8,6 @@ use std::sync::{Arc, Mutex};
 
 use common::{send, start_upstream};
 use kanata::server::{self, Running};
-use kanata::settings::Settings;
 use kanata_secrets::grpc::pb;
 
 const TOKEN: &str = "real-broker-token-5678";
@@ -314,39 +313,11 @@ impl Env {
     }
 
     async fn placeholders(&self) -> Vec<serde_json::Value> {
-        let reply = send(
-            self.running.http[0],
-            None,
-            "proxy.internal",
-            "GET",
-            "/v1/placeholders",
-            &[],
-            "",
-        )
-        .await;
-        reply.body["placeholders"].as_array().unwrap().clone()
+        common::placeholders(self.running.http[0]).await
     }
 
     async fn placeholder(&self, slot: &str) -> String {
-        let reply = send(
-            self.running.http[0],
-            None,
-            "proxy.internal",
-            "GET",
-            "/v1/placeholders",
-            &[],
-            "",
-        )
-        .await;
-        reply.body["placeholders"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|p| p["slot"] == slot)
-            .unwrap()["placeholder"]
-            .as_str()
-            .unwrap()
-            .to_string()
+        common::placeholder(self.running.http[0], slot).await
     }
 }
 
@@ -430,38 +401,30 @@ async fn start() -> Env {
     let socket = dir.path().join("broker.sock");
     let broker = Broker::default();
     serve(broker.clone(), &socket);
-    let config = dir.path().join("config.toml");
-    std::fs::write(
-        &config,
-        CONFIG.replace("BROKER", &socket.display().to_string()),
-    )
-    .unwrap();
-    let settings: Settings = toml::from_str(&format!(
-        r#"
-state_dir = "{state}"
+    let settings = common::settings(
+        dir.path(),
+        &CONFIG.replace("BROKER", &socket.display().to_string()),
+        &format!(
+            r#"
 mode = "static"
-config_file = "{config}"
 [listen]
 http = ["127.0.0.1:0"]
 https = ["127.0.0.1:0"]
 interception = "none"
 [admin]
-socket = "{dir}/admin.sock"
+socket = "{{dir}}/admin.sock"
 [private]
 allow = ["127.0.0.0/8"]
 [upstream]
 ca = ["{cert}"]
 connect_to = ["localhost:443={tls}"]
 [log]
-file = "{dir}/requests.jsonl"
+file = "{{dir}}/requests.jsonl"
 "#,
-        state = dir.path().join("state").display(),
-        config = config.display(),
-        dir = dir.path().display(),
-        cert = upstream.cert.display(),
-        tls = upstream.tls,
-    ))
-    .unwrap();
+            cert = upstream.cert.display(),
+            tls = upstream.tls,
+        ),
+    );
     let running = server::start(settings).await.unwrap();
     Env {
         running,

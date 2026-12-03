@@ -1619,6 +1619,7 @@ dependencies = [
  "serde",
  "serde_json",
  "toml",
+ "zeroize",
 ]
 
 [[package]]
@@ -1650,7 +1651,7 @@ dependencies = [
  "tonic-health",
  "tonic-prost",
  "tonic-prost-build",
- "tower-service",
+ "tower",
  "tracing",
  "zeroize",
 ]

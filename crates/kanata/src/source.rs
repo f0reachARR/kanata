@@ -1,5 +1,6 @@
 //! Where the configuration comes from: the file in `static` mode, the admin API in `managed` mode.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -8,6 +9,16 @@ use kanata_policy::Config;
 
 use crate::settings::ConfigMode;
 use crate::state::{App, CommitError};
+
+/// Parses a configuration file: TOML, or JSON by extension (as the admin API exports it).
+pub fn parse_config(path: &Path, text: &str) -> Result<Config> {
+    let config = if path.extension().is_some_and(|e| e == "json") {
+        Config::from_json(text.as_bytes())
+    } else {
+        Config::from_toml(text)
+    };
+    config.map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
+}
 
 /// Reads the configuration file and commits it when it differs from the store's.
 pub async fn sync_file(app: &App) -> Result<()> {
@@ -19,8 +30,7 @@ pub async fn sync_file(app: &App) -> Result<()> {
     let text = tokio::fs::read_to_string(path)
         .await
         .with_context(|| format!("read {}", path.display()))?;
-    let config =
-        Config::from_toml(&text).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+    let config = parse_config(path, &text)?;
     // An unchanged file is still validated: the settings it is checked against may have changed
     // since it was stored.
     let unchanged = app
@@ -98,5 +108,18 @@ pub async fn reload(app: &App) {
     }
     if let Err(error) = sync_file(app).await {
         tracing::error!("keeping the current configuration: {error:#}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_toml_or_json_by_extension() {
+        let toml = parse_config(Path::new("c.toml"), "api_version = \"v1\"\n").unwrap();
+        let json = parse_config(Path::new("c.json"), r#"{"api_version": "v1"}"#).unwrap();
+        assert_eq!(toml, json);
+        assert!(parse_config(Path::new("c.toml"), r#"{"api_version": "v1"}"#).is_err());
     }
 }

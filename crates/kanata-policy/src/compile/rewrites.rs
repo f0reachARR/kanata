@@ -41,9 +41,7 @@ fn check_slot_field_sources(
         }
         let not_grpc = slot.assignment.iter().any(|e| {
             config
-                .secrets
-                .get(&e.secret)
-                .and_then(|s| config.secret_sources.get(&s.source))
+                .source_of(&e.secret)
                 .is_some_and(|src| src.kind != SourceType::Grpc)
         });
         if not_grpc {
@@ -69,9 +67,7 @@ fn check_assignment(
         let single = rw.assignment.len() == 1 && rw.assignment[0].when.is_empty();
         let grpc = rw.assignment.iter().all(|e| {
             config
-                .secrets
-                .get(&e.secret)
-                .and_then(|s| config.secret_sources.get(&s.source))
+                .source_of(&e.secret)
                 .is_some_and(|src| src.kind == SourceType::Grpc)
         });
         if !single || !grpc {
@@ -97,12 +93,7 @@ fn check_connection_rules(
     scope: &dyn Fn(Issue) -> Issue,
 ) {
     for rule in &effective.rules {
-        if rule.action.is_connection_level()
-            && rule
-                .hosts
-                .iter()
-                .any(|a| rw.hosts.iter().any(|b| hosts_overlap(a, b)))
-        {
+        if rule.action.is_connection_level() && lists_overlap(&rule.hosts, &rw.hosts) {
             report.error(scope(
                 Issue::new(
                     "connection-rule-overlap",

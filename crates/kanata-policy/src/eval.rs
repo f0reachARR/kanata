@@ -468,11 +468,7 @@ impl Effective {
         readings: &[Vec<String>],
         path_and_query: &str,
     ) -> Result<Option<&CompiledRewrite>, &CompiledRewrite> {
-        let find = |reading: &[String]| {
-            self.rewrites
-                .iter()
-                .find(|rw| rw.owns(host, std::slice::from_ref(&reading.to_vec())))
-        };
+        let find = |reading: &[String]| self.rewrites.iter().find(|rw| rw.owns(host, reading));
         let owners: Vec<Option<&CompiledRewrite>> = readings.iter().map(|r| find(r)).collect();
         let first = owners.iter().flatten().next().copied();
         if let Some(rw) = first {
@@ -524,12 +520,7 @@ impl Effective {
         let method = method.to_ascii_uppercase();
         self.injects
             .iter()
-            .filter(|i| {
-                !readings.is_empty()
-                    && readings
-                        .iter()
-                        .all(|p| i.matches(host, port, tls, &method, p, query.as_deref()))
-            })
+            .filter(|i| i.matches_all(host, port, tls, &method, &readings, query.as_deref()))
             .map(|i| i.id.as_str())
             .collect()
     }

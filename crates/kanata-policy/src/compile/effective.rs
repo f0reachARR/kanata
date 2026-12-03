@@ -162,11 +162,7 @@ fn compile_inject(
             .map(|m| m.to_ascii_uppercase())
             .collect(),
         paths: rule.paths.clone(),
-        query: rule
-            .query
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect(),
+        query: rule.query.clone().into_iter().collect(),
         location: rule.location,
         header: rule.header.as_ref().map(|h| h.to_ascii_lowercase()),
         param: rule.param.clone(),
@@ -259,7 +255,6 @@ fn activate_slot(
 pub(super) fn check_effective(
     effective: &Effective,
     config: &Config,
-    _settings: &Settings,
     report: &mut Report,
     client: Option<&str>,
 ) {

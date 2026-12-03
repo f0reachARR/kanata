@@ -9,15 +9,15 @@ use tokio::sync::OnceCell;
 use tokio::time::Instant;
 
 use crate::{
-    Answer, FetchError, HttpAnswer, Provider, ResolveRequest, RewriteAnswer, RewriteCall,
-    RewriteKind, Value,
+    Answer, CacheHint, FetchError, HttpAnswer, Provider, ResolveRequest, RewriteAnswer,
+    RewriteCall, RewriteKind, Value,
 };
 
 mod guards;
 
 pub use guards::ExchangeGuard;
 
-use guards::{Admission, FlightGuard, RewriteSlot, TargetLock, Waiter};
+use guards::{FlightGuard, Slot, TargetLock, Waiter};
 
 /// Per-source settings.
 #[derive(Debug, Clone, PartialEq)]
@@ -199,6 +199,30 @@ struct Bucket {
     running: usize,
 }
 
+impl Bucket {
+    /// Refills the bucket, then takes a token and a running slot if both are left.
+    fn take(&mut self, rate: f64, burst: f64, max_running: usize, now: Instant) -> bool {
+        let elapsed = now.duration_since(self.at).as_secs_f64();
+        self.tokens = (self.tokens + elapsed * rate).min(burst);
+        self.at = now;
+        if self.tokens < 1.0 || self.running >= max_running {
+            return false;
+        }
+        self.tokens -= 1.0;
+        self.running += 1;
+        true
+    }
+
+    /// Gives back a running slot (not the token).
+    fn release(&mut self) {
+        self.running = self.running.saturating_sub(1);
+    }
+}
+
+/// What a limit counts: a client's fetches from per-request sources (no kind), or its
+/// rewrites of a kind.
+type LimitKey = (String, Option<RewriteKind>);
+
 /// One fetch shared by concurrent callers.
 #[derive(Default)]
 struct Flight {
@@ -216,9 +240,8 @@ struct Inner {
     /// When a secret's values were last dropped, per secret, and per client for per-request
     /// sources.
     last_refresh: Mutex<HashMap<(String, Option<String>), Instant>>,
-    buckets: Mutex<HashMap<String, Bucket>>,
-    /// Rewrite limits, per client and kind.
-    rewrite_buckets: Mutex<HashMap<(String, RewriteKind), Bucket>>,
+    /// Fetch and rewrite limits, per client and kind.
+    buckets: Mutex<HashMap<LimitKey, Bucket>>,
     /// One exchange at a time per (source, ref, client).
     exchanges: Mutex<HashMap<(String, String, String), Arc<TargetLock>>>,
     limits: Limits,
@@ -234,6 +257,14 @@ impl Default for Secrets {
     fn default() -> Self {
         Self::new(Limits::default())
     }
+}
+
+/// `ttl` cut by what the source said about caching its answer.
+fn hinted(ttl: Duration, hint: &CacheHint) -> Duration {
+    if hint.no_store {
+        return Duration::ZERO;
+    }
+    hint.ttl.map_or(ttl, |h| ttl.min(h))
 }
 
 /// Longer than anything is kept: times further away are cut to this.
@@ -272,7 +303,6 @@ impl Secrets {
                 status: Mutex::default(),
                 last_refresh: Mutex::default(),
                 buckets: Mutex::default(),
-                rewrite_buckets: Mutex::default(),
                 exchanges: Mutex::default(),
                 limits,
             }),
@@ -355,9 +385,8 @@ impl Secrets {
     /// Drops what was cached for a client (its definition changed or it was removed).
     pub fn drop_client(&self, client: &str) {
         self.inner.drop_where(|k| k.client() == Some(client));
-        self.inner.buckets.lock().expect("lock").remove(client);
         self.inner
-            .rewrite_buckets
+            .buckets
             .lock()
             .expect("lock")
             .retain(|(c, _), _| c != client);
@@ -392,7 +421,7 @@ impl Secrets {
         source: &str,
         call: RewriteCall,
     ) -> Result<RewriteAnswer, FetchError> {
-        let _slot = RewriteSlot::admit(&self.inner, (call.client.clone(), call.kind))?;
+        let _slot = Inner::admit(&self.inner, (call.client.clone(), Some(call.kind)))?;
         self.rewrite_step(source, call).await
     }
 
@@ -415,14 +444,7 @@ impl Secrets {
         source: &str,
         call: RewriteCall,
     ) -> Result<RewriteAnswer, FetchError> {
-        let source = self
-            .inner
-            .sources
-            .read()
-            .expect("lock")
-            .get(source)
-            .cloned()
-            .ok_or_else(|| FetchError::UnknownSource(source.to_string()))?;
+        let source = self.inner.source(source)?;
         tokio::time::timeout(
             source.settings.rewrite_timeout,
             source.provider.rewrite(call),
@@ -493,6 +515,15 @@ impl Secrets {
 }
 
 impl Inner {
+    fn source(&self, name: &str) -> Result<Arc<Source>, FetchError> {
+        self.sources
+            .read()
+            .expect("lock")
+            .get(name)
+            .cloned()
+            .ok_or_else(|| FetchError::UnknownSource(name.to_string()))
+    }
+
     /// Drops cached answers and fetches in flight whose key matches. Fetches already running
     /// for them store nothing, and later callers start a new fetch instead of joining them.
     fn drop_where(&self, matches: impl Fn(&CacheKey) -> bool) {
@@ -514,13 +545,7 @@ impl Inner {
         source_name: &str,
         request: &ResolveRequest,
     ) -> Result<Fetched, FetchError> {
-        let source = self
-            .sources
-            .read()
-            .expect("lock")
-            .get(source_name)
-            .cloned()
-            .ok_or_else(|| FetchError::UnknownSource(source_name.to_string()))?;
+        let source = self.source(source_name)?;
         let per_request = source.provider.per_request();
         let key = if per_request {
             // Placeholders are not part of the key: they change only with a purge of the
@@ -551,7 +576,7 @@ impl Inner {
                         now >= entry.refresh_after && matches!(entry.cached, Cached::Value(_));
                     let cached = entry.cached.clone();
                     drop(cache);
-                    self.count(&request.secret, true);
+                    self.count_hit(&request.secret);
                     if background {
                         self.clone()
                             .spawn_refresh(source.clone(), key.clone(), request.clone());
@@ -570,11 +595,7 @@ impl Inner {
 
         // Released when the fetch ends or the caller goes away (the request was cancelled).
         let admission = if per_request {
-            self.admit(&request.client)?;
-            Some(Admission {
-                inner: &self,
-                client: &request.client,
-            })
+            Some(Inner::admit(&self, (request.client.clone(), None))?)
         } else {
             None
         };
@@ -653,13 +674,7 @@ impl Inner {
         let limits = &self.limits;
         let (cached, ttl, hard_until) = match answer {
             Ok((Answer::Value(value), hint)) => {
-                let mut ttl = settings.ttl;
-                if let Some(h) = hint.ttl {
-                    ttl = ttl.min(h);
-                }
-                if hint.no_store {
-                    ttl = Duration::ZERO;
-                }
+                let mut ttl = hinted(settings.ttl, &hint);
                 let hard_until = match value.expires_at {
                     Some(exp) if exp <= SystemTime::now() => {
                         self.record_error(&request.secret, "the value has already expired");
@@ -678,15 +693,12 @@ impl Inner {
                 (Cached::Value(Arc::new(value)), ttl, hard_until)
             }
             Ok((answer @ (Answer::NoValue(_) | Answer::Respond(_)), hint)) => {
-                let mut ttl = limits
-                    .negative_ttl
-                    .min(settings.ttl.max(Duration::from_secs(1)));
-                if let Some(h) = hint.ttl {
-                    ttl = ttl.min(h);
-                }
-                if hint.no_store {
-                    ttl = Duration::ZERO;
-                }
+                let ttl = hinted(
+                    limits
+                        .negative_ttl
+                        .min(settings.ttl.max(Duration::from_secs(1))),
+                    &hint,
+                );
                 let cached = match answer {
                     Answer::Respond(response) => Cached::Respond(Arc::new(response)),
                     Answer::NoValue(reason) => Cached::NoValue(reason),
@@ -760,72 +772,54 @@ impl Inner {
         s.last_error_at = Some(SystemTime::now());
     }
 
-    fn count(&self, secret: &str, hit: bool) {
-        if hit {
-            self.status
-                .lock()
-                .expect("lock")
-                .entry(secret.to_string())
-                .or_default()
-                .cache_hits += 1;
-        }
+    fn count_hit(&self, secret: &str) {
+        self.status
+            .lock()
+            .expect("lock")
+            .entry(secret.to_string())
+            .or_default()
+            .cache_hits += 1;
     }
 
-    /// Token bucket and concurrency limit per client for per-request sources.
-    fn admit(&self, client: &str) -> Result<(), FetchError> {
+    /// Takes a slot of the token bucket and concurrency limit of a client (and kind of
+    /// rewrite), given back when the slot is dropped.
+    fn admit(self: &Arc<Self>, key: LimitKey) -> Result<Slot, FetchError> {
         let limits = &self.limits;
-        let now = Instant::now();
-        let mut buckets = self.buckets.lock().expect("lock");
-        let bucket = buckets.entry(client.to_string()).or_insert(Bucket {
-            tokens: limits.burst_per_client,
-            at: now,
-            running: 0,
-        });
-        let elapsed = now.duration_since(bucket.at).as_secs_f64();
-        bucket.tokens =
-            (bucket.tokens + elapsed * limits.rate_per_client).min(limits.burst_per_client);
-        bucket.at = now;
-        if bucket.tokens < 1.0 || bucket.running >= limits.concurrency_per_client {
-            return Err(FetchError::RateLimited);
-        }
-        bucket.tokens -= 1.0;
-        bucket.running += 1;
-        Ok(())
-    }
-
-    /// Token bucket and concurrency limit per client and kind for rewrites.
-    fn admit_rewrite(&self, key: &(String, RewriteKind)) -> Result<(), FetchError> {
-        let limits = &self.limits;
-        let (rate, burst, concurrency) = match key.1 {
-            RewriteKind::Exchange => (
+        let (rate, burst, max_running) = match key.1 {
+            None => (
+                limits.rate_per_client,
+                limits.burst_per_client,
+                limits.concurrency_per_client,
+            ),
+            Some(RewriteKind::Exchange) => (
                 limits.exchange_rate,
                 limits.exchange_burst,
                 limits.exchange_concurrency,
             ),
-            RewriteKind::Sign => (limits.sign_rate, limits.sign_burst, limits.sign_concurrency),
+            Some(RewriteKind::Sign) => {
+                (limits.sign_rate, limits.sign_burst, limits.sign_concurrency)
+            }
         };
         let now = Instant::now();
-        let mut buckets = self.rewrite_buckets.lock().expect("lock");
+        let mut buckets = self.buckets.lock().expect("lock");
         let bucket = buckets.entry(key.clone()).or_insert(Bucket {
             tokens: burst,
             at: now,
             running: 0,
         });
-        let elapsed = now.duration_since(bucket.at).as_secs_f64();
-        bucket.tokens = (bucket.tokens + elapsed * rate).min(burst);
-        bucket.at = now;
-        if bucket.tokens < 1.0 || bucket.running >= concurrency {
+        if !bucket.take(rate, burst, max_running, now) {
             return Err(FetchError::RateLimited);
         }
-        bucket.tokens -= 1.0;
-        bucket.running += 1;
-        Ok(())
+        Ok(Slot {
+            inner: self.clone(),
+            key,
+        })
     }
 
-    fn release(&self, client: &str) {
-        // Called by `Admission` on drop.
-        if let Some(b) = self.buckets.lock().expect("lock").get_mut(client) {
-            b.running = b.running.saturating_sub(1);
+    /// Called by [`Slot`] on drop.
+    fn release(&self, key: &LimitKey) {
+        if let Some(b) = self.buckets.lock().expect("lock").get_mut(key) {
+            b.release();
         }
     }
 }

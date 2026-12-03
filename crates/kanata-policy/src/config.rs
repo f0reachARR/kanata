@@ -48,17 +48,16 @@ impl Config {
     pub fn client(&self, name: &str) -> Option<&Client> {
         self.clients.iter().find(|c| c.name == name)
     }
+
+    /// The source of a secret, when both exist.
+    pub fn source_of(&self, secret: &str) -> Option<&SecretSource> {
+        self.secret_sources.get(&self.secrets.get(secret)?.source)
+    }
 }
 
 /// `api_version`. Only [`API_VERSION`] is accepted.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ApiVersion;
-
-impl Default for ApiVersion {
-    fn default() -> Self {
-        Self
-    }
-}
 
 impl Serialize for ApiVersion {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
@@ -275,14 +274,22 @@ impl Slot {
     /// The placeholder formats by field: one with the empty field name for a slot without
     /// fields.
     pub fn formats(&self) -> Vec<(&str, &str)> {
-        match &self.placeholder {
-            Some(format) => vec![("", format.as_str())],
-            None => self
-                .fields
-                .iter()
-                .map(|(f, p)| (f.as_str(), p.as_str()))
-                .collect(),
-        }
+        slot_formats(self.placeholder.as_deref(), &self.fields)
+    }
+}
+
+/// The placeholder formats by field of a slot with either one `placeholder` or `fields`: the
+/// placeholder under the empty field name, or every field.
+pub(crate) fn slot_formats<'s>(
+    placeholder: Option<&'s str>,
+    fields: &'s BTreeMap<String, String>,
+) -> Vec<(&'s str, &'s str)> {
+    match placeholder {
+        Some(format) => vec![("", format)],
+        None => fields
+            .iter()
+            .map(|(f, p)| (f.as_str(), p.as_str()))
+            .collect(),
     }
 }
 

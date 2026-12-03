@@ -10,26 +10,22 @@ pub(super) struct ClientQuery {
 pub(super) async fn list_placeholders(
     State(app): State<Arc<App>>,
     Query(q): Query<ClientQuery>,
-) -> Response {
+) -> Answer {
     let snapshot = app.snapshot();
     // Issue missing placeholders of the asked client first (never for an expired client, whose
     // placeholders were dropped).
-    let expired = |name: &str| {
-        snapshot
-            .client(name)
-            .is_some_and(|c| c.expires_at.is_some_and(|t| t <= now_unix()))
-    };
     if let Some(name) = &q.client
-        && !expired(name)
-        && let Some(e) = snapshot.effective_for(name)
-        && let Err(e) = app.placeholders_for(name, e).await
+        && let ClientMatch::Client(c) = snapshot.client_named(name, now_unix())
     {
-        return error(StatusCode::SERVICE_UNAVAILABLE, e.to_string());
+        app.placeholders_for(name, &c.effective)
+            .await
+            .map_err(unavailable)?;
     }
-    let list = match app.store.placeholders(q.client.as_deref()).await {
-        Ok(l) => l,
-        Err(e) => return error(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
-    };
+    let list = app
+        .store
+        .placeholders(q.client.as_deref())
+        .await
+        .map_err(unavailable)?;
     let items: Vec<Value> = list
         .into_iter()
         .map(|(key, value)| {
@@ -52,7 +48,7 @@ pub(super) async fn list_placeholders(
             item
         })
         .collect();
-    Json(json!({ "placeholders": items })).into_response()
+    Ok(Json(json!({ "placeholders": items })).into_response())
 }
 
 /// Registers an already issued placeholder (taking over from another system).
@@ -70,51 +66,49 @@ pub(super) async fn register_placeholder(
     State(app): State<Arc<App>>,
     ConnectInfo(peer): ConnectInfo<Peer>,
     Json(input): Json<RegisterInput>,
-) -> Response {
+) -> Answer {
     let snapshot = app.snapshot();
     // Only for a client that exists now: placeholders of removed and expired clients are dropped,
     // and a value registered for a name nobody uses would go to whoever is created with it.
-    match snapshot.client(&input.client) {
-        None => {
-            return error(
-                StatusCode::NOT_FOUND,
-                format!("no client {:?}", input.client),
-            );
-        }
-        Some(c) if c.expires_at.is_some_and(|t| t <= now_unix()) => {
-            return error(
+    match snapshot.client_named(&input.client, now_unix()) {
+        ClientMatch::Client(_) => {}
+        ClientMatch::Expired(_) => {
+            return Err(error(
                 StatusCode::CONFLICT,
                 format!("client {:?} has expired", input.client),
-            );
+            ));
         }
-        Some(_) => {}
+        ClientMatch::Unknown => {
+            return Err(error(
+                StatusCode::NOT_FOUND,
+                format!("no client {:?}", input.client),
+            ));
+        }
     }
-    let Some((ruleset, slot)) = input.slot.split_once('.') else {
-        return error(StatusCode::BAD_REQUEST, "slot must be <ruleset>.<slot>");
-    };
-    let Some(slot) = snapshot
+    let (ruleset, slot) = input
+        .slot
+        .split_once('.')
+        .ok_or_else(|| error(StatusCode::BAD_REQUEST, "slot must be <ruleset>.<slot>"))?;
+    let slot = snapshot
         .config
         .rulesets
         .get(ruleset)
         .and_then(|r| r.slots.get(slot))
-    else {
-        return error(StatusCode::NOT_FOUND, format!("no slot {}", input.slot));
-    };
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, format!("no slot {}", input.slot)))?;
     // `field` is empty for a slot without fields, and one of its fields otherwise.
-    let Some(format) = slot
+    let format = slot
         .formats()
         .into_iter()
         .find(|(f, _)| *f == input.field)
         .map(|(_, p)| p.to_string())
-    else {
-        return error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            format!("slot {} has no field {:?}", input.slot, input.field),
-        );
-    };
-    if let Err(message) = check_registered(&format, &input.placeholder) {
-        return error(StatusCode::UNPROCESSABLE_ENTITY, message);
-    }
+        .ok_or_else(|| {
+            error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("slot {} has no field {:?}", input.slot, input.field),
+            )
+        })?;
+    check_registered(&format, &input.placeholder)
+        .map_err(|message| error(StatusCode::UNPROCESSABLE_ENTITY, message))?;
     // No placeholder may contain another, or be contained in another.
     if let Ok(all) = app.store.placeholders(None).await
         && let Some((other, _)) = all.iter().find(|(k, v)| {
@@ -122,35 +116,32 @@ pub(super) async fn register_placeholder(
                 && (v.contains(&input.placeholder) || input.placeholder.contains(v.as_str()))
         })
     {
-        return error(
+        return Err(error(
             StatusCode::CONFLICT,
             format!("the placeholder overlaps one of client {:?}", other.client),
-        );
+        ));
     }
     let key = PlaceholderKey {
         client: input.client.clone(),
         slot: input.slot.clone(),
         field: input.field.clone(),
     };
-    match app
-        .store
+    app.store
         .placeholder_register(&key, &input.placeholder)
         .await
-    {
-        Ok(()) => {
-            app.placeholders.forget(&input.client);
-            tracing::info!(actor = %peer.actor(), client = %input.client, slot = %input.slot, "registered a placeholder");
-            Json(json!({ "registered": true })).into_response()
-        }
-        Err(kanata_store::Error::Exists) => error(
-            StatusCode::CONFLICT,
-            "another placeholder is registered for the slot",
-        ),
-        Err(kanata_store::Error::Duplicate) => {
-            error(StatusCode::CONFLICT, "the placeholder is already used")
-        }
-        Err(e) => error(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
-    }
+        .map_err(|e| match e {
+            kanata_store::Error::Exists => error(
+                StatusCode::CONFLICT,
+                "another placeholder is registered for the slot",
+            ),
+            kanata_store::Error::Duplicate => {
+                error(StatusCode::CONFLICT, "the placeholder is already used")
+            }
+            e => unavailable(e),
+        })?;
+    app.placeholders.forget(&input.client);
+    tracing::info!(actor = %peer.actor(), client = %input.client, slot = %input.slot, "registered a placeholder");
+    Ok(Json(json!({ "registered": true })).into_response())
 }
 
 /// A registered placeholder must fit the slot's format with at least 16 random characters.

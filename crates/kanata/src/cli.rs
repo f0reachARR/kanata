@@ -41,8 +41,7 @@ impl AdminClient {
 
     /// A client for `https://host:port` that trusts `ca` and presents `cert` and `key`.
     pub fn tls(url: &str, ca: &Path, cert: &Path, key: &Path) -> Result<Self> {
-        use rustls::pki_types::pem::PemObject as _;
-        use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+        use rustls::pki_types::ServerName;
         let addr = url
             .strip_prefix("https://")
             .context("the admin URL must be https://host:port")?
@@ -53,16 +52,9 @@ impl AdminClient {
             None => bail!("the admin URL needs a port"),
         };
         let mut roots = rustls::RootCertStore::empty();
-        for c in
-            CertificateDer::pem_file_iter(ca).with_context(|| format!("read {}", ca.display()))?
-        {
-            roots.add(c?)?;
-        }
-        let chain = CertificateDer::pem_file_iter(cert)
-            .with_context(|| format!("read {}", cert.display()))?
-            .collect::<Result<Vec<_>, _>>()?;
-        let key =
-            PrivateKeyDer::from_pem_file(key).with_context(|| format!("read {}", key.display()))?;
+        crate::pem::add_roots(&mut roots, ca)?;
+        let chain = crate::pem::certs(cert)?;
+        let key = crate::pem::key(key)?;
         let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
@@ -172,12 +164,7 @@ impl AdminClient {
 /// Reads a configuration file (TOML, or JSON by extension).
 pub fn read_config(path: &Path) -> Result<Config> {
     let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-    let config = if path.extension().is_some_and(|e| e == "json") {
-        Config::from_json(text.as_bytes())
-    } else {
-        Config::from_toml(&text)
-    };
-    config.map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
+    crate::source::parse_config(path, &text)
 }
 
 fn print_json(value: &Value) {
@@ -277,18 +264,9 @@ pub async fn diff(client: &AdminClient, path: &Path) -> Result<bool> {
         bail!("cannot read the configuration: {}", current.body);
     }
     let mut changed = false;
-    for kind in ["secret_sources", "secrets", "rulesets", "profiles"] {
-        let old = current
-            .body
-            .get(kind)
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        let new = new
-            .get(kind)
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
+    for kind in crate::admin::KINDS {
+        let old = crate::admin::resources(&current.body, kind);
+        let new = crate::admin::resources(&new, kind);
         let names: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
         for name in names {
             match (old.get(name), new.get(name)) {
@@ -299,33 +277,6 @@ pub async fn diff(client: &AdminClient, path: &Path) -> Result<bool> {
             }
             changed = true;
         }
-    }
-    let clients = |v: &Value| -> Vec<(String, Value)> {
-        v.get("clients")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .map(|c| (c["name"].as_str().unwrap_or("").to_string(), c.clone()))
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    let (old_clients, new_clients) = (clients(&current.body), clients(&new));
-    let names: BTreeSet<&String> = old_clients
-        .iter()
-        .chain(&new_clients)
-        .map(|(n, _)| n)
-        .collect();
-    for name in names {
-        let a = old_clients.iter().find(|(n, _)| n == name).map(|(_, v)| v);
-        let b = new_clients.iter().find(|(n, _)| n == name).map(|(_, v)| v);
-        match (a, b) {
-            (None, Some(_)) => println!("+ clients.{name}"),
-            (Some(_), None) => println!("- clients.{name}"),
-            (Some(a), Some(b)) if a != b => println!("~ clients.{name}"),
-            _ => continue,
-        }
-        changed = true;
     }
     if !changed {
         println!("no changes");

@@ -8,6 +8,7 @@ use anyhow::{Context as _, Result};
 use bytes::Bytes;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::net::TcpStream;
+use tokio_util::either::Either;
 
 use super::{ConnCtx, Prefixed};
 use kanata_policy::eval::OpenConnection;
@@ -41,25 +42,6 @@ pub(super) async fn serve_http(ctx: Arc<ConnCtx>, stream: TcpStream, buf: Vec<u8
         })
     };
     let idle = app.settings.limits.idle_timeout.0;
-    // Serves a connection until it ends or is cancelled. A connection with no request in flight
-    // for `idle` is shut down gracefully: HTTP/1 has its own deadline for the next request head,
-    // but an HTTP/2 connection answering keep-alive pings would otherwise stay open forever.
-    macro_rules! serve {
-        ($conn:expr) => {{
-            let mut conn = std::pin::pin!($conn);
-            let mut closing = false;
-            loop {
-                tokio::select! {
-                    r = conn.as_mut() => break r.map_err(|e| anyhow::anyhow!("{e}"))?,
-                    _ = guard.cancel.cancelled() => break,
-                    _ = activity.idle_for(idle), if !closing => {
-                        conn.as_mut().graceful_shutdown();
-                        closing = true;
-                    }
-                }
-            }
-        }};
-    }
     let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
     // A request head must arrive in time. hyper starts this deadline as soon as a kept-alive
     // connection waits for its next request, so it also closes idle connections.
@@ -72,7 +54,7 @@ pub(super) async fn serve_http(ctx: Arc<ConnCtx>, stream: TcpStream, buf: Vec<u8
         .timer(hyper_util::rt::TokioTimer::new())
         .keep_alive_interval(Some(std::time::Duration::from_secs(30)))
         .keep_alive_timeout(timeout);
-    if is_tls {
+    let io = if is_tls {
         let tls = tokio::time::timeout(
             timeout,
             tokio_rustls::TlsAcceptor::from(app.tls_server_config()).accept(io),
@@ -80,11 +62,25 @@ pub(super) async fn serve_http(ctx: Arc<ConnCtx>, stream: TcpStream, buf: Vec<u8
         .await
         .context("TLS handshake timed out")?
         .context("TLS handshake")?;
-        let conn = builder.serve_connection_with_upgrades(TokioIo::new(tls), service);
-        serve!(conn);
+        Either::Left(tls)
     } else {
-        let conn = builder.serve_connection_with_upgrades(TokioIo::new(io), service);
-        serve!(conn);
+        Either::Right(io)
+    };
+    // Serves the connection until it ends or is cancelled. A connection with no request in
+    // flight for `idle` is shut down gracefully: HTTP/1 has its own deadline for the next request
+    // head, but an HTTP/2 connection answering keep-alive pings would otherwise stay open forever.
+    let conn = builder.serve_connection_with_upgrades(TokioIo::new(io), service);
+    let mut conn = std::pin::pin!(conn);
+    let mut closing = false;
+    loop {
+        tokio::select! {
+            r = conn.as_mut() => break r.map_err(|e| anyhow::anyhow!("{e}"))?,
+            _ = guard.cancel.cancelled() => break,
+            _ = activity.idle_for(idle), if !closing => {
+                conn.as_mut().graceful_shutdown();
+                closing = true;
+            }
+        }
     }
     Ok(())
 }

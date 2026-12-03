@@ -3,6 +3,7 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use ipnet::IpNet;
@@ -109,37 +110,33 @@ impl Default for Listen {
     }
 }
 
+/// Where the admin API listens, and the CLI connects, by default.
+pub const DEFAULT_ADMIN_SOCKET: &str = "/run/kanata/admin.sock";
+
+/// The settings file the proxy reads by default.
+pub const DEFAULT_SETTINGS: &str = "/etc/kanata/kanata.toml";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct Admin {
     /// The admin API's Unix socket (mode 600).
-    #[serde(default = "default_admin_socket")]
     pub socket: PathBuf,
     /// Health checks and metrics (`/healthz`, `/readyz`, `/metrics`) over plain HTTP.
-    #[serde(default)]
     pub metrics: Option<SocketAddr>,
     /// The admin API over TCP with mutual TLS (optional). Needs `tls_cert`, `tls_key` and
     /// `client_ca`; every caller must present a certificate signed by `client_ca`.
-    #[serde(default)]
     pub listen: Option<SocketAddr>,
     /// The server certificate chain and key (PEM).
-    #[serde(default)]
     pub tls_cert: Option<PathBuf>,
-    #[serde(default)]
     pub tls_key: Option<PathBuf>,
     /// The CA certificates that sign callers' certificates (PEM).
-    #[serde(default)]
     pub client_ca: Option<PathBuf>,
-}
-
-fn default_admin_socket() -> PathBuf {
-    "/run/kanata/admin.sock".into()
 }
 
 impl Default for Admin {
     fn default() -> Self {
         Self {
-            socket: default_admin_socket(),
+            socket: DEFAULT_ADMIN_SOCKET.into(),
             metrics: None,
             listen: None,
             tls_cert: None,
@@ -150,48 +147,23 @@ impl Default for Admin {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct Dns {
-    #[serde(default)]
     pub mode: DnsMode,
-    #[serde(default)]
     pub listen: Vec<SocketAddr>,
     /// The `fake-ip` range for IPv4.
-    #[serde(default = "default_fake_range")]
     pub range: IpNet,
     /// The `fake-ip` range for IPv6 (`AAAA` is answered only when set).
-    #[serde(default)]
     pub range6: Option<IpNet>,
-    #[serde(default = "default_ttl")]
     pub ttl: u32,
     /// Assignments per client before old ones are reused.
-    #[serde(default = "default_max_per_client")]
     pub max_per_client: usize,
     /// Queries per second per client.
-    #[serde(default = "default_dns_rate")]
     pub rate_per_client: f64,
     /// For `resolve`: the upstream resolver.
-    #[serde(default)]
     pub upstream: Option<SocketAddr>,
     /// For `resolve`: the address given for names the client cannot reach (the proxy's).
-    #[serde(default)]
     pub answer: Option<std::net::IpAddr>,
-}
-
-fn default_fake_range() -> IpNet {
-    "198.18.0.0/15".parse().expect("range")
-}
-
-fn default_ttl() -> u32 {
-    60
-}
-
-fn default_max_per_client() -> usize {
-    4096
-}
-
-fn default_dns_rate() -> f64 {
-    100.0
 }
 
 impl Default for Dns {
@@ -199,11 +171,11 @@ impl Default for Dns {
         Self {
             mode: DnsMode::Off,
             listen: vec![],
-            range: default_fake_range(),
+            range: "198.18.0.0/15".parse().expect("range"),
             range6: None,
-            ttl: default_ttl(),
-            max_per_client: default_max_per_client(),
-            rate_per_client: default_dns_rate(),
+            ttl: 60,
+            max_per_client: 4096,
+            rate_per_client: 100.0,
             upstream: None,
             answer: None,
         }
@@ -211,71 +183,55 @@ impl Default for Dns {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct Ca {
     /// The CA certificate and key (PEM). Generated in the state directory when omitted.
-    #[serde(default)]
     pub cert: Option<PathBuf>,
-    #[serde(default)]
     pub key: Option<PathBuf>,
     /// Other CA certificates still published by `/ca.pem` (while moving to a new CA).
-    #[serde(default)]
     pub publish: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct Upstream {
     /// An HTTP proxy to reach upstreams through (`http://host:port`). Names are still resolved
     /// and checked by kanata, and the proxy is asked to connect to the checked address.
-    #[serde(default)]
     pub proxy: Option<String>,
     /// Extra CA certificates (PEM files) trusted for upstream TLS.
-    #[serde(default)]
     pub ca: Vec<PathBuf>,
     /// Connect to another address for a host and port, like curl's `--connect-to`
     /// (`"example.com:443=127.0.0.1:8443"`). For development and tests; the address is still
     /// checked.
-    #[serde(default)]
     pub connect_to: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct Private {
     /// Internal ranges that may be reached anyway (loopback, link-local and the proxy's own
     /// addresses are only reachable when listed here, and then only for `allow_private` rules).
-    #[serde(default)]
     pub allow: Vec<IpNet>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct SecretAccess {
     /// Path prefixes `file` sources may read.
-    #[serde(default)]
     pub file_refs: Vec<String>,
     /// Environment variable prefixes `env` sources may read.
-    #[serde(default)]
     pub env_refs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct Log {
     /// The request log (JSON Lines). Reopened on `SIGHUP`. Standard output when omitted.
-    #[serde(default)]
     pub file: Option<PathBuf>,
     /// The audit log (admin changes, secret fetches). Standard output when omitted.
-    #[serde(default)]
     pub audit: Option<PathBuf>,
     /// Recent records kept in memory per client for `GET /v1/logs`.
-    #[serde(default = "default_memory")]
     pub memory: usize,
-}
-
-fn default_memory() -> usize {
-    1000
 }
 
 impl Default for Log {
@@ -283,70 +239,40 @@ impl Default for Log {
         Self {
             file: None,
             audit: None,
-            memory: default_memory(),
+            memory: 1000,
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct Limits {
     /// Bodies up to this size are read and inspected.
-    #[serde(default = "default_body_limit")]
     pub body_scan: usize,
     /// A request body of unknown length read for inspection that pauses this long is forwarded
     /// uninspected (a streaming request).
-    #[serde(default = "default_body_idle")]
     pub body_idle: DurationStr,
     /// How long a connection may wait for (or take to send) a request head; this also closes
     /// idle kept-alive connections.
-    #[serde(default = "default_idle")]
     pub idle_timeout: DurationStr,
     /// How long the upstream may take to answer with a response head once the request body has
     /// been sent.
-    #[serde(default = "default_upstream")]
     pub upstream_timeout: DurationStr,
     /// How long the first bytes of a connection and the TLS handshake may take.
-    #[serde(default = "default_handshake")]
     pub handshake_timeout: DurationStr,
     /// Connecting to an upstream.
-    #[serde(default = "default_connect")]
     pub connect_timeout: DurationStr,
-}
-
-fn default_body_limit() -> usize {
-    1 << 20
-}
-
-fn default_idle() -> DurationStr {
-    DurationStr(std::time::Duration::from_secs(300))
-}
-
-fn default_upstream() -> DurationStr {
-    DurationStr(std::time::Duration::from_secs(300))
-}
-
-fn default_body_idle() -> DurationStr {
-    DurationStr(std::time::Duration::from_millis(500))
-}
-
-fn default_handshake() -> DurationStr {
-    DurationStr(std::time::Duration::from_secs(10))
-}
-
-fn default_connect() -> DurationStr {
-    DurationStr(std::time::Duration::from_secs(10))
 }
 
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            body_scan: default_body_limit(),
-            body_idle: default_body_idle(),
-            upstream_timeout: default_upstream(),
-            idle_timeout: default_idle(),
-            handshake_timeout: default_handshake(),
-            connect_timeout: default_connect(),
+            body_scan: 1 << 20,
+            body_idle: DurationStr(Duration::from_millis(500)),
+            upstream_timeout: DurationStr(Duration::from_secs(300)),
+            idle_timeout: DurationStr(Duration::from_secs(300)),
+            handshake_timeout: DurationStr(Duration::from_secs(10)),
+            connect_timeout: DurationStr(Duration::from_secs(10)),
         }
     }
 }
@@ -472,6 +398,21 @@ to = "unix:/run/chloe/ask.sock"
         assert!(s.is_internal_host("ca.chloe.internal"));
         assert!(!s.policy_settings().interception);
         assert!(toml::from_str::<Settings>("state_dir = \"/x\"\nfoo = 1").is_err());
+        // A table that sets some keys keeps the defaults of the others.
+        assert_eq!(s.dns.ttl, 60);
+        assert_eq!(s.dns.range, Dns::default().range);
+        assert_eq!(s.admin.socket, Path::new(DEFAULT_ADMIN_SOCKET));
+        let s: Settings = toml::from_str(
+            "state_dir = \"/x\"\n[limits]\nbody_scan = 10\n[log]\nfile = \"/l\"\n[admin]\nmetrics = \"127.0.0.1:9\"",
+        )
+        .unwrap();
+        assert_eq!(s.limits.body_scan, 10);
+        assert_eq!(
+            s.limits.connect_timeout.0,
+            Limits::default().connect_timeout.0
+        );
+        assert_eq!(s.log.memory, 1000);
+        assert_eq!(s.admin.socket, Path::new(DEFAULT_ADMIN_SOCKET));
     }
 
     #[test]

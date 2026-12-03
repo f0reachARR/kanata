@@ -23,17 +23,18 @@ pub struct BuildContext {
 
 /// The settings of a source from its configuration.
 pub fn settings(source: &SecretSource) -> SourceSettings {
+    let defaults = SourceSettings::default();
     let default_timeout = match source.kind {
         SourceType::Grpc => Duration::from_secs(2),
-        _ => Duration::from_secs(5),
+        _ => defaults.timeout,
     };
     SourceSettings {
-        ttl: source.cache_ttl.map_or(Duration::from_secs(300), |d| d.0),
+        ttl: source.cache_ttl.map_or(defaults.ttl, |d| d.0),
         max_stale: source.max_stale.map(|d| d.0),
         timeout: source.timeout.map_or(default_timeout, |d| d.0),
         rewrite_timeout: source
             .rewrite_timeout
-            .map_or(Duration::from_secs(10), |d| d.0),
+            .map_or(defaults.rewrite_timeout, |d| d.0),
     }
 }
 

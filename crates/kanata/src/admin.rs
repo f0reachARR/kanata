@@ -20,8 +20,8 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use kanata_policy::compile::{canonical_ip, diff_warnings};
-use kanata_policy::eval::{Body as BodyView, Connection, Head, Placeholder};
+use kanata_policy::compile::diff_warnings;
+use kanata_policy::eval::{BlockReason, Body as BodyView, Connection, Head, Placeholder};
 use kanata_policy::{ClientMatch, Config, compile};
 use kanata_store::PlaceholderKey;
 use serde::Deserialize;
@@ -32,13 +32,31 @@ use crate::settings::ConfigMode;
 use crate::state::{App, CommitError, now_unix};
 
 /// The resource kinds, as they appear in paths and in the configuration.
-const KINDS: &[&str] = &[
+pub const KINDS: &[&str] = &[
     "secret_sources",
     "secrets",
     "rulesets",
     "profiles",
     "clients",
 ];
+
+/// The resources of one kind in a configuration (as JSON) by name. Clients are a list with a
+/// `name` field; the other kinds are maps.
+pub fn resources(config: &Value, kind: &str) -> serde_json::Map<String, Value> {
+    match config.get(kind) {
+        Some(Value::Array(list)) => list
+            .iter()
+            .map(|c| {
+                (
+                    c["name"].as_str().unwrap_or_default().to_string(),
+                    c.clone(),
+                )
+            })
+            .collect(),
+        Some(Value::Object(map)) => map.clone(),
+        _ => serde_json::Map::new(),
+    }
+}
 
 /// Features this proxy understands, for callers to check before sending configuration.
 const CAPABILITIES: &[&str] = &[
@@ -128,8 +146,16 @@ pub fn routes() -> Router<Arc<App>> {
         .merge(crate::health::routes())
 }
 
+/// What a handler answers: `Err` holds a ready-made error response, so that `?` returns it.
+type Answer = Result<Response, Response>;
+
 fn error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({ "error": message.into() }))).into_response()
+}
+
+/// The store (or another part the request needs) cannot be used now.
+fn unavailable(e: impl ToString) -> Response {
+    error(StatusCode::SERVICE_UNAVAILABLE, e.to_string())
 }
 
 fn with_etag(mut response: Response, generation: u64) -> Response {

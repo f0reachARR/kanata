@@ -15,11 +15,11 @@ use hyper::client::conn::{http1, http2};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use ipnet::IpNet;
 use rustls::ClientConfig;
-use rustls::pki_types::pem::PemObject as _;
-use rustls::pki_types::{CertificateDer, ServerName};
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use rustls::pki_types::ServerName;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
+use tokio_util::either::Either;
 
 use crate::settings::Settings;
 
@@ -184,64 +184,14 @@ pub struct Upstream {
     connect_to: Vec<((String, u16), SocketAddr)>,
 }
 
-/// A connection to an upstream: plain or TLS.
-pub enum Stream {
-    Plain(TcpStream),
-    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
-}
+/// A connection to an upstream: TLS or plain.
+pub type Stream = Either<Box<tokio_rustls::client::TlsStream<TcpStream>>, TcpStream>;
 
-impl Stream {
-    pub fn alpn_h2(&self) -> bool {
-        match self {
-            Self::Plain(_) => false,
-            Self::Tls(t) => t.get_ref().1.alpn_protocol() == Some(b"h2"),
-        }
-    }
-}
-
-impl AsyncRead for Stream {
-    fn poll_read(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Self::Plain(s) => std::pin::Pin::new(s).poll_read(cx, buf),
-            Self::Tls(s) => std::pin::Pin::new(s).poll_read(cx, buf),
-        }
-    }
-}
-
-impl AsyncWrite for Stream {
-    fn poll_write(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        match self.get_mut() {
-            Self::Plain(s) => std::pin::Pin::new(s).poll_write(cx, buf),
-            Self::Tls(s) => std::pin::Pin::new(s).poll_write(cx, buf),
-        }
-    }
-
-    fn poll_flush(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Self::Plain(s) => std::pin::Pin::new(s).poll_flush(cx),
-            Self::Tls(s) => std::pin::Pin::new(s).poll_flush(cx),
-        }
-    }
-
-    fn poll_shutdown(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Self::Plain(s) => std::pin::Pin::new(s).poll_shutdown(cx),
-            Self::Tls(s) => std::pin::Pin::new(s).poll_shutdown(cx),
-        }
+/// Whether the upstream chose HTTP/2 in the TLS handshake.
+fn alpn_h2(stream: &Stream) -> bool {
+    match stream {
+        Either::Left(t) => t.get_ref().1.alpn_protocol() == Some(b"h2"),
+        Either::Right(_) => false,
     }
 }
 
@@ -261,13 +211,7 @@ impl Upstream {
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         for path in &settings.upstream.ca {
-            for cert in CertificateDer::pem_file_iter(path)
-                .map_err(|e| anyhow::anyhow!("read {}: {e}", path.display()))?
-            {
-                roots
-                    .add(cert.map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?)
-                    .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
-            }
+            crate::pem::add_roots(&mut roots, path)?;
         }
         if let Some(proxy) = &settings.upstream.proxy
             && !proxy.starts_with("http://")
@@ -366,7 +310,7 @@ impl Upstream {
     ) -> Result<Stream, UpstreamError> {
         let tcp = self.connect_tcp(host, port, allow_private).await?;
         if !tls {
-            return Ok(Stream::Plain(tcp));
+            return Ok(Either::Right(tcp));
         }
         let config = if h1_only {
             &self.tls_h1
@@ -386,7 +330,7 @@ impl Upstream {
         .await
         .map_err(|_| UpstreamError::Tls("handshake timed out".into()))?
         .map_err(|e| UpstreamError::Tls(e.to_string()))?;
-        Ok(Stream::Tls(Box::new(stream)))
+        Ok(Either::Left(Box::new(stream)))
     }
 }
 
@@ -429,6 +373,22 @@ pub enum Sender {
     H2(http2::SendRequest<Body>),
 }
 
+impl Sender {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::H1(s) => s.is_closed(),
+            Self::H2(s) => s.is_closed(),
+        }
+    }
+
+    fn is_ready(&self) -> bool {
+        match self {
+            Self::H1(s) => s.is_ready(),
+            Self::H2(s) => s.is_ready(),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct PoolKey {
     host: String,
@@ -447,17 +407,8 @@ pub struct Pool {
 impl Pool {
     fn take(&self, key: &PoolKey) -> Option<Sender> {
         let mut idle = self.idle.lock().expect("lock");
-        idle.retain(|(_, s)| match s {
-            Sender::H1(s) => !s.is_closed(),
-            Sender::H2(s) => !s.is_closed(),
-        });
-        let index = idle.iter().position(|(k, s)| {
-            k == key
-                && match s {
-                    Sender::H1(s) => s.is_ready(),
-                    Sender::H2(s) => s.is_ready(),
-                }
-        })?;
+        idle.retain(|(_, s)| !s.is_closed());
+        let index = idle.iter().position(|(k, s)| k == key && s.is_ready())?;
         match &idle[index].1 {
             Sender::H2(s) => Some(Sender::H2(s.clone())),
             Sender::H1(_) => Some(idle.swap_remove(index).1),
@@ -503,7 +454,7 @@ impl Pool {
                 let stream = upstream
                     .connect(host, port, tls, allow_private, upgrade)
                     .await?;
-                if stream.alpn_h2() {
+                if alpn_h2(&stream) {
                     let (sender, conn) = http2::Builder::new(TokioExecutor::new())
                         .handshake(TokioIo::new(stream))
                         .await

@@ -11,6 +11,8 @@ mod cache;
 mod configure;
 pub mod grpc;
 pub mod onepassword;
+#[cfg(test)]
+mod testing;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -72,7 +74,7 @@ impl Value {
 }
 
 /// What a provider is asked. Mirrors the `ResolveRequest` message of the gRPC interface.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ResolveRequest {
     /// The secret's name.
     pub secret: String,

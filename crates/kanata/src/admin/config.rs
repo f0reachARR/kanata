@@ -4,10 +4,7 @@ use super::*;
 
 /// The configuration to read and change: the one in use, or the store's while that is not usable.
 async fn base_config(app: &App) -> Result<(u64, Arc<Config>), Response> {
-    let base = app
-        .base()
-        .await
-        .map_err(|e| error(StatusCode::SERVICE_UNAVAILABLE, e))?;
+    let base = app.base().await.map_err(unavailable)?;
     match base.config {
         Some(c) => Ok((base.generation, c)),
         None => Err(with_etag(
@@ -20,11 +17,9 @@ async fn base_config(app: &App) -> Result<(u64, Arc<Config>), Response> {
     }
 }
 
-pub(super) async fn get_config(State(app): State<Arc<App>>) -> Response {
-    match base_config(&app).await {
-        Ok((generation, config)) => with_etag(Json(&*config).into_response(), generation),
-        Err(r) => r,
-    }
+pub(super) async fn get_config(State(app): State<Arc<App>>) -> Answer {
+    let (generation, config) = base_config(&app).await?;
+    Ok(with_etag(Json(&*config).into_response(), generation))
 }
 
 /// Applies a whole configuration (or validates it with `dry_run`).
@@ -57,8 +52,7 @@ pub(super) async fn change(
                 .into_response(),
             current,
         ),
-        Err(CommitError::ReadOnly) => error(StatusCode::CONFLICT, "read-only"),
-        Err(CommitError::Store(e)) => error(StatusCode::SERVICE_UNAVAILABLE, e),
+        Err(CommitError::Store(e)) => unavailable(e),
     }
 }
 
@@ -68,16 +62,10 @@ pub(super) async fn put_config(
     Query(q): Query<ChangeQuery>,
     headers: HeaderMap,
     body: axum::body::Bytes,
-) -> Response {
-    let expected = match if_match(&headers) {
-        Ok(e) => e,
-        Err(r) => return r,
-    };
-    let config = match Config::from_json(&body) {
-        Ok(c) => c,
-        Err(e) => return invalid(e),
-    };
-    change(
+) -> Answer {
+    let expected = if_match(&headers)?;
+    let config = Config::from_json(&body).map_err(invalid)?;
+    Ok(change(
         &app,
         config,
         expected,
@@ -85,22 +73,13 @@ pub(super) async fn put_config(
         "PUT /v1/config",
         q.dry_run,
     )
-    .await
+    .await)
 }
 
 /// A resource of the configuration as JSON.
 fn resource(config: &Config, kind: &str, name: &str) -> Option<Value> {
     let value = serde_json::to_value(config).ok()?;
-    if kind == "clients" {
-        value
-            .get("clients")?
-            .as_array()?
-            .iter()
-            .find(|c| c["name"] == name)
-            .cloned()
-    } else {
-        value.get(kind)?.get(name).cloned()
-    }
+    resources(&value, kind).remove(name)
 }
 
 /// Replaces (or with `None` removes) one resource.
@@ -150,41 +129,29 @@ pub(super) fn with_resource(
 pub(super) async fn list_resources(
     State(app): State<Arc<App>>,
     UrlPath(kind): UrlPath<String>,
-) -> Response {
-    if let Err(r) = kind_ok(&kind) {
-        return r;
-    }
-    let (generation, config) = match base_config(&app).await {
-        Ok(b) => b,
-        Err(r) => return r,
-    };
+) -> Answer {
+    kind_ok(&kind)?;
+    let (generation, config) = base_config(&app).await?;
     let value = serde_json::to_value(&*config).unwrap_or_default();
     let empty = if kind == "clients" {
         json!([])
     } else {
         json!({})
     };
-    with_etag(
+    Ok(with_etag(
         Json(value.get(&kind).cloned().unwrap_or(empty)).into_response(),
         generation,
-    )
+    ))
 }
 
 pub(super) async fn get_resource(
     State(app): State<Arc<App>>,
     UrlPath((kind, name)): UrlPath<(String, String)>,
-) -> Response {
-    if let Err(r) = kind_ok(&kind) {
-        return r;
-    }
-    let (generation, config) = match base_config(&app).await {
-        Ok(b) => b,
-        Err(r) => return r,
-    };
-    match resource(&config, &kind, &name) {
-        Some(v) => with_etag(Json(v).into_response(), generation),
-        None => error(StatusCode::NOT_FOUND, format!("no {kind} named {name:?}")),
-    }
+) -> Answer {
+    kind_ok(&kind)?;
+    let (generation, config) = base_config(&app).await?;
+    let v = resource(&config, &kind, &name).ok_or_else(|| not_found(&kind, &name))?;
+    Ok(with_etag(Json(v).into_response(), generation))
 }
 
 pub(super) async fn put_resource(
@@ -194,30 +161,19 @@ pub(super) async fn put_resource(
     Query(q): Query<ChangeQuery>,
     headers: HeaderMap,
     Json(value): Json<Value>,
-) -> Response {
-    if let Err(r) = kind_ok(&kind) {
-        return r;
-    }
-    let expected = match if_match(&headers) {
-        Ok(e) => e,
-        Err(r) => return r,
-    };
+) -> Answer {
+    kind_ok(&kind)?;
+    let expected = if_match(&headers)?;
     if kind == "clients" && value.get("name").is_some_and(|n| n != name.as_str()) {
-        return error(
+        return Err(error(
             StatusCode::BAD_REQUEST,
             "the name in the body differs from the path",
-        );
+        ));
     }
-    let (generation, current) = match base_config(&app).await {
-        Ok(b) => b,
-        Err(r) => return r,
-    };
-    let config = match with_resource(&current, &kind, &name, Some(value)) {
-        Ok(c) => c,
-        Err(e) => return invalid(e),
-    };
+    let (generation, current) = base_config(&app).await?;
+    let config = with_resource(&current, &kind, &name, Some(value)).map_err(invalid)?;
     let expected = expected.or(Some(generation));
-    change(
+    Ok(change(
         &app,
         config,
         expected,
@@ -225,7 +181,7 @@ pub(super) async fn put_resource(
         &format!("PUT /v1/{kind}/{name}"),
         q.dry_run,
     )
-    .await
+    .await)
 }
 
 pub(super) async fn delete_resource(
@@ -234,27 +190,16 @@ pub(super) async fn delete_resource(
     UrlPath((kind, name)): UrlPath<(String, String)>,
     Query(q): Query<ChangeQuery>,
     headers: HeaderMap,
-) -> Response {
-    if let Err(r) = kind_ok(&kind) {
-        return r;
-    }
-    let expected = match if_match(&headers) {
-        Ok(e) => e,
-        Err(r) => return r,
-    };
-    let (generation, current) = match base_config(&app).await {
-        Ok(b) => b,
-        Err(r) => return r,
-    };
+) -> Answer {
+    kind_ok(&kind)?;
+    let expected = if_match(&headers)?;
+    let (generation, current) = base_config(&app).await?;
     if resource(&current, &kind, &name).is_none() {
-        return error(StatusCode::NOT_FOUND, format!("no {kind} named {name:?}"));
+        return Err(not_found(&kind, &name));
     }
-    let config = match with_resource(&current, &kind, &name, None) {
-        Ok(c) => c,
-        Err(e) => return invalid(e),
-    };
+    let config = with_resource(&current, &kind, &name, None).map_err(invalid)?;
     let expected = expected.or(Some(generation));
-    change(
+    Ok(change(
         &app,
         config,
         expected,
@@ -262,5 +207,9 @@ pub(super) async fn delete_resource(
         &format!("DELETE /v1/{kind}/{name}"),
         q.dry_run,
     )
-    .await
+    .await)
+}
+
+fn not_found(kind: &str, name: &str) -> Response {
+    error(StatusCode::NOT_FOUND, format!("no {kind} named {name:?}"))
 }
