@@ -158,17 +158,7 @@ pub fn http_answer(
                 statuses.end()
             ))
         })?;
-    let mut headers = Vec::with_capacity(response.headers.len());
-    for h in response.headers {
-        if http::HeaderName::from_bytes(h.name.as_bytes()).is_err()
-            || http::HeaderValue::from_bytes(&h.value).is_err()
-        {
-            return Err(FetchError::Failed(
-                "the broker answered with an invalid header".into(),
-            ));
-        }
-        headers.push((h.name.to_ascii_lowercase(), h.value));
-    }
+    let headers = headers_in(response.headers)?;
     Ok(HttpAnswer {
         status,
         headers,
@@ -186,10 +176,10 @@ fn headers_out(headers: &[(String, Vec<u8>)]) -> Vec<pb::Header> {
         .collect()
 }
 
-/// A request from a broker, checked: headers that are valid HTTP.
-fn request_in(request: pb::HttpRequest) -> Result<HttpRequestMessage, FetchError> {
-    let mut headers = Vec::with_capacity(request.headers.len());
-    for h in request.headers {
+/// Headers from a broker, checked: valid HTTP, names in lower case.
+fn headers_in(headers: Vec<pb::Header>) -> Result<Vec<(String, Vec<u8>)>, FetchError> {
+    let mut out = Vec::with_capacity(headers.len());
+    for h in headers {
         if http::HeaderName::from_bytes(h.name.as_bytes()).is_err()
             || http::HeaderValue::from_bytes(&h.value).is_err()
         {
@@ -197,8 +187,14 @@ fn request_in(request: pb::HttpRequest) -> Result<HttpRequestMessage, FetchError
                 "the broker answered with an invalid header".into(),
             ));
         }
-        headers.push((h.name.to_ascii_lowercase(), h.value));
+        out.push((h.name.to_ascii_lowercase(), h.value));
     }
+    Ok(out)
+}
+
+/// A request from a broker, checked: headers that are valid HTTP.
+fn request_in(request: pb::HttpRequest) -> Result<HttpRequestMessage, FetchError> {
+    let headers = headers_in(request.headers)?;
     Ok(HttpRequestMessage {
         method: request.method,
         url: request.url,
