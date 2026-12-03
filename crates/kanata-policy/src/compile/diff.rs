@@ -143,3 +143,82 @@ pub fn purged_from_text(text: &str, new: &Config, with_state: Vec<String>) -> Ve
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changed_secrets_are_those_to_probe() {
+        let text = r#"
+api_version = "v1"
+[secret_sources.env]
+type = "env"
+[secret_sources.b]
+type = "grpc"
+endpoint = "unix:/run/b.sock"
+[secrets.same]
+source = "env"
+ref = "KANATA_SAME"
+[secrets.changed]
+source = "env"
+ref = "KANATA_OLD"
+[secrets.broker]
+source = "b"
+ref = "x"
+"#;
+        let old = Config::from_toml(text).unwrap();
+        let new = Config::from_toml(&format!(
+            "{}\n[secrets.added]\nsource = \"env\"\nref = \"KANATA_ADDED\"\n",
+            text.replace("KANATA_OLD", "KANATA_NEW")
+                .replace("ref = \"x\"", "ref = \"y\"")
+        ))
+        .unwrap();
+        let names = |old: &Config, new: &Config| {
+            changed_secrets(old, new)
+                .into_iter()
+                .map(|(n, _)| n.clone())
+                .collect::<Vec<_>>()
+        };
+        // Brokers are never probed.
+        assert_eq!(names(&old, &new), ["added", "changed"]);
+        assert!(names(&old, &old).is_empty());
+        // A changed source changes every secret of it.
+        let moved = Config::from_toml(&text.replace(
+            "[secret_sources.env]\ntype = \"env\"",
+            "[secret_sources.env]\ntype = \"env\"\nallow_refs = [\"KANATA_\"]",
+        ))
+        .unwrap();
+        assert_eq!(names(&old, &moved), ["changed", "same"]);
+    }
+
+    #[test]
+    fn purges_clients_of_an_unreadable_configuration() {
+        let new = Config::from_toml(
+            r#"
+api_version = "v1"
+[profiles.p]
+[[clients]]
+name = "kept"
+source = "10.0.0.0/24"
+profile = "p"
+[[clients]]
+name = "moved"
+source = "10.0.2.0/24"
+profile = "p"
+"#,
+        )
+        .unwrap();
+        // Not a configuration (an unknown key), but its clients can still be read.
+        let text = r#"{"unknown": 1, "clients": [
+            {"name": "kept", "source": ["10.0.0.0/24"]},
+            {"name": "moved", "source": "10.0.1.0/24"},
+            {"name": "gone", "source": "10.0.3.0/24"},
+            {"name": "garbled", "source": "nonsense"}
+        ]}"#;
+        let purged = purged_from_text(text, &new, vec!["with-state".into(), "kept".into()]);
+        assert_eq!(purged, ["garbled", "gone", "moved", "with-state"]);
+        // Text that cannot be read at all purges every client with state.
+        assert_eq!(purged_from_text("{", &new, vec!["kept".into()]), ["kept"]);
+    }
+}

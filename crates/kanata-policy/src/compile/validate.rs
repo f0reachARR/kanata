@@ -269,7 +269,7 @@ fn warn_unused_rulesets(config: &Config, report: &mut Report) {
 }
 
 /// A Connect URL: HTTPS, or plain HTTP to the proxy host itself (a sidecar).
-pub(super) fn connect_url_ok(url: &str) -> bool {
+fn connect_url_ok(url: &str) -> bool {
     if url.starts_with("https://") {
         return true;
     }
@@ -407,5 +407,30 @@ fn check_assignments(
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connect_urls_are_https_or_local() {
+        assert!(connect_url_ok("https://connect.example"));
+        assert!(connect_url_ok("http://localhost:8080"));
+        assert!(connect_url_ok("http://127.0.0.1:8080/"));
+        assert!(connect_url_ok("http://[::1]:8080"));
+        assert!(!connect_url_ok("http://localhost@evil.example"));
+        assert!(!connect_url_ok("ftp://localhost"));
+    }
+
+    #[test]
+    fn file_refs_are_whole_directories() {
+        let prefixes = vec!["/etc/kanata".to_string(), "/run/secrets/".to_string()];
+        assert!(file_allowed(&prefixes, "/etc/kanata/key"));
+        assert!(file_allowed(&prefixes, "/run/secrets/a/b"));
+        assert!(!file_allowed(&prefixes, "/etc/kanata-other/key"));
+        assert!(!file_allowed(&prefixes, "/etc/kanata/../shadow"));
+        assert!(!file_allowed(&prefixes, "etc/kanata/key"));
     }
 }
