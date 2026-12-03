@@ -1651,7 +1651,7 @@ dependencies = [
  "tonic-health",
  "tonic-prost",
  "tonic-prost-build",
- "tower-service",
+ "tower",
  "tracing",
  "zeroize",
 ]

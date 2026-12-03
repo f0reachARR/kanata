@@ -27,7 +27,7 @@ tokio = { version = "1.54.1", features = ["sync", "rt", "macros", "time", "fs"] 
 tonic = { version = "0.14.9", default-features = false, features = ["transport", "codegen", "tls-ring", "channel"] }
 tonic-health = "0.14.9"
 tonic-prost = "0.14.9"
-tower-service = "0.3.3"
+tower = { version = "0.5", default-features = false, features = ["util"] }
 tracing = "0.1.44"
 zeroize = "1.9.2"
 

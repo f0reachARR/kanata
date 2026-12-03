@@ -57,7 +57,14 @@ impl GrpcProvider {
             let path = PathBuf::from(path);
             Endpoint::try_from("http://broker.invalid")
                 .map_err(|e| e.to_string())?
-                .connect_with_connector_lazy(UnixConnector(path))
+                .connect_with_connector_lazy(tower::service_fn(move |_: tonic::transport::Uri| {
+                    let path = path.clone();
+                    async move {
+                        Ok::<_, std::io::Error>(TokioIo::new(
+                            tokio::net::UnixStream::connect(path).await?,
+                        ))
+                    }
+                }))
         } else if endpoint.starts_with("https://") {
             let mut config = ClientTlsConfig::new();
             if let Some(ca) = &tls.ca {
@@ -101,29 +108,6 @@ impl GrpcProvider {
         BrokerClient::new(self.channel.clone())
             .max_decoding_message_size(self.max_message)
             .max_encoding_message_size(self.max_message)
-    }
-}
-
-#[derive(Clone)]
-struct UnixConnector(PathBuf);
-
-impl tower_service::Service<tonic::transport::Uri> for UnixConnector {
-    type Response = TokioIo<tokio::net::UnixStream>;
-    type Error = std::io::Error;
-    type Future = std::pin::Pin<
-        Box<dyn std::future::Future<Output = std::io::Result<Self::Response>> + Send>,
-    >;
-
-    fn poll_ready(
-        &mut self,
-        _: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<(), Self::Error>> {
-        std::task::Poll::Ready(Ok(()))
-    }
-
-    fn call(&mut self, _: tonic::transport::Uri) -> Self::Future {
-        let path = self.0.clone();
-        Box::pin(async move { Ok(TokioIo::new(tokio::net::UnixStream::connect(path).await?)) })
     }
 }
 
