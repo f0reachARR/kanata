@@ -53,40 +53,36 @@ pub(super) fn validate_ruleset(
         // Every inject rule of a slot takes out the same key names.
         let names: BTreeSet<&String> = rule.keys.keys().collect();
         match slot_keys.get(rule.slot.as_str()) {
-            Some((existing, first)) if *existing != names => report.error(
-                Issue::new(
-                    "inconsistent-keys",
-                    format!(
-                        "inject rules for slot {:?} must have the same key names as {first}",
-                        rule.slot
-                    ),
-                )
-                .resource(&res)
-                .rule(&id),
-            ),
+            Some((existing, first)) if *existing != names => report.error(rule_issue(
+                &res,
+                &id,
+                "inconsistent-keys",
+                format!(
+                    "inject rules for slot {:?} must have the same key names as {first}",
+                    rule.slot
+                ),
+            )),
             Some(_) => {}
             None => {
                 slot_keys.insert(&rule.slot, (names, id.clone()));
             }
         }
         if rule.hosts.iter().any(|h| h.starts_with("*.")) {
-            report.warn(
-                Issue::new(
-                    "wildcard-inject",
-                    "the real value reaches every host under the wildcard, including ones a third party may control",
-                )
-                .resource(&res)
-                .rule(&id),
-            );
+            report.warn(rule_issue(
+                &res,
+                &id,
+                "wildcard-inject",
+                "the real value reaches every host under the wildcard, including ones a third party may control",
+            ));
         }
     }
 }
 
 fn validate_slot(res: &str, slot_name: &str, slot: &Slot, report: &mut Report) {
-    if !valid_name(slot_name) {
-        report.error(invalid_name(&format!("{res}.slots.{slot_name}"), slot_name));
-    }
     let slot_res = format!("{res}.slots.{slot_name}");
+    if !valid_name(slot_name) {
+        report.error(invalid_name(&slot_res, slot_name));
+    }
     if slot.placeholder.is_some() == !slot.fields.is_empty() {
         report.error(
             Issue::new(
@@ -124,6 +120,11 @@ fn validate_slot(res: &str, slot_name: &str, slot: &Slot, report: &mut Report) {
     }
 }
 
+/// An issue about one rule of a ruleset.
+fn rule_issue(res: &str, id: &str, code: &'static str, message: impl Into<String>) -> Issue {
+    Issue::new(code, message).resource(res).rule(id)
+}
+
 /// The name of a manual or inject rule: valid, not only digits, and not used by another rule of
 /// the same kind in the ruleset.
 fn check_rule_name(
@@ -138,23 +139,17 @@ fn check_rule_name(
         report.error(invalid_name(res, rule_name).rule(id));
     } else if rule_name.bytes().all(|b| b.is_ascii_digit()) {
         // Unnamed rules are identified by their index.
-        report.error(
-            Issue::new(
-                "invalid-name",
-                format!(
-                    "rule name {rule_name:?} cannot be only digits (unnamed rules use their index)"
-                ),
-            )
-            .resource(res)
-            .rule(id),
-        );
+        report.error(rule_issue(
+            res,
+            id,
+            "invalid-name",
+            format!(
+                "rule name {rule_name:?} cannot be only digits (unnamed rules use their index)"
+            ),
+        ));
     }
     if !seen.insert(rule_name.to_string()) {
-        report.error(
-            Issue::new("duplicate-name", duplicate)
-                .resource(res)
-                .rule(id),
-        );
+        report.error(rule_issue(res, id, "duplicate-name", duplicate));
     }
 }
 
@@ -169,51 +164,28 @@ fn check_conditions(
     report: &mut Report,
 ) {
     if hosts.is_empty() {
-        report.error(
-            Issue::new("no-hosts", "a rule needs hosts")
-                .resource(res)
-                .rule(id),
-        );
+        report.error(rule_issue(res, id, "no-hosts", "a rule needs hosts"));
     }
     for host in hosts {
         if !valid_host_pattern(host) {
-            report.error(
-                Issue::new(
-                    "invalid-host",
-                    format!("{host:?} is not a valid host pattern"),
-                )
-                .resource(res)
-                .rule(id),
-            );
+            let message = format!("{host:?} is not a valid host pattern");
+            report.error(rule_issue(res, id, "invalid-host", message));
         }
     }
     for method in methods {
         if !valid_method(method) {
-            report.error(
-                Issue::new(
-                    "invalid-method",
-                    format!("{method:?} is not a valid method"),
-                )
-                .resource(res)
-                .rule(id),
-            );
+            let message = format!("{method:?} is not a valid method");
+            report.error(rule_issue(res, id, "invalid-method", message));
         }
     }
     for p in paths {
         if !p.starts_with('/') {
-            report.error(
-                Issue::new("invalid-path", format!("path {p:?} must start with '/'"))
-                    .resource(res)
-                    .rule(id),
-            );
+            let message = format!("path {p:?} must start with '/'");
+            report.error(rule_issue(res, id, "invalid-path", message));
         }
     }
     if ports.contains(&0) {
-        report.error(
-            Issue::new("invalid-port", "port 0 is not valid")
-                .resource(res)
-                .rule(id),
-        );
+        report.error(rule_issue(res, id, "invalid-port", "port 0 is not valid"));
     }
 }
 
@@ -229,46 +201,41 @@ fn validate_rule(res: &str, id: &str, rule: &Rule, settings: &Settings, report: 
         report,
     );
     if rule.action.is_connection_level() && (!rule.methods.is_empty() || !rule.paths.is_empty()) {
-        report.error(
-            Issue::new(
-                "connection-rule-with-http-conditions",
-                format!(
-                    "a {} rule is not decrypted and cannot have methods or paths",
-                    rule.action.as_str()
-                ),
-            )
-            .resource(res)
-            .rule(id),
-        );
+        report.error(rule_issue(
+            res,
+            id,
+            "connection-rule-with-http-conditions",
+            format!(
+                "a {} rule is not decrypted and cannot have methods or paths",
+                rule.action.as_str()
+            ),
+        ));
     }
     if rule.action == Action::Tunnel {
         if settings.dns_mode != DnsMode::FakeIp {
-            report.error(
-                Issue::new(
-                    "tunnel-needs-fake-ip",
-                    "tunnel rules need dns.mode = \"fake-ip\"",
-                )
-                .resource(res)
-                .rule(id),
-            );
+            report.error(rule_issue(
+                res,
+                id,
+                "tunnel-needs-fake-ip",
+                "tunnel rules need dns.mode = \"fake-ip\"",
+            ));
         }
         if !settings.interception && rule_ports(rule).iter().any(|p| *p != 80 && *p != 443) {
-            report.error(
-                Issue::new(
-                    "tunnel-needs-interception",
-                    "tunnel rules on ports other than 80 and 443 need redirect or tproxy interception",
-                )
-                .resource(res)
-                .rule(id),
-            );
+            report.error(rule_issue(
+                res,
+                id,
+                "tunnel-needs-interception",
+                "tunnel rules on ports other than 80 and 443 need redirect or tproxy interception",
+            ));
         }
     }
     if rule.on_unscannable.is_some() && rule.action != Action::Allow {
-        report.error(
-            Issue::new("invalid-field", "on_unscannable is only for allow rules")
-                .resource(res)
-                .rule(id),
-        );
+        report.error(rule_issue(
+            res,
+            id,
+            "invalid-field",
+            "on_unscannable is only for allow rules",
+        ));
     }
 }
 
@@ -284,25 +251,21 @@ fn validate_rewrite<'r>(
     if !valid_name(&rule.name) {
         report.error(invalid_name(res, &rule.name).rule(&id));
     } else if !seen.insert(rule.name.as_str()) {
-        report.error(
-            Issue::new(
-                "duplicate-name",
-                format!("two rewrite rules are named {:?}", rule.name),
-            )
-            .resource(res)
-            .rule(&id),
-        );
+        report.error(rule_issue(
+            res,
+            &id,
+            "duplicate-name",
+            format!("two rewrite rules are named {:?}", rule.name),
+        ));
     }
     check_conditions(res, &id, &rule.hosts, &[], &rule.paths, &[], report);
     if !ruleset.slots.contains_key(&rule.slot) {
-        report.error(
-            Issue::new(
-                "unknown-reference",
-                format!("no slot named {:?} in this ruleset", rule.slot),
-            )
-            .resource(res)
-            .rule(&id),
-        );
+        report.error(rule_issue(
+            res,
+            &id,
+            "unknown-reference",
+            format!("no slot named {:?} in this ruleset", rule.slot),
+        ));
     }
 }
 
@@ -318,7 +281,7 @@ fn validate_inject(res: &str, id: &str, ruleset: &Ruleset, rule: &InjectRule, re
         report,
     );
     let err = |code: &'static str, msg: &str, report: &mut Report| {
-        report.error(Issue::new(code, msg).resource(res).rule(id));
+        report.error(rule_issue(res, id, code, msg));
     };
     match (ruleset.slots.get(&rule.slot), &rule.field) {
         (None, _) => err(
