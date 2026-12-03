@@ -391,7 +391,10 @@ impl Effective {
             return Err(Blocked::new(BlockReason::BadPath));
         };
         let method = head.method.to_ascii_uppercase();
-        let owner = self.owner(&host, &readings);
+        let owner = match self.owner(&host, &readings, head.path_and_query) {
+            Ok(owner) => owner,
+            Err(rw) => return Err(Blocked::by(BlockReason::RewriteRequired, &rw.id)),
+        };
         // TRACE would echo the injected (or rewritten) values back.
         if method == "TRACE"
             && let Some(rw) = owner
@@ -482,8 +485,37 @@ impl Effective {
 
     /// The rewrite rule that owns a request: the first whose hosts and paths match, on any
     /// reading of the path.
-    pub fn owner(&self, host: &str, readings: &[Vec<String>]) -> Option<&CompiledRewrite> {
-        self.rewrites.iter().find(|rw| rw.owns(host, readings))
+    /// Whether a placeholder is one of a slot in effect, with its current shape (a slot that
+    /// changed from `placeholder` to `fields`, or lost a field, leaves former ones behind).
+    pub fn is_current(&self, placeholder: &Placeholder) -> bool {
+        self.slots.iter().any(|s| {
+            s.key == placeholder.slot && s.formats().iter().any(|(f, _)| *f == placeholder.field)
+        })
+    }
+
+    /// The rewrite rule that owns a request, the first in order. A path that a rule owns in
+    /// one reading only through an unusual spelling is refused (`Err` with that rule): an
+    /// encoded `/` in an owned path (rules of different kinds could own different readings),
+    /// or a path the rule owns only when read loosely ([`path::loose_reading`]: `%20`, `%3F`, a
+    /// trailing dot, ...). Correct clients do not send such paths.
+    pub fn owner(
+        &self,
+        host: &str,
+        readings: &[Vec<String>],
+        path_and_query: &str,
+    ) -> Result<Option<&CompiledRewrite>, &CompiledRewrite> {
+        if let Some(rw) = self.rewrites.iter().find(|rw| rw.owns(host, readings)) {
+            return if readings.len() > 1 {
+                Err(rw)
+            } else {
+                Ok(Some(rw))
+            };
+        }
+        let loose = [path::loose_reading(path_and_query)];
+        match self.rewrites.iter().find(|rw| rw.owns(host, &loose)) {
+            Some(rw) => Err(rw),
+            None => Ok(None),
+        }
     }
 
     /// Whether the body has to be read before [`Effective::plan`]: when the client holds
@@ -551,7 +583,7 @@ impl Effective {
                 continue;
             }
             // The owner's slot is bound to the requests it owns, every field of it.
-            let owned = verdict.rewrite.is_some_and(|rw| rw.slot == ph.slot);
+            let owned = verdict.rewrite.is_some_and(|rw| rw.slot == ph.slot) && self.is_current(ph);
             let bound = owned
                 || self.injects.iter().any(|i| {
                     i.slot == ph.slot

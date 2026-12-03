@@ -1588,6 +1588,28 @@ fn check_rewrites(
     report: &mut Report,
     scope: &dyn Fn(Issue) -> Issue,
 ) {
+    // Only brokers answer with several fields; other sources have `value` alone.
+    for slot in &effective.slots {
+        if slot.fields.is_empty() {
+            continue;
+        }
+        let not_grpc = slot.assignment.iter().any(|e| {
+            config
+                .secrets
+                .get(&e.secret)
+                .and_then(|s| config.secret_sources.get(&s.source))
+                .is_some_and(|src| src.kind != SourceType::Grpc)
+        });
+        if not_grpc {
+            report.error(scope(Issue::new(
+                "slot-fields-source",
+                format!(
+                    "slot {} has fields: assign it secrets from grpc sources only",
+                    slot.key
+                ),
+            )));
+        }
+    }
     let rewrites = &effective.rewrites;
     for (j, rw) in rewrites.iter().enumerate() {
         // One secret without conditions, from a broker: the broker binds logins to one target.
@@ -1997,6 +2019,12 @@ profile = "p"
                 "invalid-slot",
             ),
             ("rt-{id}", "rt", "invalid-placeholder"),
+            // Only brokers answer with fields.
+            (
+                "type = \"grpc\"\nendpoint = \"unix:/run/broker.sock\"",
+                "type = \"aws-ssm\"",
+                "slot-fields-source",
+            ),
         ] {
             let (snap, report) = compile_toml(&text.replacen(from, to, 1));
             assert!(snap.is_none(), "{code}");

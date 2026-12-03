@@ -895,6 +895,29 @@ fn rewrite_rules_own_their_paths_whatever_the_spelling() {
         plan_rewrite(&e, &Req::https("idp.example", "/oauth/authorize")),
         Ok(None)
     );
+    // Spellings a server may read as an owned path are refused, not sent as they are: an
+    // encoded `/` (rules of different kinds could own different readings), encoded white space,
+    // `?` or `#`, a trailing dot.
+    for path in [
+        "/oauth%2Ftoken",
+        "/oauth/token%20",
+        "/oauth/token%3Fx",
+        "/oauth/token%23",
+        "/oauth/token.",
+        "/oauth/token%2E",
+    ] {
+        let req = Req::https("idp.example", path).method("POST");
+        assert_eq!(
+            plan_rewrite(&e, &req),
+            Err(BlockReason::RewriteRequired),
+            "{path}"
+        );
+    }
+    // Encoded paths elsewhere on the host are left to the traffic rules.
+    assert_eq!(
+        plan_rewrite(&e, &Req::https("idp.example", "/oauth/authorize%20")),
+        Ok(None)
+    );
 }
 
 #[test]

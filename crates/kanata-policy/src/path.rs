@@ -62,6 +62,26 @@ pub fn readings(path_and_query: &str) -> Option<Vec<Vec<String>>> {
     })
 }
 
+/// A lenient reading of a path, for paths that rewrite rules must not miss: fully
+/// percent-decoded (`%2F` as a separator), cut at a decoded `?` or `#`, with trailing dots and
+/// white space trimmed from segments, lower-cased. Servers that read a path this loosely exist;
+/// a client has no reason to spell an owned path this way.
+pub fn loose_reading(path_and_query: &str) -> Vec<String> {
+    let path = path_and_query.split(['?', '#']).next().unwrap_or_default();
+    let Some(decoded) = percent_decode(path) else {
+        return Vec::new();
+    };
+    let decoded = decoded.split(['?', '#']).next().unwrap_or_default();
+    decoded
+        .split('/')
+        .map(|s| {
+            s.trim_end_matches(|c: char| c == '.' || c.is_whitespace())
+                .to_ascii_lowercase()
+        })
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 /// The path as segments with `%2F` as a separator (the last of [`readings`]).
 pub fn normalize(path_and_query: &str) -> Option<Vec<String>> {
     readings(path_and_query)?.pop()
