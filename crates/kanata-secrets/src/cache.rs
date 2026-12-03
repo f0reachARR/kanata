@@ -9,8 +9,8 @@ use tokio::sync::OnceCell;
 use tokio::time::Instant;
 
 use crate::{
-    Answer, FetchError, HttpAnswer, Provider, ResolveRequest, RewriteAnswer, RewriteCall,
-    RewriteKind, Value,
+    Answer, CacheHint, FetchError, HttpAnswer, Provider, ResolveRequest, RewriteAnswer,
+    RewriteCall, RewriteKind, Value,
 };
 
 mod guards;
@@ -259,6 +259,14 @@ impl Default for Secrets {
     }
 }
 
+/// `ttl` cut by what the source said about caching its answer.
+fn hinted(ttl: Duration, hint: &CacheHint) -> Duration {
+    if hint.no_store {
+        return Duration::ZERO;
+    }
+    hint.ttl.map_or(ttl, |h| ttl.min(h))
+}
+
 /// Longer than anything is kept: times further away are cut to this.
 const FOREVER: Duration = Duration::from_secs(100 * 365 * 86_400);
 
@@ -436,14 +444,7 @@ impl Secrets {
         source: &str,
         call: RewriteCall,
     ) -> Result<RewriteAnswer, FetchError> {
-        let source = self
-            .inner
-            .sources
-            .read()
-            .expect("lock")
-            .get(source)
-            .cloned()
-            .ok_or_else(|| FetchError::UnknownSource(source.to_string()))?;
+        let source = self.inner.source(source)?;
         tokio::time::timeout(
             source.settings.rewrite_timeout,
             source.provider.rewrite(call),
@@ -514,6 +515,15 @@ impl Secrets {
 }
 
 impl Inner {
+    fn source(&self, name: &str) -> Result<Arc<Source>, FetchError> {
+        self.sources
+            .read()
+            .expect("lock")
+            .get(name)
+            .cloned()
+            .ok_or_else(|| FetchError::UnknownSource(name.to_string()))
+    }
+
     /// Drops cached answers and fetches in flight whose key matches. Fetches already running
     /// for them store nothing, and later callers start a new fetch instead of joining them.
     fn drop_where(&self, matches: impl Fn(&CacheKey) -> bool) {
@@ -535,13 +545,7 @@ impl Inner {
         source_name: &str,
         request: &ResolveRequest,
     ) -> Result<Fetched, FetchError> {
-        let source = self
-            .sources
-            .read()
-            .expect("lock")
-            .get(source_name)
-            .cloned()
-            .ok_or_else(|| FetchError::UnknownSource(source_name.to_string()))?;
+        let source = self.source(source_name)?;
         let per_request = source.provider.per_request();
         let key = if per_request {
             // Placeholders are not part of the key: they change only with a purge of the
@@ -572,7 +576,7 @@ impl Inner {
                         now >= entry.refresh_after && matches!(entry.cached, Cached::Value(_));
                     let cached = entry.cached.clone();
                     drop(cache);
-                    self.count(&request.secret, true);
+                    self.count_hit(&request.secret);
                     if background {
                         self.clone()
                             .spawn_refresh(source.clone(), key.clone(), request.clone());
@@ -670,13 +674,7 @@ impl Inner {
         let limits = &self.limits;
         let (cached, ttl, hard_until) = match answer {
             Ok((Answer::Value(value), hint)) => {
-                let mut ttl = settings.ttl;
-                if let Some(h) = hint.ttl {
-                    ttl = ttl.min(h);
-                }
-                if hint.no_store {
-                    ttl = Duration::ZERO;
-                }
+                let mut ttl = hinted(settings.ttl, &hint);
                 let hard_until = match value.expires_at {
                     Some(exp) if exp <= SystemTime::now() => {
                         self.record_error(&request.secret, "the value has already expired");
@@ -695,15 +693,12 @@ impl Inner {
                 (Cached::Value(Arc::new(value)), ttl, hard_until)
             }
             Ok((answer @ (Answer::NoValue(_) | Answer::Respond(_)), hint)) => {
-                let mut ttl = limits
-                    .negative_ttl
-                    .min(settings.ttl.max(Duration::from_secs(1)));
-                if let Some(h) = hint.ttl {
-                    ttl = ttl.min(h);
-                }
-                if hint.no_store {
-                    ttl = Duration::ZERO;
-                }
+                let ttl = hinted(
+                    limits
+                        .negative_ttl
+                        .min(settings.ttl.max(Duration::from_secs(1))),
+                    &hint,
+                );
                 let cached = match answer {
                     Answer::Respond(response) => Cached::Respond(Arc::new(response)),
                     Answer::NoValue(reason) => Cached::NoValue(reason),
@@ -777,15 +772,13 @@ impl Inner {
         s.last_error_at = Some(SystemTime::now());
     }
 
-    fn count(&self, secret: &str, hit: bool) {
-        if hit {
-            self.status
-                .lock()
-                .expect("lock")
-                .entry(secret.to_string())
-                .or_default()
-                .cache_hits += 1;
-        }
+    fn count_hit(&self, secret: &str) {
+        self.status
+            .lock()
+            .expect("lock")
+            .entry(secret.to_string())
+            .or_default()
+            .cache_hits += 1;
     }
 
     /// Takes a slot of the token bucket and concurrency limit of a client (and kind of
