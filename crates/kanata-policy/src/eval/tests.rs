@@ -1,6 +1,7 @@
 use super::*;
 use crate::compile::{DnsMode, Settings, compile};
 use crate::config::Config;
+use crate::testutil;
 
 const CONFIG: &str = r#"
 api_version = "v1"
@@ -135,16 +136,17 @@ source = "10.0.1.0/24"
 profile = "watch"
 "#;
 
-fn effective(client: &str) -> Effective {
-    let settings = Settings {
+fn settings() -> Settings {
+    Settings {
         dns_mode: DnsMode::FakeIp,
         interception: true,
         env_refs: vec!["KANATA_".into()],
         ..Default::default()
-    };
-    let (snap, report) = compile(&Config::from_toml(CONFIG).unwrap(), &settings);
-    assert!(report.is_ok(), "{:#?}", report.errors);
-    Effective::clone(&snap.unwrap().client(client).unwrap().effective)
+    }
+}
+
+fn effective(client: &str) -> Effective {
+    testutil::effective(CONFIG, &settings(), client)
 }
 
 fn placeholders() -> Vec<Placeholder> {
@@ -643,15 +645,7 @@ name = "c"
 source = "10.0.0.0/24"
 profile = "p"
 "#;
-    let settings = Settings {
-        dns_mode: DnsMode::FakeIp,
-        interception: true,
-        env_refs: vec!["KANATA_".into()],
-        ..Default::default()
-    };
-    let (snap, report) = compile(&Config::from_toml(text).unwrap(), &settings);
-    assert!(report.is_ok(), "{:#?}", report.errors);
-    let e = Effective::clone(&snap.unwrap().client("c").unwrap().effective);
+    let e = testutil::effective(text, &settings(), "c");
     let run = |host: &str, path: &str| Req::https(host, path).run(&e).map(|_| ());
     // A deny in either reading applies.
     assert_eq!(
@@ -813,9 +807,7 @@ profile = "watch"
 "#;
 
 fn rewrite_effective(client: &str) -> Effective {
-    let (snap, report) = compile(&Config::from_toml(REWRITE).unwrap(), &Settings::default());
-    assert!(report.is_ok(), "{:#?}", report.errors);
-    Effective::clone(&snap.unwrap().client(client).unwrap().effective)
+    testutil::effective(REWRITE, &Settings::default(), client)
 }
 
 fn session_placeholders() -> Vec<Placeholder> {
@@ -930,9 +922,7 @@ action = "allow"
 [[rulesets.claude.inject]]"#,
         1,
     );
-    let (snap, report) = compile(&Config::from_toml(&text).unwrap(), &Settings::default());
-    assert!(report.is_ok(), "{:#?}", report.errors);
-    let e = Effective::clone(&snap.unwrap().client("c").unwrap().effective);
+    let e = testutil::effective(&text, &Settings::default(), "c");
     let run = |host: &str, path: &str| plan_rewrite(&e, &Req::https(host, path).method("POST"));
     for path in [
         "/oauth/token/%20",

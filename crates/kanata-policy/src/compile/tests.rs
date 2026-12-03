@@ -134,10 +134,7 @@ fn expired_clients_stay_and_block() {
 
 #[test]
 fn unknown_sources_have_no_client() {
-    let config = Config::from_toml(BASE).unwrap();
-    let (snap, report) = compile(&config, &settings());
-    assert!(report.is_ok());
-    let snap = snap.unwrap();
+    let (snap, _) = ok(BASE);
     assert!(matches!(
         snap.client_for("192.0.2.1".parse().unwrap(), 0),
         ClientMatch::Unknown
