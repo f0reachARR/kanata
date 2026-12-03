@@ -10,9 +10,9 @@ Differences from this design in the implementation:
 - Compressed upstream responses of exchanges are refused with 502 (`rewrite-failed`) rather than
   decoded; `accept-encoding: identity` is sent, so only servers that ignore it are affected.
 - Request records carry the rewrite rule's id in `rule`.
-- Unusual spellings of an owned path are refused (`rewrite-required`) before the broker: a path
-  with `%2F` whose readings are owned differently (by different rules, or in one reading only;
-  rules of different kinds could otherwise own different readings of one request), and a path a rule owns only when read loosely (encoded
+- Unusual spellings of an owned path are refused (`rewrite-required`, after the traffic rules)
+  before the broker: a path with `%2F` whose readings are owned by different rules, or by an
+  exchange rule in one reading only (a sign rule owning one reading signs it), and a path a rule owns only when read loosely (encoded
   white space, `?` or `#`, trailing dots; `path::loose_reading`), which would otherwise not be
   owned and could be sent as it is. Correct clients do not send them.
 - An exchange is admitted by the rewrite limits once, before the request step, and keeps its
@@ -536,7 +536,8 @@ never forwarded as it is:
   `connection-rule-overlap` check, `compile.rs:1323`, is the model).
 - **Paths with an encoded `/` (`%2F`)**: the rule owns the request when either reading matches.
   Inject rules need both readings (`eval.rs:511`); here missing the rule would forward the
-  request.
+  request. As implemented, readings owned by different rules, or by an exchange rule in one
+  reading only, are refused, and so are spellings owned only when read loosely (see Status).
 - **No assignment.** When the client has no secret for the slot (or `[]`), the rule does not
   disappear the way inject rules and their derived rules do (`compile.rs:1202`): it still owns its
   requests and refuses them. Its derived allow rule exists only with an assignment, so without one
@@ -675,6 +676,8 @@ proto (`README.md:122`).
 - The JSON Schema (`docs/schema/config.schema.json`) and the OpenAPI description are regenerated.
 
 ## Tests
+
+The tests planned; Status lists those not written yet.
 
 - kanata-policy: ownership on raw-path variants (`%74`, upper case, `//`, a trailing `/`) and
   either `%2F` reading; every method; another port; plain HTTP refused; no assignment (with and
