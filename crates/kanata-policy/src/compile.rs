@@ -445,13 +445,7 @@ pub fn compile(config: &Config, settings: &Settings) -> (Option<Snapshot>, Repor
         // A client's assignment replaces the profile's for that slot as a whole.
         secrets.extend(client.secrets.clone());
         let effective = build_effective(config, &client.profile, &rulesets, &secrets);
-        check_effective(
-            &effective,
-            config,
-            settings,
-            &mut report,
-            Some(&client.name),
-        );
+        check_effective(&effective, config, &mut report, Some(&client.name));
         clients.push(CompiledClient {
             name: client.name.clone(),
             source: client.source.clone(),
@@ -465,7 +459,7 @@ pub fn compile(config: &Config, settings: &Settings) -> (Option<Snapshot>, Repor
         let used = config.clients.iter().any(|c| &c.profile == name);
         if !used {
             let effective = build_effective(config, name, &profile.rulesets, &profile.secrets);
-            check_effective(&effective, config, settings, &mut report, None);
+            check_effective(&effective, config, &mut report, None);
         }
     }
     if !report.is_ok() {

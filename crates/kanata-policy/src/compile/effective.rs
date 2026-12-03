@@ -259,7 +259,6 @@ fn activate_slot(
 pub(super) fn check_effective(
     effective: &Effective,
     config: &Config,
-    _settings: &Settings,
     report: &mut Report,
     client: Option<&str>,
 ) {
