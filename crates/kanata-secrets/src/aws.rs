@@ -222,13 +222,11 @@ mod fake_ssm {
         ResolveRequest {
             secret: "s".into(),
             reference: reference.into(),
-            field: None,
             client: "c".into(),
             profile: "p".into(),
             ruleset: "r".into(),
             slot: "x".into(),
-            keys: Default::default(),
-            placeholders: Default::default(),
+            ..Default::default()
         }
     }
 
