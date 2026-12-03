@@ -79,16 +79,7 @@ pub(super) async fn put_config(
 /// A resource of the configuration as JSON.
 fn resource(config: &Config, kind: &str, name: &str) -> Option<Value> {
     let value = serde_json::to_value(config).ok()?;
-    if kind == "clients" {
-        value
-            .get("clients")?
-            .as_array()?
-            .iter()
-            .find(|c| c["name"] == name)
-            .cloned()
-    } else {
-        value.get(kind)?.get(name).cloned()
-    }
+    resources(&value, kind).remove(name)
 }
 
 /// Replaces (or with `None` removes) one resource.

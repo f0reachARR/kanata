@@ -264,18 +264,9 @@ pub async fn diff(client: &AdminClient, path: &Path) -> Result<bool> {
         bail!("cannot read the configuration: {}", current.body);
     }
     let mut changed = false;
-    for kind in ["secret_sources", "secrets", "rulesets", "profiles"] {
-        let old = current
-            .body
-            .get(kind)
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        let new = new
-            .get(kind)
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
+    for kind in crate::admin::KINDS {
+        let old = crate::admin::resources(&current.body, kind);
+        let new = crate::admin::resources(&new, kind);
         let names: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
         for name in names {
             match (old.get(name), new.get(name)) {
@@ -286,33 +277,6 @@ pub async fn diff(client: &AdminClient, path: &Path) -> Result<bool> {
             }
             changed = true;
         }
-    }
-    let clients = |v: &Value| -> Vec<(String, Value)> {
-        v.get("clients")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .map(|c| (c["name"].as_str().unwrap_or("").to_string(), c.clone()))
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    let (old_clients, new_clients) = (clients(&current.body), clients(&new));
-    let names: BTreeSet<&String> = old_clients
-        .iter()
-        .chain(&new_clients)
-        .map(|(n, _)| n)
-        .collect();
-    for name in names {
-        let a = old_clients.iter().find(|(n, _)| n == name).map(|(_, v)| v);
-        let b = new_clients.iter().find(|(n, _)| n == name).map(|(_, v)| v);
-        match (a, b) {
-            (None, Some(_)) => println!("+ clients.{name}"),
-            (Some(_), None) => println!("- clients.{name}"),
-            (Some(a), Some(b)) if a != b => println!("~ clients.{name}"),
-            _ => continue,
-        }
-        changed = true;
     }
     if !changed {
         println!("no changes");

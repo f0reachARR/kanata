@@ -32,13 +32,31 @@ use crate::settings::ConfigMode;
 use crate::state::{App, CommitError, now_unix};
 
 /// The resource kinds, as they appear in paths and in the configuration.
-const KINDS: &[&str] = &[
+pub const KINDS: &[&str] = &[
     "secret_sources",
     "secrets",
     "rulesets",
     "profiles",
     "clients",
 ];
+
+/// The resources of one kind in a configuration (as JSON) by name. Clients are a list with a
+/// `name` field; the other kinds are maps.
+pub fn resources(config: &Value, kind: &str) -> serde_json::Map<String, Value> {
+    match config.get(kind) {
+        Some(Value::Array(list)) => list
+            .iter()
+            .map(|c| {
+                (
+                    c["name"].as_str().unwrap_or_default().to_string(),
+                    c.clone(),
+                )
+            })
+            .collect(),
+        Some(Value::Object(map)) => map.clone(),
+        _ => serde_json::Map::new(),
+    }
+}
 
 /// Features this proxy understands, for callers to check before sending configuration.
 const CAPABILITIES: &[&str] = &[

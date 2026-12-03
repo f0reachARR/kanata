@@ -94,10 +94,7 @@ pub fn document() -> Value {
             "required": ["error"],
         }),
     );
-    let kinds = json!({
-        "type": "string",
-        "enum": ["secret_sources", "secrets", "rulesets", "profiles", "clients"],
-    });
+    let kinds = json!({ "type": "string", "enum": crate::admin::KINDS });
     let mut paths = Map::new();
     let mut path = |p: &str, item: Value| {
         paths.insert(p.to_string(), item);
@@ -147,10 +144,12 @@ pub fn document() -> Value {
     );
     // `GET /v1/secrets` is the secrets' state; the secret resources are in `/v1/config` and
     // `/v1/secrets/{name}`.
-    let listed_kinds = json!({
-        "type": "string",
-        "enum": ["secret_sources", "rulesets", "profiles", "clients"],
-    });
+    let listed: Vec<&str> = crate::admin::KINDS
+        .iter()
+        .copied()
+        .filter(|k| *k != "secrets")
+        .collect();
+    let listed_kinds = json!({ "type": "string", "enum": listed });
     path(
         "/v1/{kind}",
         json!({
