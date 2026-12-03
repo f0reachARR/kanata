@@ -233,6 +233,22 @@ impl CompiledInject {
             && (self.query.is_empty()
                 || query.is_some_and(|pairs| path::query_matches(&self.query, pairs)))
     }
+
+    /// Whether a request fits this rule in every reading of its path (and there is one).
+    pub fn matches_all(
+        &self,
+        host: &str,
+        port: u16,
+        tls: bool,
+        method: &str,
+        readings: &[Vec<String>],
+        query: Option<&[(String, String)]>,
+    ) -> bool {
+        !readings.is_empty()
+            && readings
+                .iter()
+                .all(|path| self.matches(host, port, tls, method, path, query))
+    }
 }
 
 /// A rewrite rule in effect for a client. It owns the requests to its hosts and paths.

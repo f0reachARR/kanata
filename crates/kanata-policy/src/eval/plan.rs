@@ -83,18 +83,14 @@ impl Effective {
         let mut claims = Claims::default();
         for (inject_index, inject) in self.injects.iter().enumerate() {
             // Injected only when every reading of the path fits the rule.
-            if scan.readings.is_empty()
-                || !scan.readings.iter().all(|path| {
-                    inject.matches(
-                        &scan.host,
-                        head.port,
-                        head.tls,
-                        &scan.method,
-                        path,
-                        scan.query.as_deref(),
-                    )
-                })
-            {
+            if !inject.matches_all(
+                &scan.host,
+                head.port,
+                head.tls,
+                &scan.method,
+                &scan.readings,
+                scan.query.as_deref(),
+            ) {
                 continue;
             }
             let Some(slot) = self.slots.iter().find(|s| s.key == inject.slot) else {

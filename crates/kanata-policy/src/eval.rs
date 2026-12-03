@@ -520,12 +520,7 @@ impl Effective {
         let method = method.to_ascii_uppercase();
         self.injects
             .iter()
-            .filter(|i| {
-                !readings.is_empty()
-                    && readings
-                        .iter()
-                        .all(|p| i.matches(host, port, tls, &method, p, query.as_deref()))
-            })
+            .filter(|i| i.matches_all(host, port, tls, &method, &readings, query.as_deref()))
             .map(|i| i.id.as_str())
             .collect()
     }
