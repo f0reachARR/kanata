@@ -45,8 +45,8 @@ struct Claims<'c> {
     headers: Vec<(usize, &'c str)>,
     /// Headers set whatever the client sent.
     set_headers: Vec<&'c str>,
-    /// (0 for the query, 1 for the body, parameter).
-    params: Vec<(u8, &'c str)>,
+    /// (query or body, parameter).
+    params: Vec<(InjectIn, &'c str)>,
 }
 
 impl Effective {
@@ -286,8 +286,8 @@ fn inject_targets<'c>(
                 .unwrap_or_default()
                 .iter()
                 .any(|(k, v)| k == param && v.contains(ph));
-            if present && !claims.params.contains(&(0, param)) {
-                claims.params.push((0, param));
+            if present && !claims.params.contains(&(InjectIn::Query, param)) {
+                claims.params.push((InjectIn::Query, param));
                 targets.push(Target::Query {
                     param: param.to_string(),
                 });
@@ -301,7 +301,7 @@ fn inject_targets<'c>(
             let Some(bytes) = scan.readable_body() else {
                 return targets;
             };
-            if claims.params.contains(&(1, param)) {
+            if claims.params.contains(&(InjectIn::Body, param)) {
                 return targets;
             }
             let content_type = header(scan.head.headers, "content-type");
@@ -309,7 +309,7 @@ fn inject_targets<'c>(
                 let text = std::str::from_utf8(bytes).unwrap_or_default();
                 let pairs = path::form_pairs(text).unwrap_or_default();
                 if pairs.iter().any(|(k, v)| k == param && v.contains(ph)) {
-                    claims.params.push((1, param));
+                    claims.params.push((InjectIn::Body, param));
                     targets.push(Target::BodyForm {
                         param: param.to_string(),
                     });
@@ -318,7 +318,7 @@ fn inject_targets<'c>(
                 && json_top_level(bytes, param)
                     .is_ok_and(|v| v.as_str().is_some_and(|s| s.contains(ph)))
             {
-                claims.params.push((1, param));
+                claims.params.push((InjectIn::Body, param));
                 targets.push(Target::BodyJson {
                     param: param.to_string(),
                 });

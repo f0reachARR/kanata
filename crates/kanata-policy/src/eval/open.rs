@@ -47,20 +47,16 @@ impl Snapshot {
 impl Effective {
     /// Whether these rules still allow a connection opened under earlier ones.
     pub fn still_allows(&self, conn: &OpenConnection) -> bool {
-        let effective = self;
         match conn {
             OpenConnection::Http => true,
             OpenConnection::Passthrough { host, port } => {
                 matches!(
-                    effective.connection(Some(host), *port),
+                    self.connection(Some(host), *port),
                     Connection::Passthrough(_)
                 )
             }
             OpenConnection::Tunnel { host, port } => {
-                matches!(
-                    effective.connection(Some(host), *port),
-                    Connection::Tunnel(_)
-                )
+                matches!(self.connection(Some(host), *port), Connection::Tunnel(_))
             }
             OpenConnection::WebSocket {
                 host,
@@ -68,7 +64,7 @@ impl Effective {
                 tls,
                 method,
                 path,
-            } => effective
+            } => self
                 .check(&Head {
                     host,
                     sni: tls.then_some(host.as_str()),

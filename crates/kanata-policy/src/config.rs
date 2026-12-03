@@ -56,14 +56,8 @@ impl Config {
 }
 
 /// `api_version`. Only [`API_VERSION`] is accepted.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ApiVersion;
-
-impl Default for ApiVersion {
-    fn default() -> Self {
-        Self
-    }
-}
 
 impl Serialize for ApiVersion {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
