@@ -394,9 +394,14 @@ mod tests {
                             seconds: if t.r#ref == "far-future" {
                                 i64::MAX
                             } else {
-                                -1
+                                -86_400
                             },
-                            nanos: 1_500_000_000,
+                            // Carries into the seconds: past what SystemTime holds for the first.
+                            nanos: if t.r#ref == "far-future" {
+                                1_500_000_000
+                            } else {
+                                0
+                            },
                         }),
                         ..value("v".into())
                     }),
