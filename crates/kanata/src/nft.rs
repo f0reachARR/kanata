@@ -54,11 +54,12 @@ fn port(addrs: &[SocketAddr]) -> Option<u16> {
     addrs.first().map(|a| a.port())
 }
 
-fn set(out: &mut String, name: &str, kind: &str, items: &[String]) {
+fn set(out: &mut String, name: &str, kind: &str, items: &[impl std::fmt::Display]) {
     let _ = writeln!(out, "  set {name} {{");
     let _ = writeln!(out, "    type {kind}");
     let _ = writeln!(out, "    flags interval");
     if !items.is_empty() {
+        let items: Vec<String> = items.iter().map(ToString::to_string).collect();
         let _ = writeln!(out, "    elements = {{ {} }}", items.join(", "));
     }
     let _ = writeln!(out, "  }}");
@@ -87,17 +88,9 @@ pub fn generate(input: &Input<'_>) -> Result<String> {
     }
     // Interval sets refuse overlapping elements, and client ranges may nest (the longest match
     // wins): merge them first.
-    let sources = IpNet::aggregate(&input.sources);
-    let v4: Vec<String> = sources
-        .iter()
-        .filter(|n| matches!(n, IpNet::V4(_)))
-        .map(|n| n.to_string())
-        .collect();
-    let v6: Vec<String> = sources
-        .iter()
-        .filter(|n| matches!(n, IpNet::V6(_)))
-        .map(|n| n.to_string())
-        .collect();
+    let (v4, v6): (Vec<IpNet>, Vec<IpNet>) = IpNet::aggregate(&input.sources)
+        .into_iter()
+        .partition(|n| matches!(n, IpNet::V4(_)));
     let ifaces: Vec<String> = input
         .interfaces
         .iter()
