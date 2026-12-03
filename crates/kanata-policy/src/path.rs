@@ -241,27 +241,7 @@ pub fn query_matches<K: AsRef<str>, V: AsRef<str>>(
 
 /// Decodes a query key or value; `+` becomes a space.
 pub fn decode_component(text: &str) -> Option<String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' => {
-                let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
-                out.push(u8::from_str_radix(hex, 16).ok()?);
-                i += 3;
-            }
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            byte => {
-                out.push(byte);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8(out).ok()
+    decode(text, true)
 }
 
 /// Percent-encodes a query component (everything but unreserved characters).
@@ -279,18 +259,23 @@ pub fn encode_component(text: &str) -> String {
 
 /// Decodes percent-encoding.
 fn percent_decode(segment: &str) -> Option<String> {
-    let bytes = segment.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
+    decode(segment, false)
+}
+
+/// Decodes `%XX` (two hex digits, nothing else), and `+` as a space when `plus_as_space`. `None`
+/// for a malformed escape or a result that is not UTF-8.
+fn decode(text: &str, plus_as_space: bool) -> Option<String> {
+    let mut bytes = text.bytes();
+    let mut out = Vec::with_capacity(text.len());
+    while let Some(byte) = bytes.next() {
+        out.push(match byte {
+            b'%' => {
+                let mut digit = || char::from(bytes.next()?).to_digit(16);
+                (digit()? * 16 + digit()?) as u8
+            }
+            b'+' if plus_as_space => b' ',
+            byte => byte,
+        });
     }
     String::from_utf8(out).ok()
 }
@@ -421,6 +406,17 @@ mod tests {
             decode_component(&encode_component("x+y=z&")).unwrap(),
             "x+y=z&"
         );
+    }
+
+    #[test]
+    fn decodes_only_two_hex_digits() {
+        assert_eq!(decode_component("a%2Fb+c").unwrap(), "a/b c");
+        assert_eq!(percent_decode("a+b%41").unwrap(), "a+bA");
+        // A sign is not a digit, though `from_str_radix` accepts one.
+        for text in ["%+a", "%-1", "%zz", "%4", "%"] {
+            assert_eq!(decode_component(text), None, "{text}");
+            assert_eq!(percent_decode(text), None, "{text}");
+        }
     }
 
     #[test]
