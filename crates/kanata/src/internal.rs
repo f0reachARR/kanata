@@ -7,12 +7,13 @@ use std::time::Instant;
 use http::{HeaderValue, Request, Response};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
-use kanata_policy::{BlockReason, ClientMatch, Effective};
+use kanata_policy::{BlockReason, Effective};
 
 use crate::body;
 use crate::handler::bytes_response;
 use crate::log::RequestRecord;
 use crate::proxy::ConnCtx;
+use crate::rewrite::HOP_BY_HOP;
 use crate::settings::Forward;
 use crate::state::now_unix;
 use crate::upstream::Body;
@@ -26,17 +27,21 @@ fn current(ctx: &ConnCtx) -> Result<(String, Arc<Effective>), BlockReason> {
         return Err(blocked.reason);
     }
     let snapshot = ctx.app.snapshot();
-    let matched = snapshot.client_for(ctx.source, now_unix());
-    match &matched {
-        ClientMatch::Client(_) if matched.name() == ctx.client.as_deref() => {
-            match (matched.name(), matched.effective()) {
-                (Some(name), Some(e)) => Ok((name.to_string(), e.clone())),
-                _ => Err(BlockReason::ClientUnknown),
-            }
-        }
-        ClientMatch::Expired(_) => Err(BlockReason::ClientExpired),
-        _ => Err(BlockReason::ClientUnknown),
-    }
+    let effective = snapshot.rules_for(ctx.source, ctx.client.as_deref(), now_unix())?;
+    Ok((ctx.client.clone().unwrap_or_default(), effective.clone()))
+}
+
+/// Logs the request with the response's status.
+fn finish(
+    ctx: &ConnCtx,
+    mut record: RequestRecord,
+    started: Instant,
+    response: Response<Body>,
+) -> Response<Body> {
+    record.status = Some(response.status().as_u16());
+    record.duration_ms = Some(started.elapsed().as_millis() as u64);
+    ctx.app.logger.request(record);
+    response
 }
 
 pub async fn handle(
@@ -104,10 +109,7 @@ pub async fn handle(
         },
         _ => body::json(404, &serde_json::json!({ "error": "no such endpoint" })),
     };
-    record.status = Some(response.status().as_u16());
-    record.duration_ms = Some(started.elapsed().as_millis() as u64);
-    app.logger.request(record);
-    response
+    finish(ctx, record, started, response)
 }
 
 /// The refusal for a connection whose client cannot use the proxy's endpoints.
@@ -133,19 +135,21 @@ pub async fn forward(
     mut record: RequestRecord,
     started: Instant,
 ) -> Response<Body> {
-    let app = &ctx.app;
     record.decision = "internal".into();
     record.phase = "finished";
-    let (client, _) = match current(ctx) {
-        Ok(c) => c,
-        Err(reason) => {
-            let response = refused(&mut record, reason);
-            record.status = Some(response.status().as_u16());
-            record.duration_ms = Some(started.elapsed().as_millis() as u64);
-            app.logger.request(record);
-            return response;
-        }
+    let response = match current(ctx) {
+        Ok((client, _)) => send_forward(req, target, &client, &mut record).await,
+        Err(reason) => refused(&mut record, reason),
     };
+    finish(ctx, record, started, response)
+}
+
+async fn send_forward(
+    req: Request<Incoming>,
+    target: &Forward,
+    client: &str,
+    record: &mut RequestRecord,
+) -> Response<Body> {
     let (mut parts, incoming) = req.into_parts();
     // Remove anything the target might read as the client header (servers that turn `_` into
     // `-` or ignore case would otherwise see the client's own value).
@@ -162,19 +166,11 @@ pub async fn forward(
     if let Ok(v) = HeaderValue::from_str(&target.host) {
         parts.headers.insert(http::header::HOST, v);
     }
-    if let Ok(v) = HeaderValue::from_str(&client) {
+    if let Ok(v) = HeaderValue::from_str(client) {
         parts.headers.insert(CLIENT_HEADER, v);
     }
-    for name in [
-        "connection",
-        "keep-alive",
-        "proxy-connection",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-    ] {
-        parts.headers.remove(name);
+    for name in HOP_BY_HOP.iter().chain(&["trailer"]) {
+        parts.headers.remove(*name);
     }
     let pq = parts
         .uri
@@ -201,7 +197,7 @@ pub async fn forward(
         }
     }
     .await;
-    let response = match result {
+    match result {
         Ok(r) => {
             let (parts, incoming) = r.into_parts();
             Response::from_parts(parts, body::incoming(incoming))
@@ -213,11 +209,7 @@ pub async fn forward(
                 &serde_json::json!({ "error": "the forward target is not reachable" }),
             )
         }
-    };
-    record.status = Some(response.status().as_u16());
-    record.duration_ms = Some(started.elapsed().as_millis() as u64);
-    app.logger.request(record);
-    response
+    }
 }
 
 async fn send<S>(stream: S, request: Request<Body>) -> std::io::Result<Response<Incoming>>

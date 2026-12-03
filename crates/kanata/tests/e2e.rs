@@ -615,7 +615,11 @@ audit = "{dir}/audit.jsonl"
         "ask.internal",
         "GET",
         "/v1/asks",
-        &[("x-proxy-client", "admin"), ("x_proxy_client", "admin")],
+        &[
+            ("x-proxy-client", "admin"),
+            ("x_proxy_client", "admin"),
+            ("proxy-authorization", "Basic c2VjcmV0"),
+        ],
         "",
     )
     .await;
@@ -627,6 +631,12 @@ audit = "{dir}/audit.jsonl"
         reply.body
     );
     assert_eq!(reply.body["headers"]["host"], "ask.internal");
+    // Hop-by-hop headers are the proxy's, not the target's.
+    assert!(
+        reply.body["headers"].get("proxy-authorization").is_none(),
+        "{:?}",
+        reply.body
+    );
 }
 
 /// A kept-alive connection that waits between requests is not cut by the request-head deadline.
