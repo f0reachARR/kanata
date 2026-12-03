@@ -13,6 +13,7 @@ pub mod metrics;
 pub mod nft;
 pub mod openapi;
 pub mod proxy;
+pub mod rewrite;
 pub mod server;
 pub mod settings;
 pub mod source;

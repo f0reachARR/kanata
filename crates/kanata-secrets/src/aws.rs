@@ -228,6 +228,7 @@ mod fake_ssm {
             ruleset: "r".into(),
             slot: "x".into(),
             keys: Default::default(),
+            placeholders: Default::default(),
         }
     }
 

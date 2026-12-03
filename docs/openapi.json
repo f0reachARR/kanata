@@ -1081,6 +1081,17 @@
             ],
             "description": "Deadline of one fetch (default 2s for `grpc`, 5s otherwise)."
           },
+          "rewrite_timeout": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Duration"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`grpc`: deadline of one step of a rewrite (default 10s)."
+          },
           "cache_ttl": {
             "anyOf": [
               {
@@ -1193,6 +1204,12 @@
             "items": {
               "$ref": "#/components/schemas/InjectRule"
             }
+          },
+          "rewrite": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RewriteRule"
+            }
           }
         },
         "description": "A reusable bundle of rules, inject rules and slots."
@@ -1202,8 +1219,18 @@
         "additionalProperties": false,
         "properties": {
           "placeholder": {
-            "type": "string",
-            "description": "The placeholder format. `{id}` is replaced with random characters."
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The placeholder format. `{id}` is replaced with random characters. Either this or\n`fields`."
+          },
+          "fields": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Named fields, each with its own placeholder format (for values with several parts, such\nas an access and a refresh token). The names are a contract with `grpc` brokers."
           },
           "hints": {
             "description": "Opaque hints returned to callers (environment variable names, file paths). The proxy does\nnot interpret them."
@@ -1215,9 +1242,6 @@
             ]
           }
         },
-        "required": [
-          "placeholder"
-        ],
         "description": "A frame for a secret: what the placeholder looks like and hints for the client side."
       },
       "Rule": {
@@ -1321,6 +1345,13 @@
           },
           "slot": {
             "type": "string"
+          },
+          "field": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The field of the slot to inject (required for slots with fields)."
           },
           "hosts": {
             "type": "array",
@@ -1463,6 +1494,61 @@
             "description": "Set the header whatever the client sent (for clients that cannot hold a placeholder)."
           }
         ]
+      },
+      "RewriteRule": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Passed to the broker; the id is `<ruleset>/rewrite/<name>`."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/RewriteKind"
+          },
+          "slot": {
+            "type": "string"
+          },
+          "hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Empty means every path."
+          },
+          "allow_private": {
+            "type": "boolean",
+            "description": "Copied to the derived allow rule."
+          }
+        },
+        "required": [
+          "name",
+          "kind",
+          "slot",
+          "hosts"
+        ],
+        "description": "A rewrite rule: requests to its hosts and paths are handed to the broker of the slot's\nsecret, whatever their method or port, and are never sent as the client sent them."
+      },
+      "RewriteKind": {
+        "oneOf": [
+          {
+            "type": "string",
+            "const": "exchange",
+            "description": "Credential endpoints (token, revocation): the broker rewrites the request and the\nresponse; exchanges of one client and secret run one at a time."
+          },
+          {
+            "type": "string",
+            "const": "sign",
+            "description": "The request only (signing, request context); the response is streamed as it is."
+          }
+        ],
+        "description": "What a rewrite rule is for."
       },
       "Profile": {
         "type": "object",

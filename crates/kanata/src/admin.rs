@@ -694,12 +694,7 @@ async fn validate(State(app): State<Arc<App>>, Json(input): Json<ValidateInput>)
         }
     };
     let (snapshot, mut report) = compile(&config, &app.policy_settings);
-    diff_warnings(
-        current,
-        &config,
-        app.policy_settings.default_profile.as_deref(),
-        &mut report,
-    );
+    diff_warnings(current, &config, &mut report);
     let affected = snapshot.map(|s| base.affected(&s)).unwrap_or_default();
     let status = if report.is_ok() {
         StatusCode::OK
@@ -888,6 +883,7 @@ async fn evaluate(State(app): State<Arc<App>>, Json(input): Json<EvalInput>) -> 
             .into_iter()
             .map(|(k, v)| Placeholder {
                 slot: k.slot,
+                field: k.field,
                 value: v,
             })
             .collect(),
@@ -901,6 +897,9 @@ async fn evaluate(State(app): State<Arc<App>>, Json(input): Json<EvalInput>) -> 
     };
     match effective.plan(&head, &verdict, view, &placeholders) {
         Ok(plan) => {
+            if plan.rewrite.is_some() {
+                out["decision"] = "rewritten".into();
+            }
             out["plan"] = serde_json::to_value(&plan).unwrap_or_default();
             // Key values are shown to the caller of the admin API (not logged).
             out["keys"] = plan
@@ -974,13 +973,17 @@ async fn list_placeholders(State(app): State<Arc<App>>, Query(q): Query<ClientQu
                     .find(|s| s.key == key.slot)
                     .and_then(|s| s.hints.clone())
             });
-            json!({
+            let mut item = json!({
                 "client": key.client,
                 "slot": key.slot,
-                "field": key.field,
                 "placeholder": value,
                 "hints": hints,
-            })
+            });
+            // Only for slots with fields, as `POST /v1/placeholders` takes it.
+            if !key.field.is_empty() {
+                item["field"] = key.field.into();
+            }
+            item
         })
         .collect();
     Json(json!({ "placeholders": items })).into_response()
@@ -1020,24 +1023,28 @@ async fn register_placeholder(
         }
         Some(_) => {}
     }
-    // Slots with several fields are not supported yet: every placeholder is for the whole slot.
-    if !input.field.is_empty() {
-        return error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "field must be empty: slots with fields are not supported",
-        );
-    }
     let Some((ruleset, slot)) = input.slot.split_once('.') else {
         return error(StatusCode::BAD_REQUEST, "slot must be <ruleset>.<slot>");
     };
-    let Some(format) = snapshot
+    let Some(slot) = snapshot
         .config
         .rulesets
         .get(ruleset)
         .and_then(|r| r.slots.get(slot))
-        .map(|s| s.placeholder.clone())
     else {
         return error(StatusCode::NOT_FOUND, format!("no slot {}", input.slot));
+    };
+    // `field` is empty for a slot without fields, and one of its fields otherwise.
+    let Some(format) = slot
+        .formats()
+        .into_iter()
+        .find(|(f, _)| *f == input.field)
+        .map(|(_, p)| p.to_string())
+    else {
+        return error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("slot {} has no field {:?}", input.slot, input.field),
+        );
     };
     if let Err(message) = check_registered(&format, &input.placeholder) {
         return error(StatusCode::UNPROCESSABLE_ENTITY, message);

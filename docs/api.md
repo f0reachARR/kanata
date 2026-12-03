@@ -89,13 +89,13 @@ with their origin (`ruleset`, `index`, `derived_from`) and `shadowed` for rules 
 | --- | --- |
 | `GET /v1/secrets` | Each secret's state (last success, last error, cache expiry, use counts, where it is assigned) and each source's health. Never values |
 | `POST /v1/secrets/{name}/refresh` | Drop the cached value (on every proxy sharing the store) |
-| `GET /v1/placeholders?client=` | Issued placeholders with the slots' hints (issuing missing ones for the client) |
-| `POST /v1/placeholders` | `{"client", "slot", "placeholder"}`: register an already issued value, for a client that exists and has not expired (see below) |
+| `GET /v1/placeholders?client=` | Issued placeholders with the slots' hints (issuing missing ones for the client); one per field for slots with fields, with `field` (absent for slots without fields) |
+| `POST /v1/placeholders` | `{"client", "slot", "field", "placeholder"}`: register an already issued value, for a client that exists and has not expired (see below); `field` only for slots with fields |
 
 To take over values issued elsewhere, create the client, register its values, and only then let
 it send requests: the proxy issues a placeholder for every assigned slot on the client's first
 request (or `GET /v1/placeholders?client=`), and a slot that already has one refuses
-registration with 409. Default clients (`~<ip>`) cannot be registered for.
+registration with 409.
 
 ## Logs and health
 
@@ -122,5 +122,12 @@ Blocked requests are answered with this JSON and the header `x-kanata-reason`:
 | `dns-host-mismatch`, `direct-ip` | 403 | The fake-ip name and SNI/Host disagree, or an address that was not given out |
 | `unscannable-body` | 403 | `on_unscannable = "block"` |
 | `secret-unavailable` | 503 | Fetching a value failed |
-| `rate-limited` | 503 | Per-client limits of broker queries |
+| `rate-limited` | 503 | Per-client limits of broker queries or rewrites |
 | `store-unavailable` | 503 | The configuration cannot be used |
+| `rewrite-required` | 403 | A request owned by a rewrite rule that cannot be rewritten (not TLS on 443, monitor mode, no assignment, `TRACE`, an upgrade of an exchange, a body too large or, for an exchange, compressed), or an unusual spelling of an owned path (`%2F` readings owned differently, encoded white space, `?` or `#`, trailing dots) |
+| `rewrite-failed` | 502, 504 | The broker failed or answered wrongly, or the upstream of a rewritten request failed (504: a timeout) |
+| `rewrite-busy` | 503 | Too many exchanges of the same client and secret waiting |
+
+Besides `allowed`, `monitored` and `blocked`, request records have the decisions `rewritten`
+(owned by a rewrite rule and handled by the broker) and `answered` (a broker answered instead of
+giving a value).

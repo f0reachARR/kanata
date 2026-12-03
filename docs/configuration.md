@@ -18,7 +18,6 @@ newer configuration loosely.
 state_dir = "/var/lib/kanata"          # the store (SQLite) and the generated CA
 mode = "managed"                        # or "static"
 config_file = "/etc/kanata/config.toml" # static: the source of truth; managed: seeds an empty store
-default_profile = "guest"               # optional, for sources matching no client
 internal_host = "proxy.internal"
 internal_host_aliases = ["ca.chloe.internal"]
 
@@ -114,13 +113,24 @@ allow_refs = ["/agents/"]  # refs secrets of this source may use
 | `aws-ssm` | parameter name, optionally `:<version>` or `:<label>` | `region`, `assume_role` |
 | `aws-secretsmanager` | name or ARN, optionally `#<stage>`; a secret's `field` picks a JSON key | `region`, `assume_role` |
 | `1password-connect` | `op://<vault>/<item>/[<section>/]<field>` | `url` (`https://`, or `http://` to localhost), `token_env` or `token_file` (limited by `secrets.env_refs` and `secrets.file_refs`), `ca` |
-| `grpc` | passed to the broker | `endpoint` (`unix:<path>` or `https://host:port`), `ca`, `cert`, `key` |
+| `grpc` | passed to the broker | `endpoint` (`unix:<path>` or `https://host:port`), `ca`, `cert`, `key`, `rewrite_timeout` (one step of a rewrite, default 10s) |
 | `file` | path (limited by `secrets.file_refs`) | |
 | `env` | variable name (limited by `secrets.env_refs`) | |
 
 Values are kept in memory only and never written to disk or logs. Not-found and denied answers
 are cached for 10 seconds. Values with an expiry (from brokers) are cached until a minute before
 it and refreshed in the background.
+
+A `grpc` source asks an external broker
+([`proto/kanata/broker/v2/broker.proto`](../proto/kanata/broker/v2/broker.proto)). The broker gets
+the secret's `ref`, the client's name, the keys the inject rule took out of the request and the
+client's placeholders for the slot, and nothing else. It answers with a value (with an optional
+expiry), with no value (the request is sent without injecting), or with a response (status
+400-599) that kanata returns to the client instead of sending the request, recorded with the
+decision `answered`: a broker reports an expired token with a 401, for example. An answer's `ttl`
+can only shorten caching; zero means not cached. A broker that stores a value for one client binds
+it to the placeholders it was given, so that a client deleted and created again (with new
+placeholders) does not get the old one.
 
 ### Secrets
 
@@ -157,6 +167,23 @@ hosts = ["api.github.com"]
 header = "authorization"                 # "Bearer <placeholder>" works: the placeholder is replaced
 ```
 
+A slot has either one `placeholder`, or `fields`: named parts of one value, each with its own
+placeholder, for example an access and a refresh token. Field names are lowercase letters, digits,
+`-` or `_`, and not `value` (the name a slot without fields uses). Inject rules of such a slot
+name the `field` they write, and a field's placeholder may only go where an inject rule of that
+field goes. With a `grpc` source, the field names are those of the broker's value.
+
+```toml
+[rulesets.claude.slots.session]
+fields = { access_token = "sk-ant-oat01-{id}", refresh_token = "sk-ant-ort01-{id}" }
+
+[[rulesets.claude.inject]]
+slot = "session"
+field = "access_token"
+hosts = ["api.anthropic.com"]
+header = "authorization"
+```
+
 #### Traffic rules (`rules`)
 
 | Key | Meaning |
@@ -177,6 +204,7 @@ Rules are evaluated in order; the first match decides; nothing matching is block
 | Key | Meaning |
 | --- | --- |
 | `slot` | Required. A slot of the same ruleset |
+| `field` | For slots with fields (required there): the field to write |
 | `hosts`, `ports`, `methods`, `paths` | Where to inject. Ports default to 443 (TLS only) |
 | `query` | Conditions on query values (`{ service = "git-upload-pack" }`, `*` allowed) |
 | `in` | `header` (default), `query` or `body` |
@@ -189,7 +217,7 @@ Rules are evaluated in order; the first match decides; nothing matching is block
 | `allow` | `false` stops the derived allow rule |
 | `plaintext` | `true` also injects over plain HTTP |
 | `allow_private` | Copied to the derived rule |
-| `refresh_on_status` | Drop the cached value when the upstream answers these statuses (at most every 30s) |
+| `refresh_on_status` | Drop the cached value when the upstream answers these statuses (at most every 30s; for `grpc` sources only the client's value, and the interval is per client) |
 
 Every inject rule whose slot has a secret produces a **derived allow rule** with the same hosts,
 ports, methods and paths, placed after the ruleset's own rules (id `<inject id>/allow`). Identical
@@ -234,6 +262,66 @@ read: those keys are then missing and the entries without them decide (usually t
 and `in = "body"` injection is skipped. Keys choose between secrets; they do not keep a client
 from the other secrets of its profile.
 
+#### Rewrite rules (`rewrite`)
+
+A rewrite rule hands requests to the broker of its slot's secret (a `grpc` source), which
+rewrites them. It is how a client logs in to an OAuth provider by itself while holding only
+placeholders: the broker puts the real tokens into the token request and replaces the tokens in
+the response with the client's placeholders. See [the design](design/broker-v2.md) for the broker's
+side.
+
+```toml
+[rulesets.claude.slots.session]
+fields = { access_token = "sk-ant-oat01-{id}", refresh_token = "sk-ant-ort01-{id}" }
+
+[[rulesets.claude.rewrite]]
+name = "oauth-token"          # passed to the broker
+kind = "exchange"
+slot = "session"
+hosts = ["platform.claude.com"]
+paths = ["/v1/oauth/token", "/v1/oauth/revoke"]
+
+[[rulesets.claude.inject]]
+slot = "session"
+field = "access_token"
+hosts = ["api.anthropic.com"]
+header = "authorization"
+```
+
+| Key | Meaning |
+| --- | --- |
+| `name` | Required; the id is `<ruleset>/rewrite/<name>` |
+| `kind` | Required. `exchange` (credential endpoints: the request and the response are rewritten, one exchange of a client and secret at a time) or `sign` (the request only; the response is streamed as it is) |
+| `slot` | Required. A slot of the same ruleset, assigned one secret without `when` from a `grpc` source |
+| `hosts`, `paths` | The requests the rule owns. No paths: every path |
+| `allow_private` | Copied to the derived allow rule |
+
+A rewrite rule **owns** every request to its hosts and paths, whatever the method or port. An
+owned request is rewritten by the broker or refused (`rewrite-required`); it is never sent as the
+client sent it, and inject rules do not apply to it. Unusual spellings of an owned path are
+refused rather than owned or let through: a path with an encoded `/` (`%2F`) whose two readings
+are owned by different rules, or by an exchange rule in one reading only (a sign rule owning one
+reading signs the request, so `/projects/*/issues` takes `/projects/group%2Fproject/issues`), and
+spellings that some servers read as an owned path (encoded white space, `?` or `#`, trailing
+dots) when another rule or none owns them as sent.
+It is refused over plain HTTP, on a port other than 443, in `monitor` mode, without an
+assignment, with `TRACE`, as an upgrade (exchange), and with a body over `limits.body_scan`, still
+streaming or, for an exchange, compressed. An exchange's upstream response is read whole (up to
+`limits.body_scan`; a compressed one is refused with 502) and goes back to the client only as the
+broker rewrote it. An exchange finishes even if the client goes away (it is still recorded), and
+afterwards the client's cached values of the secret are dropped, so the next request gets the new
+token. Rewrites have limits per client: exchanges 4 at a time, 10 per second (burst 20), counted
+once per exchange; sign rewrites 32 at a time, 100 per second (burst 200). Beyond them requests
+are refused with `rate-limited`; at most 8 requests wait for an exchange of the same client and
+secret (`rewrite-busy` beyond).
+
+With an assignment, a rewrite rule allows its requests (a derived rule for port 443 and every
+method) and makes its slot active; the slot's placeholders may go to the requests it owns.
+Validation refuses a sign rule that may own an exchange's requests, a slot with `fields` assigned
+a secret from a source other than `grpc`, a `passthrough` or `tunnel`
+rule on a rewrite host, and another slot assigned the same source and `ref`; it warns about rewrite
+rules that never own a request (`rewrite-shadowed`) and rewrite rules in monitor profiles.
+
 ### Profiles
 
 ```toml
@@ -262,10 +350,10 @@ expires_at = "2026-12-31T00:00:00Z"
 ```
 
 `source` is an IP address or a CIDR range, or a list of them. The longest matching range wins;
-two clients cannot have the same range. Sources matching no client are refused unless
-`default_profile` is set (each address is then its own client, `~<address>`). The state of such
-a client (recent log records, placeholders, fake-ip addresses) is released after 24 hours with
-no connection and no DNS query; it then gets new placeholders.
+two clients cannot have the same range. Sources matching no client are refused: every machine
+is declared, so that its placeholders and other state belong to a name that the operator
+creates and deletes. Deleting a client (or removing a range from it) drops its placeholders and
+fake-ip addresses; a client created again gets new ones.
 
 A machine with both IPv4 and IPv6 addresses is one client with both
 (`source = ["10.250.0.4", "fd00:250::4"]`). With `dns.range6`, a client may ask for an AAAA
@@ -289,5 +377,5 @@ Errors stop a change. Warnings have stable codes; kanata never refuses a change 
 | `unassigned-slot` | An inject rule's slot has no secret |
 | `wildcard-inject` | An inject rule uses a wildcard host |
 | `assignment-shadowed` | An assignment entry never matches |
-| `nested-client-delete` | Addresses a client loses (removed, or a range removed) fall to an outer client or to `default_profile` |
+| `nested-client-delete` | Addresses a client loses (removed, or a range removed) fall to an outer client |
 | `secret-unreadable`, `source-unavailable` | A reference cannot be read now (applied anyway) |

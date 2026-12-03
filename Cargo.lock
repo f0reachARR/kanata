@@ -1601,10 +1601,12 @@ dependencies = [
  "tokio-rustls 0.26.6",
  "tokio-util",
  "toml",
+ "tonic",
  "tracing",
  "tracing-subscriber",
  "webpki-roots",
  "x509-parser",
+ "zeroize",
 ]
 
 [[package]]
@@ -1630,6 +1632,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-util",
+ "http 1.5.0",
  "http-body-util",
  "hyper 1.13.0",
  "hyper-util",

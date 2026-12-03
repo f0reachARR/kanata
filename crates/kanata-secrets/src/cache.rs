@@ -1,14 +1,17 @@
 //! The layer around providers: caching, expiry, coalescing, deadlines, limits and status.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
 use tokio::sync::OnceCell;
 use tokio::time::Instant;
 
-use crate::{Answer, FetchError, Provider, ResolveRequest, Value};
+use crate::{
+    Answer, FetchError, HttpAnswer, Provider, ResolveRequest, RewriteAnswer, RewriteCall,
+    RewriteKind, Value,
+};
 
 /// Per-source settings.
 #[derive(Debug, Clone, PartialEq)]
@@ -19,6 +22,8 @@ pub struct SourceSettings {
     pub max_stale: Option<Duration>,
     /// The deadline of one fetch.
     pub timeout: Duration,
+    /// The deadline of one step of a rewrite.
+    pub rewrite_timeout: Duration,
 }
 
 impl Default for SourceSettings {
@@ -27,6 +32,7 @@ impl Default for SourceSettings {
             ttl: Duration::from_secs(300),
             max_stale: None,
             timeout: Duration::from_secs(5),
+            rewrite_timeout: Duration::from_secs(10),
         }
     }
 }
@@ -47,6 +53,16 @@ pub struct Limits {
     pub burst_per_client: f64,
     /// For per-request sources: concurrent fetches per client.
     pub concurrency_per_client: usize,
+    /// Exchanges per client: per second, burst and at a time.
+    pub exchange_rate: f64,
+    pub exchange_burst: f64,
+    pub exchange_concurrency: usize,
+    /// Sign rewrites per client (they carry API traffic): per second, burst and at a time.
+    pub sign_rate: f64,
+    pub sign_burst: f64,
+    pub sign_concurrency: usize,
+    /// Requests waiting for an exchange of the same client and secret.
+    pub exchange_waiters: usize,
 }
 
 impl Default for Limits {
@@ -59,6 +75,13 @@ impl Default for Limits {
             rate_per_client: 20.0,
             burst_per_client: 40.0,
             concurrency_per_client: 8,
+            exchange_rate: 10.0,
+            exchange_burst: 20.0,
+            exchange_concurrency: 4,
+            sign_rate: 100.0,
+            sign_burst: 200.0,
+            sign_concurrency: 32,
+            exchange_waiters: 8,
         }
     }
 }
@@ -79,6 +102,8 @@ pub struct SecretStatus {
 pub enum Outcome {
     Value(Arc<Value>),
     NoValue(String),
+    /// Answer the client with this instead of sending the request.
+    Respond(Arc<HttpAnswer>),
 }
 
 #[derive(Debug, Clone)]
@@ -109,16 +134,46 @@ enum CacheKey {
     },
 }
 
+impl CacheKey {
+    fn secret(&self) -> &str {
+        match self {
+            Self::Secret { secret, .. } => secret,
+            Self::Request { request, .. } => &request.secret,
+        }
+    }
+
+    fn source(&self) -> &str {
+        match self {
+            Self::Secret { source, .. } | Self::Request { source, .. } => source,
+        }
+    }
+
+    fn reference(&self) -> &str {
+        match self {
+            Self::Secret { reference, .. } => reference,
+            Self::Request { request, .. } => &request.reference,
+        }
+    }
+
+    /// The client of a per-request answer.
+    fn client(&self) -> Option<&str> {
+        match self {
+            Self::Secret { .. } => None,
+            Self::Request { request, .. } => Some(&request.client),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum Cached {
     Value(Arc<Value>),
     NoValue(String),
+    Respond(Arc<HttpAnswer>),
     Error(FetchError),
 }
 
 struct Entry {
     cached: Cached,
-    secret: String,
     client: Option<String>,
     stored: Instant,
     /// Served without fetching until then.
@@ -139,18 +194,27 @@ struct Bucket {
 }
 
 /// One fetch shared by concurrent callers.
-type Flight = OnceCell<Result<Cached, FetchError>>;
+#[derive(Default)]
+struct Flight {
+    cell: OnceCell<Result<Cached, FetchError>>,
+    /// Set (under the cache lock) when a drop covered the fetch's key: its answer is returned
+    /// to the callers already waiting, but not stored.
+    dropped: AtomicBool,
+}
 
 struct Inner {
     sources: RwLock<HashMap<String, Arc<Source>>>,
     cache: Mutex<HashMap<CacheKey, Entry>>,
     inflight: Mutex<HashMap<CacheKey, Arc<Flight>>>,
     status: Mutex<HashMap<String, SecretStatus>>,
-    last_refresh: Mutex<HashMap<String, Instant>>,
+    /// When a secret's values were last dropped, per secret, and per client for per-request
+    /// sources.
+    last_refresh: Mutex<HashMap<(String, Option<String>), Instant>>,
     buckets: Mutex<HashMap<String, Bucket>>,
-    /// Bumped whenever cached values are dropped: a fetch that started before stores nothing,
-    /// so that a value from before the drop does not come back.
-    epoch: AtomicU64,
+    /// Rewrite limits, per client and kind.
+    rewrite_buckets: Mutex<HashMap<(String, RewriteKind), Bucket>>,
+    /// One exchange at a time per (source, ref, client).
+    exchanges: Mutex<HashMap<(String, String, String), Arc<TargetLock>>>,
     limits: Limits,
 }
 
@@ -202,7 +266,8 @@ impl Secrets {
                 status: Mutex::default(),
                 last_refresh: Mutex::default(),
                 buckets: Mutex::default(),
-                epoch: AtomicU64::new(0),
+                rewrite_buckets: Mutex::default(),
+                exchanges: Mutex::default(),
                 limits,
             }),
         }
@@ -234,16 +299,7 @@ impl Secrets {
     }
 
     fn drop_source(&self, name: &str) {
-        self.inner.epoch.fetch_add(1, Ordering::AcqRel);
-        self.inner
-            .cache
-            .lock()
-            .expect("lock")
-            .retain(|k, _| match k {
-                CacheKey::Secret { source, .. } | CacheKey::Request { source, .. } => {
-                    source != name
-                }
-            });
+        self.inner.drop_where(|k| k.source() == name);
     }
 
     /// Fetches a value through the cache.
@@ -253,50 +309,159 @@ impl Secrets {
 
     /// Drops the cached values of a secret (`POST /v1/secrets/{name}/refresh`).
     pub fn refresh(&self, secret: &str) {
-        self.inner.epoch.fetch_add(1, Ordering::AcqRel);
-        self.inner
-            .cache
-            .lock()
-            .expect("lock")
-            .retain(|_, e| e.secret != secret);
+        self.inner.drop_where(|k| k.secret() == secret);
         self.inner
             .last_refresh
             .lock()
             .expect("lock")
-            .insert(secret.to_string(), Instant::now());
+            .insert((secret.to_string(), None), Instant::now());
     }
 
     /// Drops the cached values of a secret because the upstream rejected it, at most once per
-    /// [`Limits::refresh_interval`]. Returns whether it was dropped.
-    pub fn refresh_on_status(&self, secret: &str) -> bool {
+    /// [`Limits::refresh_interval`]. For per-request sources (brokers) only the client's values
+    /// are dropped, and the interval is per client. Returns whether anything was dropped.
+    pub fn refresh_on_status(&self, source: &str, secret: &str, client: &str) -> bool {
+        let per_request = self
+            .inner
+            .sources
+            .read()
+            .expect("lock")
+            .get(source)
+            .is_some_and(|s| s.provider.per_request());
+        let client = per_request.then(|| client.to_string());
         let now = Instant::now();
         {
             let mut last = self.inner.last_refresh.lock().expect("lock");
-            if let Some(at) = last.get(secret)
+            let key = (secret.to_string(), client.clone());
+            if let Some(at) = last.get(&key)
                 && now.duration_since(*at) < self.inner.limits.refresh_interval
             {
                 return false;
             }
-            last.insert(secret.to_string(), now);
+            last.insert(key, now);
         }
-        self.inner.epoch.fetch_add(1, Ordering::AcqRel);
-        self.inner
-            .cache
-            .lock()
-            .expect("lock")
-            .retain(|_, e| e.secret != secret);
+        self.inner.drop_where(|k| {
+            k.secret() == secret && (client.is_none() || k.client() == client.as_deref())
+        });
         true
     }
 
     /// Drops what was cached for a client (its definition changed or it was removed).
     pub fn drop_client(&self, client: &str) {
-        self.inner.epoch.fetch_add(1, Ordering::AcqRel);
+        self.inner.drop_where(|k| k.client() == Some(client));
+        self.inner.buckets.lock().expect("lock").remove(client);
         self.inner
-            .cache
+            .rewrite_buckets
             .lock()
             .expect("lock")
-            .retain(|_, e| e.client.as_deref() != Some(client));
-        self.inner.buckets.lock().expect("lock").remove(client);
+            .retain(|(c, _), _| c != client);
+        // Locks nobody holds (holders keep the mutex) or waits for (waiters keep the entry):
+        // removing a held one would let a second exchange of the target start.
+        self.inner
+            .exchanges
+            .lock()
+            .expect("lock")
+            .retain(|(_, _, c), lock| {
+                c != client || Arc::strong_count(lock) > 1 || Arc::strong_count(&lock.mutex) > 1
+            });
+        self.inner
+            .last_refresh
+            .lock()
+            .expect("lock")
+            .retain(|(_, c), _| c.as_deref() != Some(client));
+    }
+
+    /// Drops a client's answers for a reference of a per-request source, after something
+    /// changed what the source holds for it (an exchange through a rewrite rule).
+    pub fn drop_target(&self, source: &str, reference: &str, client: &str) {
+        self.inner.drop_where(|k| {
+            k.source() == source && k.reference() == reference && k.client() == Some(client)
+        });
+    }
+
+    /// The request step of a sign rule through a source, within the client's sign limits and
+    /// the source's `rewrite_timeout`. Never cached, coalesced or retried.
+    pub async fn rewrite(
+        &self,
+        source: &str,
+        call: RewriteCall,
+    ) -> Result<RewriteAnswer, FetchError> {
+        let _slot = RewriteSlot::admit(&self.inner, (call.client.clone(), call.kind))?;
+        self.rewrite_step(source, call).await
+    }
+
+    /// One step of an exchange admitted with [`ExchangeGuard::admit`]: the response step is
+    /// never refused by the limits once the request step was let through.
+    pub async fn exchange_step(
+        &self,
+        guard: &ExchangeGuard,
+        source: &str,
+        call: RewriteCall,
+    ) -> Result<RewriteAnswer, FetchError> {
+        if guard.slot.is_none() {
+            return Err(FetchError::Failed("the exchange was not admitted".into()));
+        }
+        self.rewrite_step(source, call).await
+    }
+
+    async fn rewrite_step(
+        &self,
+        source: &str,
+        call: RewriteCall,
+    ) -> Result<RewriteAnswer, FetchError> {
+        let source = self
+            .inner
+            .sources
+            .read()
+            .expect("lock")
+            .get(source)
+            .cloned()
+            .ok_or_else(|| FetchError::UnknownSource(source.to_string()))?;
+        tokio::time::timeout(
+            source.settings.rewrite_timeout,
+            source.provider.rewrite(call),
+        )
+        .await
+        .unwrap_or(Err(FetchError::Timeout))
+    }
+
+    /// Waits for the exchange lock of (source, ref, client), at most `wait`. Fails with
+    /// [`FetchError::Busy`] when too many wait or the wait is over. The guard drops the
+    /// client's cached answers for the reference when it goes, if the broker was called.
+    pub async fn lock_exchange(
+        &self,
+        source: &str,
+        reference: &str,
+        client: &str,
+        wait: Duration,
+    ) -> Result<ExchangeGuard, FetchError> {
+        let target = (
+            source.to_string(),
+            reference.to_string(),
+            client.to_string(),
+        );
+        let lock = self
+            .inner
+            .exchanges
+            .lock()
+            .expect("lock")
+            .entry(target.clone())
+            .or_default()
+            .clone();
+        let waiting = lock.waiters.fetch_add(1, Ordering::AcqRel);
+        let _waiter = Waiter(&lock.waiters);
+        if waiting >= self.inner.limits.exchange_waiters {
+            return Err(FetchError::Busy);
+        }
+        let held = tokio::time::timeout(wait, lock.mutex.clone().lock_owned())
+            .await
+            .map_err(|_| FetchError::Busy)?;
+        Ok(ExchangeGuard {
+            secrets: self.clone(),
+            target,
+            slot: None,
+            _held: held,
+        })
     }
 
     pub fn status(&self) -> HashMap<String, SecretStatus> {
@@ -322,6 +487,22 @@ impl Secrets {
 }
 
 impl Inner {
+    /// Drops cached answers and fetches in flight whose key matches. Fetches already running
+    /// for them store nothing, and later callers start a new fetch instead of joining them.
+    fn drop_where(&self, matches: impl Fn(&CacheKey) -> bool) {
+        // Under the cache lock, which fetches hold while they check `dropped` and store: a
+        // value fetched before the drop does not come back.
+        let mut cache = self.cache.lock().expect("lock");
+        cache.retain(|k, _| !matches(k));
+        self.inflight.lock().expect("lock").retain(|k, flight| {
+            let hit = matches(k);
+            if hit {
+                flight.dropped.store(true, Ordering::Release);
+            }
+            !hit
+        });
+    }
+
     async fn get(
         self: Arc<Self>,
         source_name: &str,
@@ -336,9 +517,13 @@ impl Inner {
             .ok_or_else(|| FetchError::UnknownSource(source_name.to_string()))?;
         let per_request = source.provider.per_request();
         let key = if per_request {
+            // Placeholders are not part of the key: they change only with a purge of the
+            // client, which drops its entries.
+            let mut request = request.clone();
+            request.placeholders.clear();
             CacheKey::Request {
                 source: source_name.to_string(),
-                request: request.clone(),
+                request,
             }
         } else {
             CacheKey::Secret {
@@ -350,7 +535,7 @@ impl Inner {
         };
 
         let now = Instant::now();
-        let mut stale: Option<Cached> = None;
+        let mut stale: Option<(Cached, Instant)> = None;
         {
             let cache = self.cache.lock().expect("lock");
             if let Some(entry) = cache.get(&key) {
@@ -372,7 +557,7 @@ impl Inner {
                         (&entry.cached, source.settings.max_stale)
                     && now < later(entry.fresh_until, max_stale)
                 {
-                    stale = Some(entry.cached.clone());
+                    stale = Some((entry.cached.clone(), entry.stored));
                 }
             }
         }
@@ -391,8 +576,15 @@ impl Inner {
         drop(admission);
         match result {
             Ok(cached) => finish(cached, false),
-            Err(error) => match stale {
-                Some(cached) => {
+            // Not a value that was dropped meanwhile (an exchange rotated it, say).
+            Err(error) => match stale.filter(|(_, stored)| {
+                self.cache
+                    .lock()
+                    .expect("lock")
+                    .get(&key)
+                    .is_some_and(|e| e.stored == *stored)
+            }) {
+                Some((cached, _)) => {
                     tracing::warn!(secret = %request.secret, "using a stale value: {error}");
                     finish(cached, true)
                 }
@@ -432,9 +624,10 @@ impl Inner {
             key,
             cell,
         };
-        flight
+        let shared = &flight.cell;
+        shared
             .cell
-            .get_or_init(|| self.fetch_and_store(source, key, request))
+            .get_or_init(|| self.fetch_and_store(source, key, request, &shared.dropped))
             .await
             .clone()
     }
@@ -444,9 +637,9 @@ impl Inner {
         source: &Source,
         key: &CacheKey,
         request: &ResolveRequest,
+        dropped: &AtomicBool,
     ) -> Result<Cached, FetchError> {
         let settings = &source.settings;
-        let epoch = self.epoch.load(Ordering::Acquire);
         let answer = tokio::time::timeout(settings.timeout, source.provider.resolve(request))
             .await
             .unwrap_or(Err(FetchError::Timeout));
@@ -478,7 +671,7 @@ impl Inner {
                 };
                 (Cached::Value(Arc::new(value)), ttl, hard_until)
             }
-            Ok((Answer::NoValue(reason), hint)) => {
+            Ok((answer @ (Answer::NoValue(_) | Answer::Respond(_)), hint)) => {
                 let mut ttl = limits
                     .negative_ttl
                     .min(settings.ttl.max(Duration::from_secs(1)));
@@ -488,7 +681,12 @@ impl Inner {
                 if hint.no_store {
                     ttl = Duration::ZERO;
                 }
-                (Cached::NoValue(reason), ttl, None)
+                let cached = match answer {
+                    Answer::Respond(response) => Cached::Respond(Arc::new(response)),
+                    Answer::NoValue(reason) => Cached::NoValue(reason),
+                    Answer::Value(_) => unreachable!("matched above"),
+                };
+                (cached, ttl, None)
             }
             Err(error @ (FetchError::NotFound | FetchError::Denied)) => {
                 self.record_error(&request.secret, &error.to_string());
@@ -508,9 +706,10 @@ impl Inner {
                 s.cached_until = (!ttl.is_zero()).then(|| to_system(later(now, ttl)));
             }
         }
-        if !ttl.is_zero() && self.epoch.load(Ordering::Acquire) == epoch {
+        let mut cache = self.cache.lock().expect("lock");
+        // Checked under the cache lock, which drops hold while they set it.
+        if !ttl.is_zero() && !dropped.load(Ordering::Acquire) {
             let client = matches!(key, CacheKey::Request { .. }).then(|| request.client.clone());
-            let mut cache = self.cache.lock().expect("lock");
             if let Some(client) = &client {
                 // Keep a client from growing the cache by varying keys.
                 let mine: Vec<(CacheKey, Instant)> = cache
@@ -534,7 +733,6 @@ impl Inner {
                 key.clone(),
                 Entry {
                     cached: cached.clone(),
-                    secret: request.secret.clone(),
                     client,
                     stored: now,
                     fresh_until,
@@ -589,9 +787,117 @@ impl Inner {
         Ok(())
     }
 
+    /// Token bucket and concurrency limit per client and kind for rewrites.
+    fn admit_rewrite(&self, key: &(String, RewriteKind)) -> Result<(), FetchError> {
+        let limits = &self.limits;
+        let (rate, burst, concurrency) = match key.1 {
+            RewriteKind::Exchange => (
+                limits.exchange_rate,
+                limits.exchange_burst,
+                limits.exchange_concurrency,
+            ),
+            RewriteKind::Sign => (limits.sign_rate, limits.sign_burst, limits.sign_concurrency),
+        };
+        let now = Instant::now();
+        let mut buckets = self.rewrite_buckets.lock().expect("lock");
+        let bucket = buckets.entry(key.clone()).or_insert(Bucket {
+            tokens: burst,
+            at: now,
+            running: 0,
+        });
+        let elapsed = now.duration_since(bucket.at).as_secs_f64();
+        bucket.tokens = (bucket.tokens + elapsed * rate).min(burst);
+        bucket.at = now;
+        if bucket.tokens < 1.0 || bucket.running >= concurrency {
+            return Err(FetchError::RateLimited);
+        }
+        bucket.tokens -= 1.0;
+        bucket.running += 1;
+        Ok(())
+    }
+
     fn release(&self, client: &str) {
         // Called by `Admission` on drop.
         if let Some(b) = self.buckets.lock().expect("lock").get_mut(client) {
+            b.running = b.running.saturating_sub(1);
+        }
+    }
+}
+
+/// The exchange lock of one (source, ref, client).
+#[derive(Default)]
+struct TargetLock {
+    mutex: Arc<tokio::sync::Mutex<()>>,
+    waiters: std::sync::atomic::AtomicUsize,
+}
+
+/// Counts a request waiting for an exchange lock while it waits.
+struct Waiter<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Drop for Waiter<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Holds the exchange lock of a target. When it goes (however the exchange ended, including
+/// cancellation), the client's cached answers for the reference are dropped if the exchange was
+/// admitted (the broker may have been called), then its rewrite slot and the lock are released.
+pub struct ExchangeGuard {
+    secrets: Secrets,
+    target: (String, String, String),
+    slot: Option<RewriteSlot>,
+    _held: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl ExchangeGuard {
+    /// Admits the exchange within the client's exchange limits, once for both steps. From
+    /// then on stored values may change. A refused exchange drops nothing.
+    pub fn admit(&mut self) -> Result<(), FetchError> {
+        if self.slot.is_none() {
+            self.slot = Some(RewriteSlot::admit(
+                &self.secrets.inner,
+                (self.target.2.clone(), RewriteKind::Exchange),
+            )?);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ExchangeGuard {
+    fn drop(&mut self) {
+        if self.slot.is_some() {
+            let (source, reference, client) = &self.target;
+            self.secrets.drop_target(source, reference, client);
+        }
+    }
+}
+
+/// A rewrite in progress, counted against the client's limit until dropped.
+struct RewriteSlot {
+    inner: Arc<Inner>,
+    key: (String, RewriteKind),
+}
+
+impl RewriteSlot {
+    fn admit(inner: &Arc<Inner>, key: (String, RewriteKind)) -> Result<Self, FetchError> {
+        inner.admit_rewrite(&key)?;
+        Ok(Self {
+            inner: inner.clone(),
+            key,
+        })
+    }
+}
+
+impl Drop for RewriteSlot {
+    fn drop(&mut self) {
+        if let Some(b) = self
+            .inner
+            .rewrite_buckets
+            .lock()
+            .expect("lock")
+            .get_mut(&self.key)
+        {
             b.running = b.running.saturating_sub(1);
         }
     }
@@ -611,7 +917,7 @@ impl Drop for FlightGuard<'_> {
         if inflight
             .get(self.key)
             .is_some_and(|c| Arc::ptr_eq(c, &self.cell))
-            && (self.cell.initialized() || Arc::strong_count(&self.cell) <= 2)
+            && (self.cell.cell.initialized() || Arc::strong_count(&self.cell) <= 2)
         {
             inflight.remove(self.key);
         }
@@ -638,6 +944,10 @@ fn finish(cached: Cached, from_cache: bool) -> Result<Fetched, FetchError> {
         }),
         Cached::NoValue(reason) => Ok(Fetched {
             outcome: Outcome::NoValue(reason),
+            from_cache,
+        }),
+        Cached::Respond(response) => Ok(Fetched {
+            outcome: Outcome::Respond(response),
             from_cache,
         }),
         Cached::Error(e) => Err(e),
@@ -716,6 +1026,13 @@ mod tests {
         fn per_request(&self) -> bool {
             self.per_request
         }
+
+        async fn rewrite(&self, call: RewriteCall) -> Result<RewriteAnswer, FetchError> {
+            Ok(RewriteAnswer {
+                state: call.state,
+                message: call.message,
+            })
+        }
     }
 
     fn req(reference: &str) -> ResolveRequest {
@@ -728,6 +1045,7 @@ mod tests {
             ruleset: "r".into(),
             slot: "x".into(),
             keys: Default::default(),
+            placeholders: Default::default(),
         }
     }
 
@@ -735,6 +1053,7 @@ mod tests {
         match &f.outcome {
             Outcome::Value(v) => String::from_utf8(v.primary().unwrap().to_vec()).unwrap(),
             Outcome::NoValue(r) => format!("none:{r}"),
+            Outcome::Respond(r) => format!("respond:{}", r.status),
         }
     }
 
@@ -962,9 +1281,223 @@ mod tests {
     async fn status_drops_are_rate_limited() {
         let fake = Fake::new(false);
         let s = secrets(&fake, SourceSettings::default());
-        assert!(s.refresh_on_status("s-k"));
-        assert!(!s.refresh_on_status("s-k"));
+        assert!(s.refresh_on_status("src", "s-k", "c"));
+        assert!(!s.refresh_on_status("src", "s-k", "c"));
+        // Not per client for a source whose values are not per request.
+        assert!(!s.refresh_on_status("src", "s-k", "other"));
         tokio::time::advance(Duration::from_secs(31)).await;
-        assert!(s.refresh_on_status("s-k"));
+        assert!(s.refresh_on_status("src", "s-k", "c"));
+    }
+
+    /// For per-request sources, a client's rejected value is dropped for that client only, and
+    /// another client's drop is not held back by the interval.
+    #[tokio::test(start_paused = true)]
+    async fn status_drops_are_per_client_for_brokers() {
+        let fake = Fake::new(true);
+        let s = secrets(&fake, SourceSettings::default());
+        let mut other = req("k");
+        other.client = "d".into();
+        s.get("src", &req("k")).await.unwrap();
+        s.get("src", &other).await.unwrap();
+        assert!(s.refresh_on_status("src", "s-k", "c"));
+        assert!(!s.get("src", &req("k")).await.unwrap().from_cache);
+        assert!(s.get("src", &other).await.unwrap().from_cache);
+        assert!(s.refresh_on_status("src", "s-k", "d"));
+        assert!(!s.get("src", &other).await.unwrap().from_cache);
+    }
+
+    /// A drop while a fetch is in flight: the fetch stores nothing, and callers after the drop
+    /// do not join it.
+    #[tokio::test(start_paused = true)]
+    async fn drops_win_over_fetches_in_flight() {
+        let fake = Arc::new(Fake {
+            delay: Duration::from_secs(10),
+            ..Arc::into_inner(Fake::new(true)).unwrap()
+        });
+        let s = secrets(
+            &fake,
+            SourceSettings {
+                timeout: Duration::from_secs(60),
+                ..Default::default()
+            },
+        );
+        let early = tokio::spawn({
+            let s = s.clone();
+            async move { s.get("src", &req("k")).await }
+        });
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        s.drop_target("src", "k", "c");
+        let late = tokio::spawn({
+            let s = s.clone();
+            async move { s.get("src", &req("k")).await }
+        });
+        tokio::time::advance(Duration::from_secs(20)).await;
+        let early = early.await.unwrap().unwrap();
+        let late = late.await.unwrap().unwrap();
+        assert_eq!(value(&early), "v0");
+        // A second fetch, not the one that started before the drop.
+        assert_eq!(value(&late), "v1");
+        // Only the later answer was stored.
+        assert_eq!(value(&s.get("src", &req("k")).await.unwrap()), "v1");
+    }
+
+    /// Exchanges of one target run one at a time; waiting is bounded; the guard drops the
+    /// client's answers for the reference once the broker was called.
+    #[tokio::test(start_paused = true)]
+    async fn exchanges_are_serialized_per_target() {
+        let fake = Fake::new(true);
+        let s = Secrets::new(Limits {
+            exchange_waiters: 1,
+            ..Default::default()
+        });
+        s.set_source("src", fake.clone(), SourceSettings::default());
+        let wait = Duration::from_secs(5);
+        let mut held = s.lock_exchange("src", "k", "c", wait).await.unwrap();
+        // Another target is independent.
+        drop(s.lock_exchange("src", "k", "d", wait).await.unwrap());
+        // One waiter at most; the waiter gives up after `wait`.
+        let waiter = tokio::spawn({
+            let s = s.clone();
+            async move { s.lock_exchange("src", "k", "c", wait).await.map(|_| ()) }
+        });
+        tokio::task::yield_now().await;
+        assert!(matches!(
+            s.lock_exchange("src", "k", "c", wait).await,
+            Err(FetchError::Busy)
+        ));
+        tokio::time::advance(Duration::from_secs(6)).await;
+        assert!(matches!(waiter.await.unwrap(), Err(FetchError::Busy)));
+        // A cached answer of the target is dropped when a guard that called the broker goes.
+        s.get("src", &req("k")).await.unwrap();
+        assert!(s.get("src", &req("k")).await.unwrap().from_cache);
+        held.admit().unwrap();
+        drop(held);
+        assert!(!s.get("src", &req("k")).await.unwrap().from_cache);
+        // Not when the broker was not called.
+        drop(s.lock_exchange("src", "k", "c", wait).await.unwrap());
+        assert!(s.get("src", &req("k")).await.unwrap().from_cache);
+        // Dropping the client's state keeps a held lock.
+        let held = s.lock_exchange("src", "k", "c", wait).await.unwrap();
+        s.drop_client("c");
+        assert!(matches!(
+            s.lock_exchange("src", "k", "c", Duration::from_millis(10))
+                .await,
+            Err(FetchError::Busy)
+        ));
+        drop(held);
+        s.drop_client("c");
+        drop(s.lock_exchange("src", "k", "c", wait).await.unwrap());
+    }
+
+    /// A drop of another key does not keep a fetch in flight from being stored.
+    #[tokio::test(start_paused = true)]
+    async fn drops_of_other_keys_leave_fetches_alone() {
+        let fake = Arc::new(Fake {
+            delay: Duration::from_secs(10),
+            ..Arc::into_inner(Fake::new(true)).unwrap()
+        });
+        let s = secrets(
+            &fake,
+            SourceSettings {
+                timeout: Duration::from_secs(60),
+                ..Default::default()
+            },
+        );
+        let early = tokio::spawn({
+            let s = s.clone();
+            async move { s.get("src", &req("k")).await }
+        });
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        s.drop_target("src", "other", "c");
+        s.drop_target("src", "k", "someone-else");
+        tokio::time::advance(Duration::from_secs(20)).await;
+        assert_eq!(value(&early.await.unwrap().unwrap()), "v0");
+        let again = s.get("src", &req("k")).await.unwrap();
+        assert!(again.from_cache);
+        assert_eq!(value(&again), "v0");
+    }
+
+    /// An exchange is admitted once for both steps; a refused one drops nothing.
+    #[tokio::test(start_paused = true)]
+    async fn exchanges_are_admitted_once() {
+        let fake = Fake::new(true);
+        let s = Secrets::new(Limits {
+            exchange_burst: 1.0,
+            exchange_rate: 0.001,
+            ..Default::default()
+        });
+        s.set_source("src", fake.clone(), SourceSettings::default());
+        let wait = Duration::from_secs(5);
+        let call = || RewriteCall {
+            reference: "k".into(),
+            client: "c".into(),
+            placeholders: Default::default(),
+            rule: "token".into(),
+            kind: RewriteKind::Exchange,
+            state: Default::default(),
+            message: crate::RewriteMessage::Response(HttpAnswer {
+                status: 200,
+                headers: vec![],
+                body: vec![],
+            }),
+        };
+        s.get("src", &req("k")).await.unwrap();
+        let mut guard = s.lock_exchange("src", "k", "c", wait).await.unwrap();
+        // Not admitted: no step.
+        assert!(s.exchange_step(&guard, "src", call()).await.is_err());
+        guard.admit().unwrap();
+        // Both steps go through on one admission.
+        s.exchange_step(&guard, "src", call()).await.unwrap();
+        s.exchange_step(&guard, "src", call()).await.unwrap();
+        drop(guard);
+        assert!(!s.get("src", &req("k")).await.unwrap().from_cache);
+        // The bucket is empty: refused, and the cached answer stays.
+        let mut guard = s.lock_exchange("src", "k", "c", wait).await.unwrap();
+        assert!(matches!(guard.admit(), Err(FetchError::RateLimited)));
+        drop(guard);
+        assert!(s.get("src", &req("k")).await.unwrap().from_cache);
+    }
+
+    /// A stale value is served when fetching fails, but not once it was dropped meanwhile.
+    #[tokio::test(start_paused = true)]
+    async fn dropped_values_are_not_served_stale() {
+        let fake = Arc::new(Fake {
+            delay: Duration::from_secs(10),
+            ..Arc::into_inner(Fake::new(true)).unwrap()
+        });
+        let s = secrets(
+            &fake,
+            SourceSettings {
+                ttl: Duration::from_secs(60),
+                max_stale: Some(Duration::from_secs(3600)),
+                timeout: Duration::from_secs(60),
+                ..Default::default()
+            },
+        );
+        let first = tokio::spawn({
+            let s = s.clone();
+            async move { s.get("src", &req("k")).await }
+        });
+        tokio::time::advance(Duration::from_secs(11)).await;
+        first.await.unwrap().unwrap();
+        tokio::time::advance(Duration::from_secs(120)).await;
+        *fake.fail.lock().unwrap() = true;
+        let fetch = |s: &Secrets| {
+            let s = s.clone();
+            tokio::spawn(async move { s.get("src", &req("k")).await })
+        };
+        // Not dropped: the stale value.
+        let kept = fetch(&s);
+        tokio::time::advance(Duration::from_secs(11)).await;
+        assert_eq!(value(&kept.await.unwrap().unwrap()), "v0");
+        // Dropped during the fetch: an error.
+        let dropped = fetch(&s);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        s.drop_target("src", "k", "c");
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert!(dropped.await.unwrap().is_err());
     }
 }

@@ -15,8 +15,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::Serialize;
 
-use crate::compile::{CompiledInject, CompiledRule, Effective, KeySource};
-use crate::config::{Action, InjectFormat, InjectIn, InjectMode, OnUnscannable, ProfileMode};
+use crate::compile::{CompiledInject, CompiledRewrite, CompiledRule, Effective, KeySource};
+use crate::config::{
+    Action, InjectFormat, InjectIn, InjectMode, OnUnscannable, ProfileMode, RewriteKind,
+};
 use crate::host::normalize_host;
 use crate::path;
 
@@ -40,6 +42,12 @@ pub enum BlockReason {
     SecretUnavailable,
     RateLimited,
     StoreUnavailable,
+    /// A request owned by a rewrite rule that cannot be rewritten.
+    RewriteRequired,
+    /// The broker or the upstream failed during a rewrite.
+    RewriteFailed,
+    /// Too many exchanges of the same client and secret waiting.
+    RewriteBusy,
 }
 
 impl BlockReason {
@@ -61,13 +69,20 @@ impl BlockReason {
             Self::SecretUnavailable => "secret-unavailable",
             Self::RateLimited => "rate-limited",
             Self::StoreUnavailable => "store-unavailable",
+            Self::RewriteRequired => "rewrite-required",
+            Self::RewriteFailed => "rewrite-failed",
+            Self::RewriteBusy => "rewrite-busy",
         }
     }
 
     /// The HTTP status of the response.
     pub fn status(self) -> u16 {
         match self {
-            Self::SecretUnavailable | Self::RateLimited | Self::StoreUnavailable => 503,
+            Self::SecretUnavailable
+            | Self::RateLimited
+            | Self::StoreUnavailable
+            | Self::RewriteBusy => 503,
+            Self::RewriteFailed => 502,
             _ => 403,
         }
     }
@@ -137,6 +152,8 @@ pub struct Verdict<'e> {
     pub rule: Option<&'e CompiledRule>,
     /// In monitor mode: the reason the request would have been blocked.
     pub monitored: Option<Blocked>,
+    /// The rewrite rule that owns the request: it goes to the broker, never as it is.
+    pub rewrite: Option<&'e CompiledRewrite>,
 }
 
 impl Verdict<'_> {
@@ -167,6 +184,9 @@ pub enum Body<'a> {
 pub struct Placeholder {
     /// `<ruleset>.<slot>`.
     pub slot: String,
+    /// The slot's field (empty for slots without fields).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub field: String,
     pub value: String,
 }
 
@@ -202,6 +222,9 @@ pub struct PlanItem {
     #[serde(skip)]
     pub inject_index: usize,
     pub slot: String,
+    /// The slot's field whose value is written (empty for slots without fields).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub field: String,
     /// The secret chosen by the assignment.
     pub secret: String,
     /// The index of the assignment entry that matched.
@@ -235,6 +258,23 @@ pub struct Plan {
     /// Inject rules that matched but chose no secret (no assignment entry matched).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unassigned: Vec<String>,
+    /// The request is owned by a rewrite rule: it goes to the broker instead (no items).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rewrite: Option<PlannedRewrite>,
+}
+
+/// A request handed to the broker of a rewrite rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PlannedRewrite {
+    /// The rewrite rule id.
+    pub rewrite: String,
+    /// The index in [`Effective::rewrites`].
+    #[serde(skip)]
+    pub rewrite_index: usize,
+    /// `<ruleset>.<slot>`.
+    pub slot: String,
+    /// The secret assigned to the slot.
+    pub secret: String,
 }
 
 impl Plan {
@@ -351,7 +391,18 @@ impl Effective {
             return Err(Blocked::new(BlockReason::BadPath));
         };
         let method = head.method.to_ascii_uppercase();
-        // TRACE would echo the injected value back.
+        // A path owned only through an unusual spelling is refused below, once the traffic
+        // rules have had their say.
+        let (owner, misspelled) = match self.owner(&host, &readings, head.path_and_query) {
+            Ok(owner) => (owner, false),
+            Err(rw) => (Some(rw), true),
+        };
+        // TRACE would echo the injected (or rewritten) values back.
+        if method == "TRACE"
+            && let Some(rw) = owner
+        {
+            return Err(Blocked::by(BlockReason::RewriteRequired, &rw.id));
+        }
         if method == "TRACE"
             && let Some(inject) = self
                 .injects
@@ -391,26 +442,104 @@ impl Effective {
                 }),
             };
         }
+        if let Some(rw) = owner {
+            let refuse = || Err(Blocked::by(BlockReason::RewriteRequired, &rw.id));
+            // Monitor mode would neither rewrite nor inject consistently.
+            if self.mode == ProfileMode::Monitor {
+                return refuse();
+            }
+            // Traffic rules decide next: what they block stays blocked.
+            let rule = decided?;
+            if misspelled || rw.assignment.is_empty() {
+                return refuse();
+            }
+            if !head.tls || head.port != 443 {
+                return refuse();
+            }
+            // An upgrade would bypass the response step of an exchange.
+            let upgrade = header(head.headers, "upgrade").is_some() || method == "CONNECT";
+            if upgrade && rw.kind == RewriteKind::Exchange {
+                return refuse();
+            }
+            return Ok(Verdict {
+                rule: Some(rule),
+                monitored: None,
+                rewrite: Some(rw),
+            });
+        }
         match (decided, self.mode) {
             (Ok(rule), _) => Ok(Verdict {
                 rule: Some(rule),
                 monitored: None,
+                rewrite: None,
             }),
             // Monitor relaxes the rules for ports 80 and 443 only; other ports stay enforced.
             (Err(blocked), ProfileMode::Monitor) if head.port == 80 || head.port == 443 => {
                 Ok(Verdict {
                     rule: None,
                     monitored: Some(blocked),
+                    rewrite: None,
                 })
             }
             (Err(blocked), _) => Err(blocked),
         }
     }
 
+    /// Whether a placeholder is one of a slot in effect, with its current shape (a slot that
+    /// changed from `placeholder` to `fields`, or lost a field, leaves former ones behind).
+    pub fn is_current(&self, placeholder: &Placeholder) -> bool {
+        self.slots.iter().any(|s| {
+            s.key == placeholder.slot && s.formats().iter().any(|(f, _)| *f == placeholder.field)
+        })
+    }
+
+    /// The rewrite rule that owns a request: the first in order whose hosts and paths match,
+    /// in any reading of the path. A path owned only through an unusual spelling is refused
+    /// (`Err` with a rule that would own it):
+    /// - readings of a path with `%2F` owned by different rules, or owned by an exchange rule in
+    ///   one reading only (a sign rule owning one reading signs the request; the broker refuses
+    ///   paths it does not know);
+    /// - a path that another rule, or only a rule, owns when read loosely
+    ///   ([`path::loose_reading`]: `%20`, `%3F`, a trailing dot, ...).
+    pub fn owner(
+        &self,
+        host: &str,
+        readings: &[Vec<String>],
+        path_and_query: &str,
+    ) -> Result<Option<&CompiledRewrite>, &CompiledRewrite> {
+        let find = |reading: &[String]| {
+            self.rewrites
+                .iter()
+                .find(|rw| rw.owns(host, std::slice::from_ref(&reading.to_vec())))
+        };
+        let owners: Vec<Option<&CompiledRewrite>> = readings.iter().map(|r| find(r)).collect();
+        let first = owners.iter().flatten().next().copied();
+        if let Some(rw) = first {
+            for other in &owners {
+                match other {
+                    Some(o) if !std::ptr::eq(*o, rw) => return Err(rw),
+                    None if rw.kind == RewriteKind::Exchange => return Err(rw),
+                    _ => {}
+                }
+            }
+        }
+        match (first, find(&path::loose_reading(path_and_query))) {
+            (Some(rw), Some(loose)) if !std::ptr::eq(rw, loose) => Err(loose),
+            (None, Some(loose)) => Err(loose),
+            (first, _) => Ok(first),
+        }
+    }
+
     /// Whether the body has to be read before [`Effective::plan`]: when the client holds
-    /// placeholders (to check where they go) or an inject rule reads or writes the body.
+    /// placeholders (to check where they go), an inject rule reads or writes the body, or a
+    /// rewrite rule hands it to the broker (an assigned rewrite rule makes its slot active).
     pub fn needs_body(&self) -> bool {
         !self.slots.is_empty()
+    }
+
+    /// The rewrite rule of a plan.
+    pub fn rewrite(&self, planned: &PlannedRewrite) -> &CompiledRewrite {
+        &self.rewrites[planned.rewrite_index]
     }
 
     /// Checks placeholders and plans the replacements.
@@ -465,10 +594,14 @@ impl Effective {
             if !(in_headers || in_url || in_body) {
                 continue;
             }
-            let bound = self
-                .injects
-                .iter()
-                .any(|i| i.slot == ph.slot && crate::host::host_matches(&host, &i.hosts));
+            // The owner's slot is bound to the requests it owns, every field of it.
+            let owned = verdict.rewrite.is_some_and(|rw| rw.slot == ph.slot) && self.is_current(ph);
+            let bound = owned
+                || self.injects.iter().any(|i| {
+                    i.slot == ph.slot
+                        && i.field == ph.field
+                        && crate::host::host_matches(&host, &i.hosts)
+                });
             if !bound {
                 let rule = self
                     .injects
@@ -492,6 +625,31 @@ impl Effective {
             return Err(Blocked::by(BlockReason::UnscannableBody, &rule.id));
         }
 
+        // An owned request goes to the broker as a whole; inject rules do not apply.
+        if let Some(rw) = verdict.rewrite {
+            let refuse = || Err(Blocked::by(BlockReason::RewriteRequired, &rw.id));
+            match body {
+                Body::TooLarge | Body::Skipped => return refuse(),
+                Body::Complete(_) if encoded && rw.kind == RewriteKind::Exchange => {
+                    return refuse();
+                }
+                _ => {}
+            }
+            let index = self
+                .rewrites
+                .iter()
+                .position(|r| std::ptr::eq(r, rw))
+                .expect("a rewrite rule of this effective");
+            return Ok(Plan {
+                rewrite: Some(PlannedRewrite {
+                    rewrite: rw.id.clone(),
+                    rewrite_index: index,
+                    slot: rw.slot.clone(),
+                    secret: rw.assignment[0].secret.clone(),
+                }),
+                ..Default::default()
+            });
+        }
         let mut plan = Plan::default();
         // Monitor mode never injects.
         if verdict.monitored.is_some() || self.mode == ProfileMode::Monitor {
@@ -520,7 +678,7 @@ impl Effective {
             };
             let placeholder = placeholders
                 .iter()
-                .find(|p| p.slot == inject.slot)
+                .find(|p| p.slot == inject.slot && p.field == inject.field)
                 .map(|p| p.value.as_str());
             let mut targets: Vec<Target> = Vec::new();
             match (inject.location, inject.mode) {
@@ -632,6 +790,7 @@ impl Effective {
                     inject: inject.id.clone(),
                     inject_index,
                     slot: inject.slot.clone(),
+                    field: inject.field.clone(),
                     secret: entry.secret.clone(),
                     entry: entry_index,
                     keys: keys.clone(),

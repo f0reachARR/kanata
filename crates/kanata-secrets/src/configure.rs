@@ -16,6 +16,9 @@ pub struct BuildContext {
     /// Directories `file` sources and token files may read (checked again after resolving
     /// symbolic links). Empty means no limit (tests).
     pub file_refs: Vec<std::path::PathBuf>,
+    /// The largest body handed to or taken from a broker (`limits.body_scan`); gRPC messages
+    /// may be this much larger than tonic's default.
+    pub body_limit: usize,
 }
 
 /// The settings of a source from its configuration.
@@ -28,6 +31,9 @@ pub fn settings(source: &SecretSource) -> SourceSettings {
         ttl: source.cache_ttl.map_or(Duration::from_secs(300), |d| d.0),
         max_stale: source.max_stale.map(|d| d.0),
         timeout: source.timeout.map_or(default_timeout, |d| d.0),
+        rewrite_timeout: source
+            .rewrite_timeout
+            .map_or(Duration::from_secs(10), |d| d.0),
     }
 }
 
@@ -61,10 +67,16 @@ pub async fn build(source: &SecretSource, ctx: &BuildContext) -> Result<Arc<dyn 
                 cert: source.cert.as_ref().map(Into::into),
                 key: source.key.as_ref().map(Into::into),
             };
-            let timeout = settings(source).timeout;
-            Ok(Arc::new(crate::grpc::GrpcProvider::new(
-                endpoint, &tls, timeout,
-            )?))
+            let settings = settings(source);
+            Ok(Arc::new(
+                crate::grpc::GrpcProvider::new(
+                    endpoint,
+                    &tls,
+                    settings.timeout,
+                    settings.rewrite_timeout,
+                )?
+                .with_body_limit(ctx.body_limit),
+            ))
         }
         SourceType::OnePasswordConnect => {
             let url = source

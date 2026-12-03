@@ -14,6 +14,9 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 
+/// The bodies the test token endpoint (`/oauth/token`) received, in this process.
+pub static TOKEN_HITS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 /// An upstream that echoes what it received as JSON.
 pub struct Upstream {
     pub plain: SocketAddr,
@@ -68,6 +71,39 @@ async fn echo(mut req: Request<Incoming>) -> Result<Response<Out>, std::convert:
             .header("connection", "upgrade")
             .header("upgrade", proto)
             .body(full(Bytes::new()))
+            .unwrap());
+    }
+    // A token endpoint: new tokens on every call (rotation), and what it received.
+    if req.uri().path() == "/oauth/token" {
+        static ISSUED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = ISSUED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let body = req
+            .into_body()
+            .collect()
+            .await
+            .map(|c| c.to_bytes())
+            .unwrap_or_default();
+        let text = String::from_utf8_lossy(&body).to_string();
+        TOKEN_HITS.lock().unwrap().push(text.clone());
+        // Claims a compressed body when asked to (a server that ignores accept-encoding).
+        let encoding = if text.contains("compress") {
+            "gzip"
+        } else {
+            "identity"
+        };
+        return Ok(Response::builder()
+            .header("content-type", "application/json")
+            .header("content-encoding", encoding)
+            .body(full(
+                serde_json::json!({
+                    "access_token": format!("real-access-{n}"),
+                    "refresh_token": format!("real-refresh-{n}"),
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                    "received": String::from_utf8_lossy(&body),
+                })
+                .to_string(),
+            ))
             .unwrap());
     }
     let method = req.method().to_string();

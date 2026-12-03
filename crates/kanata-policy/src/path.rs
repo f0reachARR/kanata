@@ -62,6 +62,26 @@ pub fn readings(path_and_query: &str) -> Option<Vec<Vec<String>>> {
     })
 }
 
+/// A lenient reading of a path, for paths that rewrite rules must not miss: fully
+/// percent-decoded (`%2F` as a separator), cut at a decoded `?` or `#`, with trailing dots and
+/// white space trimmed from segments, lower-cased. Servers that read a path this loosely exist;
+/// a client has no reason to spell an owned path this way.
+pub fn loose_reading(path_and_query: &str) -> Vec<String> {
+    let path = path_and_query.split(['?', '#']).next().unwrap_or_default();
+    let Some(decoded) = percent_decode(path) else {
+        return Vec::new();
+    };
+    let decoded = decoded.split(['?', '#']).next().unwrap_or_default();
+    decoded
+        .split('/')
+        .map(|s| {
+            s.trim_end_matches(|c: char| c == '.' || c.is_whitespace())
+                .to_ascii_lowercase()
+        })
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 /// The path as segments with `%2F` as a separator (the last of [`readings`]).
 pub fn normalize(path_and_query: &str) -> Option<Vec<String>> {
     readings(path_and_query)?.pop()
@@ -79,6 +99,29 @@ pub fn pattern(glob: &str) -> Vec<String> {
 /// Whether a normalized path matches any of the patterns. No patterns match every path.
 pub fn matches_any(patterns: &[Vec<String>], path: &[String]) -> bool {
     patterns.is_empty() || patterns.iter().any(|p| glob(p, path))
+}
+
+/// Whether some path may match both patterns. Errs towards `true`: it is `false` only when a
+/// literal segment differs, or the lengths differ without `**`.
+pub fn patterns_may_intersect(a: &[String], b: &[String]) -> bool {
+    match (a.split_first(), b.split_first()) {
+        (None, None) => true,
+        (Some((x, _)), _) if x == "**" => true,
+        (_, Some((y, _))) if y == "**" => true,
+        (None, Some(_)) | (Some(_), None) => false,
+        (Some((x, xs)), Some((y, ys))) => {
+            let literal = |s: &str| !s.contains('*');
+            (!literal(x) || !literal(y) || x == y) && patterns_may_intersect(xs, ys)
+        }
+    }
+}
+
+/// Whether some path may match a pattern of both sets (no patterns: every path).
+pub fn pattern_sets_may_intersect(a: &[Vec<String>], b: &[Vec<String>]) -> bool {
+    a.is_empty()
+        || b.is_empty()
+        || a.iter()
+            .any(|x| b.iter().any(|y| patterns_may_intersect(x, y)))
 }
 
 /// Whether `path` matches the segment pattern.
@@ -378,5 +421,18 @@ mod tests {
             decode_component(&encode_component("x+y=z&")).unwrap(),
             "x+y=z&"
         );
+    }
+
+    #[test]
+    fn patterns_that_may_intersect() {
+        let may = |a: &str, b: &str| patterns_may_intersect(&pattern(a), &pattern(b));
+        assert!(may("/v1/oauth/token", "/v1/oauth/token"));
+        assert!(!may("/v1/oauth/token", "/v1/oauth/revoke"));
+        assert!(!may("/v1/oauth/token", "/v1/oauth"));
+        assert!(may("/v1/*/token", "/v1/oauth/token"));
+        assert!(may("/v1/**", "/v1/oauth/token"));
+        assert!(may("/**", "/anything"));
+        assert!(!may("/api/**", "/oauth/token"));
+        assert!(pattern_sets_may_intersect(&[], &[pattern("/x")]));
     }
 }

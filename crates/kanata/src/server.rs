@@ -48,13 +48,11 @@ pub async fn start(settings: Settings) -> Result<Running> {
     });
     let app = App::new(settings, store, ca, logger, upstream, fake_ip);
     app.load().await?;
+    app.purge_former_default_clients().await?;
     tokio::spawn(app.clone().watch_store());
     source::startup(&app).await?;
 
     tokio::spawn(app.clone().expire_clients());
-    if app.settings.default_profile.is_some() {
-        tokio::spawn(app.clone().release_defaults());
-    }
     if app.settings.mode == ConfigMode::Static {
         tokio::spawn(source::watch_file(app.clone()));
     }

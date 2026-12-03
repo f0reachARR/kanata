@@ -337,5 +337,13 @@ async fn run(path: PathBuf) -> Result<()> {
         }
     }
     tracing::info!("shutting down");
+    // Exchanges in progress carry tokens the broker has to store.
+    app.rewrites.close();
+    if tokio::time::timeout(std::time::Duration::from_secs(10), app.rewrites.wait())
+        .await
+        .is_err()
+    {
+        tracing::warn!("exchanges still running at shutdown");
+    }
     Ok(())
 }

@@ -47,9 +47,6 @@ pub struct Settings {
     /// The name of this proxy in the store (several proxies may share one).
     #[serde(default)]
     pub node: Option<String>,
-    /// The profile for sources that match no client. Each source address is its own client.
-    #[serde(default)]
-    pub default_profile: Option<String>,
     #[serde(default = "default_internal_host")]
     pub internal_host: String,
     #[serde(default)]
@@ -426,7 +423,6 @@ impl Settings {
         kanata_policy::Settings {
             dns_mode: self.dns.mode,
             interception: self.listen.interception != Interception::None,
-            default_profile: self.default_profile.clone(),
             file_refs: self.secrets.file_refs.clone(),
             env_refs: self.secrets.env_refs.clone(),
         }
