@@ -10,7 +10,7 @@ use kanata_policy::config::RewriteKind;
 use kanata_policy::eval::{self, BlockReason, Blocked, Body as BodyView, Head, Placeholder, Plan};
 use kanata_policy::host::normalize_host;
 use kanata_policy::path::query_keys;
-use kanata_policy::{ClientMatch, Config, Effective, Snapshot};
+use kanata_policy::{Config, Effective, Snapshot};
 use kanata_secrets::HttpAnswer;
 
 use crate::body::{self, ReadBody};
@@ -102,8 +102,9 @@ pub async fn handle(ctx: Arc<ConnCtx>, req: Request<Incoming>) -> Response<Body>
         }
         Err(response) => return response,
     };
-    let effective = match client_effective(&ctx, &snapshot) {
-        Ok(e) => e,
+    // The client is found again for every request: the configuration may have changed.
+    let effective = match snapshot.rules_for(ctx.source, ctx.client.as_deref(), now_unix()) {
+        Ok(e) => e.clone(),
         Err(reason) => return refuse(&ctx, record, Blocked::new(reason), None, started),
     };
     let client = ctx.client.clone().unwrap_or_default();
@@ -358,19 +359,6 @@ async fn forward(
         Err(response) => return response,
     };
     send(ctx, p, written, record, started).await
-}
-
-/// The client's effective rules. The client is found again for every request: the
-/// configuration may have changed.
-fn client_effective(ctx: &ConnCtx, snapshot: &Snapshot) -> Result<Arc<Effective>, BlockReason> {
-    let matched = snapshot.client_for(ctx.source, now_unix());
-    match (&matched, matched.name()) {
-        (ClientMatch::Client(_), name) if name == ctx.client.as_deref() => {
-            Ok(matched.effective().expect("effective").clone())
-        }
-        (ClientMatch::Expired(_), _) => Err(BlockReason::ClientExpired),
-        _ => Err(BlockReason::ClientUnknown),
-    }
 }
 
 /// The body is read up to the limit when it has to be inspected; otherwise it is passed on as

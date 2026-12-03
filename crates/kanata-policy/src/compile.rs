@@ -12,6 +12,7 @@ use crate::config::{
     Action, Assignment, AssignmentEntry, Config, InjectFormat, InjectIn, InjectMode, OnUnscannable,
     ProfileMode, RewriteKind, Rule, SourceType, Sources,
 };
+use crate::eval::BlockReason;
 use crate::host::{host_pattern_covers, hosts_overlap, valid_host_pattern};
 use crate::issue::{Issue, Report};
 use crate::path;
@@ -393,6 +394,22 @@ impl Snapshot {
             .max_by_key(|(_, len)| *len)
             .map(|(c, _)| c);
         ClientMatch::of(best, now_unix)
+    }
+
+    /// The rules of `client` for a request or connection from `source`, found again because the
+    /// configuration may have changed: refused when the address now belongs to another client
+    /// (or none), or the client expired.
+    pub fn rules_for(
+        &self,
+        source: IpAddr,
+        client: Option<&str>,
+        now_unix: i64,
+    ) -> Result<&Arc<Effective>, BlockReason> {
+        match self.client_for(source, now_unix) {
+            ClientMatch::Client(c) if Some(c.name.as_str()) == client => Ok(&c.effective),
+            ClientMatch::Expired(_) => Err(BlockReason::ClientExpired),
+            _ => Err(BlockReason::ClientUnknown),
+        }
     }
 
     /// The client named `name`, which may have expired.

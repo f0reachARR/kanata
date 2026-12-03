@@ -4,7 +4,7 @@
 use std::net::IpAddr;
 
 use super::*;
-use crate::compile::{ClientMatch, Snapshot};
+use crate::compile::Snapshot;
 
 /// What an open connection is, to decide whether a new configuration still allows it.
 #[derive(Debug, Clone)]
@@ -39,13 +39,8 @@ impl Snapshot {
         conn: &OpenConnection,
         now_unix: i64,
     ) -> bool {
-        let m = self.client_for(source, now_unix);
-        match (&m, client) {
-            (ClientMatch::Client(_), Some(name)) if m.name() == Some(name) => {
-                m.effective().expect("effective").still_allows(conn)
-            }
-            _ => false,
-        }
+        self.rules_for(source, client, now_unix)
+            .is_ok_and(|effective| effective.still_allows(conn))
     }
 }
 
@@ -183,6 +178,14 @@ expires_at = "2030-01-01T00:00:00Z"
         ));
         // Expired.
         assert!(!snap.still_allows(ip, Some("c"), &OpenConnection::Http, expiry));
+        assert_eq!(
+            snap.rules_for(ip, Some("c"), expiry).unwrap_err(),
+            BlockReason::ClientExpired
+        );
+        assert_eq!(
+            snap.rules_for(ip, Some("d"), now).unwrap_err(),
+            BlockReason::ClientUnknown
+        );
         // Not relayed that way (any more).
         assert!(!snap.still_allows(ip, Some("c"), &pass("q.example"), now));
         let tunnel = OpenConnection::Tunnel {
