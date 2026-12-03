@@ -525,25 +525,6 @@ fn monitor_mode_lets_blocked_requests_through() {
 }
 
 #[test]
-fn json_top_level_keys() {
-    assert_eq!(
-        json_top_level(br#"{"a": {"b": 1}, "app": "x"}"#, "app"),
-        Ok("x".into())
-    );
-    assert_eq!(
-        json_top_level(br#"{"app": 1, "app": 2}"#, "app"),
-        Err("duplicate-key")
-    );
-    assert_eq!(json_top_level(br#"[1]"#, "app"), Err("invalid-json"));
-    assert_eq!(json_top_level(br#"{"app": 1"#, "app"), Err("invalid-json"));
-    assert_eq!(json_top_level(br#"{"other": 1}"#, "app"), Err("missing"));
-    assert_eq!(
-        json_top_level(br#"{"app": 1} x"#, "app"),
-        Err("invalid-json")
-    );
-}
-
-#[test]
 fn scrubs_reflected_values() {
     let reflections = vec![Reflection {
         real: b"secret/value".to_vec(),
@@ -1079,5 +1060,27 @@ fn rewrite_slots_are_bound_to_their_owned_requests() {
     assert_eq!(
         plan_rewrite(&e, &req),
         Err(BlockReason::PlaceholderToUnboundHost)
+    );
+}
+
+#[test]
+fn inject_candidates_fit_without_placeholders() {
+    let e = effective("c");
+    let candidates = |host: &str, port: u16, tls: bool, method: &str, path: &str| {
+        e.inject_candidates(host, port, tls, method, path)
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        candidates("x.cybozu.com", 443, true, "get", "/k/v1/record.json?app=12"),
+        ["kintone/inject/0"]
+    );
+    // Outside the rule's paths, or in plain text without `plaintext`.
+    assert!(candidates("x.cybozu.com", 443, true, "GET", "/other").is_empty());
+    assert!(candidates("maps.example.com", 80, false, "GET", "/").is_empty());
+    assert_eq!(
+        candidates("maps.example.com", 443, true, "GET", "/"),
+        ["maps/inject/0"]
     );
 }

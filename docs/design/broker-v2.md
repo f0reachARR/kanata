@@ -46,11 +46,11 @@ second.
 that the operator creates and deletes.
 
 A default client (`~<address>`) is identified by its address alone, and its state lives until it
-has been idle for 24 hours (`release_idle_defaults`, `crates/kanata/src/state.rs:410`). A login
+has been idle for 24 hours (`release_idle_defaults`). A login
 stored for such a client would pass to the next machine that gets the address within that time.
 Static secrets do not care, because every default client shares them; values that belong to one
 client do. Deleting a declared client already drops its placeholders (`purged_clients`,
-`crates/kanata-policy/src/compile.rs:1516`, called at `state.rs:321`), which is the signal the
+called from `App::drop_client_state`), which is the signal the
 broker binding below relies on.
 
 The cost is a configuration change per machine created or destroyed (a generation and an audit
@@ -198,7 +198,7 @@ The standard gRPC health service is still used for health. A message with neithe
 
 Every `Target` carries the client's current placeholders for the slot, keyed by field name
 (`value` for a slot without fields). They change when the client is deleted, created again, or
-loses an address range (`purged_clients`), when its `expires_at` passes (`state.rs:472`), when
+loses an address range (`purged_clients`), when its `expires_at` passes (`App::expire_clients`), when
 the slot's ruleset or the slot is renamed, or when an operator registers values (`POST
 /v1/placeholders`). Widening a client's range does not change them: the new addresses share the
 client's logins.
@@ -219,7 +219,7 @@ breaking anything.
 - Unchanged in meaning: it may be cached, coalesced and retried; its timeout is the source's
   `timeout` (default 2s). A `Value` with no fields is an error. A field that an inject rule names
   and the value lacks is `secret-unavailable`, as a missing value is today
-  (`crates/kanata/src/handler.rs:283`).
+  (`handler::values::field_refs`).
 - A broker returns only the fields inject rules use. For OAuth that is the access token, never the
   refresh token, so that the refresh token never sits in kanata's cache.
 - **No value** (`value` and `response` absent): the request is sent without injecting, as today.
@@ -229,18 +229,18 @@ breaking anything.
   all are awaited, and if any answers with a response, the first in rule order is returned and
   nothing is sent. It does not trigger
   `refresh_on_status`, which is about upstream statuses, and it is never served stale (only values
-  are, `crates/kanata-secrets/src/cache.rs:371`). The request is recorded with the decision
+  are, `cache::Inner::get` in kanata-secrets). The request is recorded with the decision
   `answered`. Header rules are those of rewrite answers (below).
 - This is how an expired access token is reported: `401` with `WWW-Authenticate: Bearer
   error="invalid_token"`, so the client refreshes. Today an expired value is a fetch failure and
-  the request is refused as `secret-unavailable` (`cache.rs:465`, `handler.rs:603`), which an
+  the request is refused as `secret-unavailable` (`Inner::fetch_and_store`, `handler::values::fetch_values`), which an
   OAuth client cannot recover from. kanata caches a value only until `expiry_margin` (60s) before
-  its `expires_at` (`cache.rs:471`), so in that last minute every request resolves again. The
+  its `expires_at` (`Inner::fetch_and_store`), so in that last minute every request resolves again. The
   margin is therefore part of the contract: a broker answers 401 (or refreshes on its own) from
   60 seconds before expiry rather than keep returning the old value, which would run every
   request of that minute into the fetch rate limit.
-- `ttl` can only shorten caching (`cache.rs:457`). Absent means the source's `cache_ttl` for a
-  value, and `min(10s, max(cache_ttl, 1s))` for no value or a response (`cache.rs:482`); zero means
+- `ttl` can only shorten caching (`Inner::fetch_and_store`). Absent means the source's `cache_ttl` for a
+  value, and `min(10s, max(cache_ttl, 1s))` for no value or a response; zero means
   not cached.
 - Errors are gRPC statuses, as in v1: `NOT_FOUND` and `PERMISSION_DENIED` are cached like no
   value, others are failures. Status messages are logged, so they must not contain secret
@@ -274,7 +274,7 @@ request step. The broker must answer with a `response`.
 
 **The broker refuses what it does not recognize.** kanata decides ownership on a normalized path
 (lower-cased, percent-decoded, `//` collapsed, either `%2F` reading:
-`crates/kanata-policy/src/path.rs:1`), and the broker gets the path as the client sent it. A
+`kanata_policy::path`), and the broker gets the path as the client sent it. A
 broker therefore MUST answer the request step with an error response (400) for any rule name,
 kind, path, method, grant type or content type it does not expect, rather than pass the request
 through: `/v1/oauth/%74oken` and `/v1/oauth/token/` are owned by a rule for `/v1/oauth/token`, and
@@ -308,7 +308,7 @@ when its response carries no token: it changes stored values.
   refusal). Anything it needs between steps is in `state`, which kanata keeps in memory only,
   never logs, wipes when dropped, and limits to 64 KiB.
 - Rewrites have their own limits per client and kind, separate from secret fetches
-  (`concurrency_per_client` and `rate_per_client`, `cache.rs:45-49`); like those, they are code
+  (`concurrency_per_client` and `rate_per_client` of `cache::Limits`); like those, they are code
   defaults. Exchanges: 4 at a time, 10 per second, burst 20, counted once per exchange. Sign
   rewrites, which carry API traffic: 32 at a time, 100 per second, burst 200. Requests waiting for an exchange's lock do not
   hold a concurrency slot; they are bounded by the waiter limit (8).
@@ -342,7 +342,7 @@ reach it are bounded by the rewrite rate limit.
 | Rewritten and sent upstream | upstream's (or broker's, exchange) | — | `rewritten` |
 | `Resolution.response` | broker's | — | `answered` |
 
-Request records describe the client's request (its path and query keys, `log.rs:97`), not the
+Request records describe the client's request (its path and query keys, `RequestRecord`), not the
 broker's rewritten one, which may carry signature parameters.
 
 ### Request context
@@ -372,7 +372,7 @@ requests, so a long-lived token cannot be both gated by a sign rule and injected
 - Request bodies are complete and transfer-decoded, at most `limits.body_scan`, and not still
   streaming after `limits.body_idle`; otherwise the request is refused (`rewrite-required`). For
   exchange rules a body with `content-encoding` is refused too; sign rules get it as sent. Today
-  such bodies are forwarded uninspected (`handler.rs:220`, `eval.rs:500`), so this is new behavior
+  such bodies are forwarded uninspected (`handler::handle`, `Effective::plan`), so this is new behavior
   for owned requests.
 - Exchange responses are read whole, with `upstream_timeout` as the deadline for the body too;
   `gzip`, `deflate` and `br` are decoded (`accept-encoding: identity` is sent, but not every server
@@ -380,10 +380,10 @@ requests, so a long-lived token cannot be both gated by a sign rule and injected
 - Headers sent to the broker exclude hop-by-hop headers and `host`. From every broker answer,
   kanata drops hop-by-hop headers, `host`, `transfer-encoding`, `content-encoding`,
   `content-length`, `trailer` and `upgrade`, sets `host` to the decided name (as it does for every
-  request, `handler.rs:333`) and `content-length` itself. For sign rules it then restores the
+  request, `handler::headers::forwarded_headers`) and `content-length` itself. For sign rules it then restores the
   client's `content-encoding` (the broker must not change an encoded body; a changed one is an
   invalid answer) and, for a WebSocket upgrade, the `connection` and `upgrade` headers, as it does
-  today (`handler.rs:324`). A header that is not valid HTTP is an
+  today (`forwarded_headers`). A header that is not valid HTTP is an
   invalid answer, not skipped. Order and duplicates are kept. Trailers are not carried in either
   direction.
 - `HttpResponse.status` must be 200–599 (no 1xx, no protocol switch); 400–599 for
@@ -433,15 +433,15 @@ ref = "claude"
 ### Slots with fields
 
 A slot declares either `placeholder` (as today) or `fields`, a map of field name to placeholder
-pattern; `Slot.placeholder` becomes optional (`crates/kanata-policy/src/config.rs:236`). The field
+pattern; `Slot.placeholder` becomes optional. The field
 names are a contract with the broker: they are the keys of `Target.placeholders` and of
 `Value.fields`. `value` is reserved for slots without fields.
 
-Placeholders are already stored per field (`PlaceholderKey.field`,
-`crates/kanata-store/src/lib.rs:74`), but everything above the store works per slot today:
-`Placeholder` has no field (`crates/kanata-policy/src/eval.rs:167`), issuance writes an empty
-field (`state.rs:806`), `plan` takes the slot's first placeholder (`eval.rs:521`), boundness is per
-slot and host (`eval.rs:468`), and the handler injects `Value::primary()` (`handler.rs:276`).
+Placeholders are already stored per field (`PlaceholderKey.field`
+in kanata-store), but everything above the store works per slot today:
+`Placeholder` has no field, issuance writes an empty
+field (`Placeholders::get`), `plan` takes the slot's first placeholder, boundness is per
+slot and host, and the handler injects `Value::primary()`.
 With fields:
 
 - An inject rule names its `field` (required for slots with fields) and replaces only that
@@ -471,7 +471,7 @@ where the real tokens were; the client stores them in its own credential file as
 tokens. kanata does not write files into clients (unlike `credentialFile` in Docker's design).
 
 The client can also read them from the internal endpoint (`GET /v1/placeholders` on the internal
-host, `crates/kanata/src/internal.rs:70`), one entry per field:
+host, `internal::handle`), one entry per field:
 
 ```json
 {"placeholders": [
@@ -533,19 +533,19 @@ never forwarded as it is:
   request on another port reaches kanata only where another rule opens that port, and is refused.
 - **Over plain HTTP**, it is refused. A `passthrough` or `tunnel` rule that overlaps a rewrite
   rule in a profile's effective rules is a validation error (the existing
-  `connection-rule-overlap` check, `compile.rs:1323`, is the model).
+  `connection-rule-overlap` check in `check_effective` is the model).
 - **Paths with an encoded `/` (`%2F`)**: the rule owns the request when either reading matches.
-  Inject rules need both readings (`eval.rs:511`); here missing the rule would forward the
+  Inject rules need both readings (`Effective::plan`); here missing the rule would forward the
   request. As implemented, readings owned by different rules, or by an exchange rule in one
   reading only, are refused, and so are spellings owned only when read loosely (see Status).
 - **No assignment.** When the client has no secret for the slot (or `[]`), the rule does not
-  disappear the way inject rules and their derived rules do (`compile.rs:1202`): it still owns its
+  disappear the way inject rules and their derived rules do (`build_effective`): it still owns its
   requests and refuses them. Its derived allow rule exists only with an assignment, so without one
   the refusal is `not-allowed` unless another rule allows the request, and `rewrite-required`
   when one does.
 - **Monitor mode.** Owned requests are refused for clients in `monitor` mode. Rewriting without
   injecting would log the client in and then fail every API call (`plan` injects nothing in
-  monitor mode, `eval.rs:497`); forwarding would hand it real tokens. Validation warns
+  monitor mode); forwarding would hand it real tokens. Validation warns
   (`rewrite-in-monitor`) when a monitor profile's effective rules contain rewrite rules.
 - **`TRACE`** would echo the rewritten request: refused for both kinds. **Upgrades** (an `upgrade`
   header, or HTTP/2 extended CONNECT with `:protocol`) would bypass the response step: refused
@@ -578,8 +578,7 @@ Refused owned requests get the reason `rewrite-required` (with `x-kanata-reason`
 
 Related behavior, not validation: a slot is active (gets placeholders) when it has an assigned
 inject rule or rewrite rule, where today only inject rules make it active
-(`compile.rs:1202,1276`, `state.rs:802`); an active slot makes `needs_body()` true
-(`eval.rs:412`), so owned requests of a client with an assigned rewrite rule have their body
+(`build_effective`, `Placeholders::get`); an active slot makes `needs_body()` true, so owned requests of a client with an assigned rewrite rule have their body
 read. Rewrite rules without an assignment still own requests but need no body: they are
 refused.
 
@@ -596,29 +595,29 @@ refused.
 These changes are in the common layer (`kanata_secrets::Secrets`), not in providers. The
 `Provider` trait gains `rewrite`, which by default answers that it is not supported; only the
 grpc provider implements it. kanata's internal `ResolveRequest`
-(`crates/kanata-secrets/src/lib.rs:76`) keeps the secret's name, profile, ruleset and slot for the
+keeps the secret's name, profile, ruleset and slot for the
 cache key and logs, and gains the placeholders; only the `Target` fields go on the wire.
 The cache key (`CacheKey::Request`) is built from that request without the placeholders. They
 change on a purge of the client, which drops its entries (`drop_client`), or with a rename of the
 slot or its ruleset, which changes the key anyway; registration (`POST /v1/placeholders`) cannot
-replace an issued placeholder (`Error::Exists`, `crates/kanata-store/src/lib.rs:127`).
+replace an issued placeholder (`Error::Exists`, `Store::placeholder_register`).
 
-- **Key.** Entries stay keyed by kanata's whole request (`cache.rs:96`), including the secret's
+- **Key.** Entries stay keyed by kanata's whole request (`CacheKey`), including the secret's
   name and slot, so that dropping a secret by name (`POST /v1/secrets/{name}/refresh`,
   `refresh_on_status`) keeps working. Entries also record their ref, so an exchange can drop every
   entry of (source, ref, client).
 - **Races.** The epoch is one counter for the whole cache and is compared before the cache lock
-  is taken (`cache.rs:511`), so an older fetch can overwrite a drop; no drop removes fetches in
-  flight (`cache.rs:147`). Every drop (`refresh`, `drop_client`, `drop_source`, the exchange drop)
+  is taken (`Inner::fetch_and_store`), so an older fetch can overwrite a drop; no drop removes fetches in
+  flight (`Inner::inflight`). Every drop (`refresh`, `drop_client`, `drop_source`, the exchange drop)
   removes the in-flight entries it covers, and a fetch stores its answer only if no drop covering
   its key happened since it started, checked under the cache lock. The race exists today for the
   existing drops; this design depends on fixing it.
 - **`refresh_on_status`** drops every client's entry of the secret and is throttled per secret
-  (`cache.rs:271`). For per-request sources it becomes per (secret, client), so one client's 401
+  (`Secrets::refresh_on_status`). For per-request sources it becomes per (secret, client), so one client's 401
   neither drops other clients' values nor hides another client's 401.
 - **Several proxies.** Drops after an exchange and the per-target lock are local. Only the SQLite
   store exists today, so there is one proxy; a shared store would need both to go through it,
-  like `Event::RefreshSecret` (`state.rs:383`).
+  like `Event::RefreshSecret` (`App::watch_store`).
 
 ## Invariants and documentation
 
@@ -753,7 +752,7 @@ slot = { by = "body_form.client_id", "Iv1.aaa" = "gh", "Iv1.bbb" = "other-tool" 
   allow `header.authorization` too, and a request with no selector value is refused.
 - Two accounts of one application (same `client_id`) still cannot be told apart at the
   authorization-code step, where the request carries only a code.
-- It needs a `body_form` key source next to `body_json` (`config.rs:363`).
+- It needs a `body_form` key source next to `body_json` (`InjectRule.keys`).
 - Only the chosen slot's placeholders are bound to the endpoint; another listed slot's
   placeholder sent there is `placeholder-to-unbound-host`.
 
