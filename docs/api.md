@@ -124,8 +124,8 @@ Blocked requests are answered with this JSON and the header `x-kanata-reason`:
 | `secret-unavailable` | 503 | Fetching a value failed |
 | `rate-limited` | 503 | Per-client limits of broker queries or rewrites |
 | `store-unavailable` | 503 | The configuration cannot be used |
-| `rewrite-required` | 403 | A request owned by a rewrite rule that cannot be rewritten (not TLS on 443, monitor mode, no assignment, `TRACE`, an upgrade of an exchange, a body too large or, for an exchange, compressed) |
-| `rewrite-failed` | 502, 504 | The broker failed or answered wrongly, or the upstream of an exchange failed (504: a timeout) |
+| `rewrite-required` | 403 | A request owned by a rewrite rule that cannot be rewritten (not TLS on 443, monitor mode, no assignment, `TRACE`, an upgrade of an exchange, a body too large or, for an exchange, compressed), or an unusual spelling of an owned path (`%2F`, encoded white space, `?` or `#`, trailing dots) |
+| `rewrite-failed` | 502, 504 | The broker failed or answered wrongly, or the upstream of a rewritten request failed (504: a timeout) |
 | `rewrite-busy` | 503 | Too many exchanges of the same client and secret waiting |
 
 Besides `allowed`, `monitored` and `blocked`, request records have the decisions `rewritten`

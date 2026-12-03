@@ -296,19 +296,26 @@ header = "authorization"
 | `hosts`, `paths` | The requests the rule owns. No paths: every path |
 | `allow_private` | Copied to the derived allow rule |
 
-A rewrite rule **owns** every request to its hosts and paths, whatever the method or port, on
-either reading of a path with `%2F`. An owned request is rewritten by the broker or refused
-(`rewrite-required`); it is never sent as the client sent it, and inject rules do not apply to it.
+A rewrite rule **owns** every request to its hosts and paths, whatever the method or port. An
+owned request is rewritten by the broker or refused (`rewrite-required`); it is never sent as the
+client sent it, and inject rules do not apply to it. Unusual spellings of an owned path are
+refused rather than owned or let through: an encoded `/` (`%2F`), and spellings that some servers
+read as the path (encoded white space, `?` or `#`, trailing dots).
 It is refused over plain HTTP, on a port other than 443, in `monitor` mode, without an
 assignment, with `TRACE`, as an upgrade (exchange), and with a body over `limits.body_scan`, still
 streaming or, for an exchange, compressed. An exchange's upstream response is read whole (up to
 `limits.body_scan`; a compressed one is refused with 502) and goes back to the client only as the
-broker rewrote it. An exchange finishes even if the client goes away, and afterwards the client's
-cached values of the secret are dropped, so the next request gets the new token.
+broker rewrote it. An exchange finishes even if the client goes away (it is still recorded), and
+afterwards the client's cached values of the secret are dropped, so the next request gets the new
+token. Rewrites have limits per client: exchanges 4 at a time, 10 per second (burst 20), counted
+once per exchange; sign rewrites 32 at a time, 100 per second (burst 200). Beyond them requests
+are refused with `rate-limited`; at most 8 requests wait for an exchange of the same client and
+secret (`rewrite-busy` beyond).
 
 With an assignment, a rewrite rule allows its requests (a derived rule for port 443 and every
 method) and makes its slot active; the slot's placeholders may go to the requests it owns.
-Validation refuses a sign rule that may own an exchange's requests, a `passthrough` or `tunnel`
+Validation refuses a sign rule that may own an exchange's requests, a slot with `fields` assigned
+a secret from a source other than `grpc`, a `passthrough` or `tunnel`
 rule on a rewrite host, and another slot assigned the same source and `ref`; it warns about rewrite
 rules that never own a request (`rewrite-shadowed`) and rewrite rules in monitor profiles.
 

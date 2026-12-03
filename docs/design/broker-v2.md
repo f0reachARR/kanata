@@ -10,9 +10,17 @@ Differences from this design in the implementation:
 - Compressed upstream responses of exchanges are refused with 502 (`rewrite-failed`) rather than
   decoded; `accept-encoding: identity` is sent, so only servers that ignore it are affected.
 - Request records carry the rewrite rule's id in `rule`.
-- Not covered by tests yet: a client disconnecting during an exchange, shutdown during an
-  exchange, HTTP/2 and WebSocket through a sign rule, and a deleted and re-created client (the
-  broker side of the binding is the broker's).
+- Unusual spellings of an owned path are refused (`rewrite-required`) before the broker: a path
+  with `%2F` that a rule owns in either reading (rules of different kinds could otherwise own
+  different readings of one request), and a path a rule owns only when read loosely (encoded
+  white space, `?` or `#`, trailing dots; `path::loose_reading`), which would otherwise not be
+  owned and could be sent as it is. Correct clients do not send them.
+- An exchange is admitted by the rewrite limits once, before the request step, and keeps its
+  concurrency slot until it ends: the response step is never refused by the limits. A refused
+  exchange drops nothing from the cache.
+- Slots with `fields` may be assigned secrets from `grpc` sources only (`slot-fields-source`).
+- Not covered by tests yet: shutdown during an exchange, HTTP/2 and WebSocket through a sign
+  rule, and a deleted and re-created client (the broker side of the binding is the broker's).
 
 ## Goal
 
@@ -301,8 +309,8 @@ when its response carries no token: it changes stored values.
   never logs, wipes when dropped, and limits to 64 KiB.
 - Rewrites have their own limits per client and kind, separate from secret fetches
   (`concurrency_per_client` and `rate_per_client`, `cache.rs:45-49`); like those, they are code
-  defaults. Exchanges: 4 at a time, 10 per second, burst 20. Sign rewrites, which carry API
-  traffic: 32 at a time, 100 per second, burst 200. Requests waiting for an exchange's lock do not
+  defaults. Exchanges: 4 at a time, 10 per second, burst 20, counted once per exchange. Sign
+  rewrites, which carry API traffic: 32 at a time, 100 per second, burst 200. Requests waiting for an exchange's lock do not
   hold a concurrency slot; they are bounded by the waiter limit (8).
 
 **Fail closed.** Every failure after the request was accepted for rewriting (an error status,
