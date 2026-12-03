@@ -1,7 +1,7 @@
 //! `env` and `file` sources, for development and simple setups. What they may read is limited by
 //! the proxy settings (checked by validation).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 
@@ -31,14 +31,20 @@ pub struct FileProvider {
     pub allowed: Vec<PathBuf>,
 }
 
+/// Whether `path`, after resolving symbolic links, is inside one of `allowed`. Fails when
+/// `path` cannot be resolved (it does not exist, say).
+fn is_within(allowed: &[PathBuf], path: &Path) -> std::io::Result<bool> {
+    let real = std::fs::canonicalize(path)?;
+    Ok(allowed
+        .iter()
+        .any(|dir| std::fs::canonicalize(dir).is_ok_and(|dir| real.starts_with(dir))))
+}
+
 /// Reads a file that, after resolving symbolic links, is inside one of `allowed` (any file when
 /// empty).
-pub fn read_within(allowed: &[PathBuf], path: &std::path::Path) -> Result<Vec<u8>, String> {
+pub fn read_within(allowed: &[PathBuf], path: &Path) -> Result<Vec<u8>, String> {
     if !allowed.is_empty() {
-        let real = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let inside = allowed
-            .iter()
-            .any(|dir| std::fs::canonicalize(dir).is_ok_and(|dir| real.starts_with(dir)));
+        let inside = is_within(allowed, path).map_err(|e| format!("{}: {e}", path.display()))?;
         if !inside {
             return Err(format!(
                 "{} leads outside the allowed directories",
@@ -59,15 +65,7 @@ impl Provider for FileProvider {
         if !self.allowed.is_empty() {
             let allowed = self.allowed.clone();
             let checked = path.clone();
-            let inside =
-                tokio::task::spawn_blocking(move || {
-                    let Ok(real) = std::fs::canonicalize(&checked) else {
-                        return None;
-                    };
-                    Some(allowed.iter().any(|dir| {
-                        std::fs::canonicalize(dir).is_ok_and(|dir| real.starts_with(dir))
-                    }))
-                })
+            let inside = tokio::task::spawn_blocking(move || is_within(&allowed, &checked).ok())
                 .await
                 .map_err(|e| FetchError::Failed(e.to_string()))?;
             // A file that cannot be resolved (missing) is reported by the read below.
