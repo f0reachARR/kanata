@@ -142,11 +142,20 @@ pub fn scrub_reflection(value: &[u8], reflections: &[Reflection]) -> Option<Vec<
     out
 }
 
-/// `Basic` credentials with `password`; the plain `user:password` is wiped once encoded.
+/// `Basic` credentials with `password`. The header is the only copy left: the plain
+/// `user:password` is wiped, and the encoding is written straight into a buffer sized for it (a
+/// buffer that grew would leave the shorter one behind unwiped).
 fn basic_header(user: &str, password: &[u8]) -> Vec<u8> {
-    let mut raw = Zeroizing::new(format!("{user}:").into_bytes());
+    let mut raw = Zeroizing::new(Vec::with_capacity(user.len() + 1 + password.len()));
+    raw.extend_from_slice(user.as_bytes());
+    raw.push(b':');
     raw.extend_from_slice(password);
-    format!("Basic {}", BASE64.encode(&*raw)).into_bytes()
+    const PREFIX: &str = "Basic ";
+    let len = base64::encoded_len(raw.len(), true).expect("a header fits in memory");
+    let mut header = String::with_capacity(PREFIX.len() + len);
+    header.push_str(PREFIX);
+    BASE64.encode_string(&*raw, &mut header);
+    header.into_bytes()
 }
 
 fn replace_bytes(haystack: &[u8], needle: &[u8], with: &[u8]) -> Vec<u8> {
