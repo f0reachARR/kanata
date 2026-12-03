@@ -255,13 +255,10 @@ pub struct CompiledRewrite {
 }
 
 impl CompiledRewrite {
-    /// Whether the rule owns a request to `host` with one of these path readings (any reading:
-    /// missing the rule would send the request unrewritten).
-    pub fn owns(&self, host: &str, readings: &[Vec<String>]) -> bool {
+    /// Whether the rule owns a request to `host` with this reading of the path.
+    pub fn owns(&self, host: &str, reading: &[String]) -> bool {
         crate::host::host_matches(host, &self.hosts)
-            && readings
-                .iter()
-                .any(|p| path::matches_any(&self.path_patterns, p))
+            && path::matches_any(&self.path_patterns, reading)
     }
 
     fn may_overlap(&self, other: &CompiledRewrite) -> bool {
