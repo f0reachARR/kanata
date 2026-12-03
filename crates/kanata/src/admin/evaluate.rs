@@ -1,5 +1,7 @@
 //! Validation, evaluation and effective rules: what a configuration would do, without changing it.
 
+use kanata_policy::Effective;
+
 use super::config::with_resource;
 use super::*;
 
@@ -95,10 +97,10 @@ pub struct EvalInput {
 
 pub(super) async fn evaluate(
     State(app): State<Arc<App>>,
-    Json(input): Json<EvalInput>,
+    Json(mut input): Json<EvalInput>,
 ) -> Response {
     let current = app.snapshot();
-    let snapshot = match input.config {
+    let snapshot = match input.config.take() {
         Some(config) => {
             let config: Config = match serde_json::from_value(config) {
                 Ok(c) => c,
@@ -137,89 +139,6 @@ pub(super) async fn evaluate(
         return Json(json!({ "client": client, "decision": "blocked", "reason": reason }))
             .into_response();
     };
-    let port = input.port.unwrap_or(443);
-    let tls = input.tls.unwrap_or(port != 80);
-    let host = kanata_policy::host::normalize_host(&input.host);
-    let method = input.method.unwrap_or_else(|| "GET".into());
-    let path = input.path.unwrap_or_else(|| "/".into());
-    let headers: Vec<(String, Vec<u8>)> = match input.headers {
-        Some(Value::Array(names)) => names
-            .iter()
-            .filter_map(|n| n.as_str())
-            .map(|n| (n.to_ascii_lowercase(), vec![]))
-            .collect(),
-        Some(Value::Object(map)) => map
-            .iter()
-            .map(|(n, v)| {
-                (
-                    n.to_ascii_lowercase(),
-                    v.as_str().unwrap_or_default().as_bytes().to_vec(),
-                )
-            })
-            .collect(),
-        _ => vec![],
-    };
-    let mut out = json!({
-        "client": client,
-        "profile": effective.profile,
-        "mode": effective.mode,
-        "generation": snapshot.generation,
-    });
-    let connection = effective.connection(Some(&host), port);
-    out["connection"] = match &connection {
-        Connection::Http => json!({ "kind": "http" }),
-        Connection::Passthrough(r) => json!({ "kind": "passthrough", "rule": r.id }),
-        Connection::Tunnel(r) => json!({ "kind": "tunnel", "rule": r.id }),
-        Connection::Blocked(b) => json!({ "kind": "blocked", "reason": b.reason }),
-    };
-    match connection {
-        Connection::Passthrough(r) | Connection::Tunnel(r) => {
-            out["decision"] = "allowed".into();
-            out["rule"] = serde_json::to_value(r).unwrap_or_default();
-            return Json(out).into_response();
-        }
-        Connection::Blocked(b) => {
-            out["decision"] = "blocked".into();
-            out["reason"] = b.reason.as_str().into();
-            return Json(out).into_response();
-        }
-        Connection::Http => {}
-    }
-    let sni = input.sni.or_else(|| tls.then(|| host.clone()));
-    let head = Head {
-        host: &host,
-        sni: sni.as_deref(),
-        tls,
-        port,
-        dns_name: None,
-        method: &method,
-        path_and_query: &path,
-        headers: &headers,
-    };
-    let verdict = match effective.check(&head) {
-        Ok(v) => v,
-        Err(b) => {
-            out["decision"] = "blocked".into();
-            out["reason"] = b.reason.as_str().into();
-            out["rule"] = b.rule.into();
-            return Json(out).into_response();
-        }
-    };
-    out["decision"] = if verdict.monitored.is_some() {
-        "monitored"
-    } else {
-        "allowed"
-    }
-    .into();
-    if let Some(m) = &verdict.monitored {
-        out["reason"] = m.reason.as_str().into();
-    }
-    if let Some(rule) = verdict.rule {
-        out["rule"] = serde_json::to_value(rule).unwrap_or_default();
-    }
-    // Inject rules whose conditions fit, whether or not a placeholder is present.
-    let candidates = effective.inject_candidates(&host, port, tls, &method, &path);
-    out["candidates"] = json!(candidates);
     // The placeholders already issued to the client (none are created by evaluation).
     let placeholders: Vec<Placeholder> = match &client {
         Some(c) => app
@@ -236,13 +155,141 @@ pub(super) async fn evaluate(
             .collect(),
         None => vec![],
     };
-    let body = input.body.as_deref().map(str::as_bytes);
-    let view = match body {
+    let request = EvalRequest::new(input);
+    Json(evaluation(
+        &effective,
+        client,
+        snapshot.generation,
+        &request,
+        &placeholders,
+    ))
+    .into_response()
+}
+
+/// A request to evaluate, with the defaults filled in.
+struct EvalRequest {
+    /// Normalized.
+    host: String,
+    port: u16,
+    tls: bool,
+    sni: Option<String>,
+    method: String,
+    path: String,
+    headers: Vec<(String, Vec<u8>)>,
+    body: Option<String>,
+}
+
+impl EvalRequest {
+    fn new(input: EvalInput) -> Self {
+        let port = input.port.unwrap_or(443);
+        let tls = input.tls.unwrap_or(port != 80);
+        let host = kanata_policy::host::normalize_host(&input.host);
+        let headers: Vec<(String, Vec<u8>)> = match input.headers {
+            Some(Value::Array(names)) => names
+                .iter()
+                .filter_map(|n| n.as_str())
+                .map(|n| (n.to_ascii_lowercase(), vec![]))
+                .collect(),
+            Some(Value::Object(map)) => map
+                .iter()
+                .map(|(n, v)| {
+                    (
+                        n.to_ascii_lowercase(),
+                        v.as_str().unwrap_or_default().as_bytes().to_vec(),
+                    )
+                })
+                .collect(),
+            _ => vec![],
+        };
+        EvalRequest {
+            sni: input.sni.or_else(|| tls.then(|| host.clone())),
+            host,
+            port,
+            tls,
+            method: input.method.unwrap_or_else(|| "GET".into()),
+            path: input.path.unwrap_or_else(|| "/".into()),
+            headers,
+            body: input.body,
+        }
+    }
+}
+
+/// What would happen to a request of a client with these effective rules: the connection-level
+/// decision, then the rules, the inject rules that fit and the plan.
+fn evaluation(
+    effective: &Effective,
+    client: Option<String>,
+    generation: u64,
+    req: &EvalRequest,
+    placeholders: &[Placeholder],
+) -> Value {
+    let mut out = json!({
+        "client": client,
+        "profile": effective.profile,
+        "mode": effective.mode,
+        "generation": generation,
+    });
+    let connection = effective.connection(Some(&req.host), req.port);
+    out["connection"] = match &connection {
+        Connection::Http => json!({ "kind": "http" }),
+        Connection::Passthrough(r) => json!({ "kind": "passthrough", "rule": r.id }),
+        Connection::Tunnel(r) => json!({ "kind": "tunnel", "rule": r.id }),
+        Connection::Blocked(b) => json!({ "kind": "blocked", "reason": b.reason }),
+    };
+    match connection {
+        Connection::Passthrough(r) | Connection::Tunnel(r) => {
+            out["decision"] = "allowed".into();
+            out["rule"] = serde_json::to_value(r).unwrap_or_default();
+            return out;
+        }
+        Connection::Blocked(b) => {
+            out["decision"] = "blocked".into();
+            out["reason"] = b.reason.as_str().into();
+            return out;
+        }
+        Connection::Http => {}
+    }
+    let head = Head {
+        host: &req.host,
+        sni: req.sni.as_deref(),
+        tls: req.tls,
+        port: req.port,
+        dns_name: None,
+        method: &req.method,
+        path_and_query: &req.path,
+        headers: &req.headers,
+    };
+    let verdict = match effective.check(&head) {
+        Ok(v) => v,
+        Err(b) => {
+            out["decision"] = "blocked".into();
+            out["reason"] = b.reason.as_str().into();
+            out["rule"] = b.rule.into();
+            return out;
+        }
+    };
+    out["decision"] = if verdict.monitored.is_some() {
+        "monitored"
+    } else {
+        "allowed"
+    }
+    .into();
+    if let Some(m) = &verdict.monitored {
+        out["reason"] = m.reason.as_str().into();
+    }
+    if let Some(rule) = verdict.rule {
+        out["rule"] = serde_json::to_value(rule).unwrap_or_default();
+    }
+    // Inject rules whose conditions fit, whether or not a placeholder is present.
+    let candidates =
+        effective.inject_candidates(&req.host, req.port, req.tls, &req.method, &req.path);
+    out["candidates"] = json!(candidates);
+    let view = match req.body.as_deref().map(str::as_bytes) {
         Some([]) => BodyView::Empty,
         Some(b) => BodyView::Complete(b),
         None => BodyView::Empty,
     };
-    match effective.plan(&head, &verdict, view, &placeholders) {
+    match effective.plan(&head, &verdict, view, placeholders) {
         Ok(plan) => {
             if plan.rewrite.is_some() {
                 out["decision"] = "rewritten".into();
@@ -262,7 +309,7 @@ pub(super) async fn evaluate(
             out["rule"] = b.rule.into();
         }
     }
-    Json(out).into_response()
+    out
 }
 
 pub(super) async fn effective(
@@ -286,5 +333,122 @@ pub(super) async fn effective(
             )
         }
         None => error(StatusCode::NOT_FOUND, format!("no client named {name:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kanata_policy::Snapshot;
+
+    use super::*;
+
+    const CONFIG: &str = r#"
+api_version = "v1"
+[secret_sources.env]
+type = "env"
+[secrets.k]
+source = "env"
+ref = "KANATA_K"
+[rulesets.r]
+[[rulesets.r.rules]]
+hosts = ["a.example"]
+paths = ["/api/**"]
+action = "allow"
+[[rulesets.r.rules]]
+hosts = ["p.example"]
+action = "passthrough"
+[[rulesets.r.rules]]
+hosts = ["b.example"]
+action = "allow"
+[rulesets.r.slots.key]
+placeholder = "k-{id}"
+[[rulesets.r.inject]]
+slot = "key"
+hosts = ["a.example"]
+paths = ["/api/**"]
+header = "x-key"
+allow = false
+[profiles.p]
+rulesets = ["r"]
+secrets = { "r.key" = "k" }
+[[clients]]
+name = "c"
+source = "10.0.0.1"
+profile = "p"
+"#;
+
+    fn snapshot() -> Snapshot {
+        let settings = kanata_policy::Settings {
+            env_refs: vec!["KANATA_".into()],
+            ..Default::default()
+        };
+        let (snap, report) = compile(&Config::from_toml(CONFIG).unwrap(), &settings);
+        assert!(report.is_ok(), "{:#?}", report.errors);
+        snap.unwrap()
+    }
+
+    fn evaluate(request: Value) -> Value {
+        let snapshot = snapshot();
+        let effective = snapshot.effective_for("c").unwrap();
+        let placeholders = [Placeholder {
+            slot: "r.key".into(),
+            field: String::new(),
+            value: "k-abc".into(),
+        }];
+        let input: EvalInput = serde_json::from_value(request).unwrap();
+        evaluation(
+            effective,
+            Some("c".into()),
+            7,
+            &EvalRequest::new(input),
+            &placeholders,
+        )
+    }
+
+    #[test]
+    fn connections_are_decided_first() {
+        let out = evaluate(json!({ "host": "P.example." }));
+        assert_eq!(
+            out["connection"],
+            json!({ "kind": "passthrough", "rule": "r/rules/1" })
+        );
+        assert_eq!(out["decision"], "allowed");
+        assert_eq!(out["rule"]["id"], "r/rules/1");
+        let out = evaluate(json!({ "host": "a.example", "port": 8080 }));
+        assert_eq!(out["connection"]["kind"], "blocked");
+        assert_eq!(out["decision"], "blocked");
+        assert_eq!(out["reason"], "not-allowed");
+        assert_eq!(out["generation"], 7);
+    }
+
+    #[test]
+    fn planned_requests_show_candidates_and_plan() {
+        let out = evaluate(json!({
+            "host": "a.example",
+            "path": "/api/x",
+            "headers": { "X-Key": "k-abc" },
+        }));
+        assert_eq!(out["decision"], "allowed", "{out}");
+        assert_eq!(out["connection"]["kind"], "http");
+        assert_eq!(out["rule"]["id"], "r/rules/0");
+        assert_eq!(out["candidates"], json!(["r/inject/0"]));
+        assert_eq!(out["plan"]["items"][0]["secret"], "k");
+        assert_eq!(out["keys"], json!({ "r/inject/0": {} }));
+        // Header names alone: nothing to replace.
+        let out = evaluate(json!({ "host": "a.example", "path": "/api/x", "headers": ["x-key"] }));
+        assert_eq!(out["plan"], json!({ "items": [] }));
+    }
+
+    #[test]
+    fn blocked_requests_say_why() {
+        let out = evaluate(json!({ "host": "a.example", "path": "/other" }));
+        assert_eq!(out["decision"], "blocked");
+        assert_eq!(out["reason"], "not-allowed");
+        assert!(out.get("candidates").is_none());
+        // A placeholder sent to a host no inject rule of its slot goes to.
+        let out = evaluate(json!({ "host": "b.example", "headers": { "x-other": "k-abc" } }));
+        assert_eq!(out["reason"], "placeholder-to-unbound-host", "{out}");
+        assert_eq!(out["rule"], "r/inject/0");
+        assert_eq!(out["decision"], "blocked", "{out}");
     }
 }
