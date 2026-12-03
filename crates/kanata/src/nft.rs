@@ -118,14 +118,7 @@ pub fn generate(input: &Input<'_>) -> Result<String> {
     w!("table inet kanata {{");
     set(&mut out, "clients4", "ipv4_addr", &v4);
     set(&mut out, "clients6", "ipv6_addr", &v6);
-    w!(
-        "  set client_ifaces {{\n    type ifname\n    flags interval\n{}  }}",
-        if ifaces.is_empty() {
-            String::new()
-        } else {
-            format!("    elements = {{ {} }}\n", ifaces.join(", "))
-        }
-    );
+    set(&mut out, "client_ifaces", "ifname", &ifaces);
     // Matches a client packet.
     let from = |family: &str| match family {
         "ip" => "ip saddr @clients4",
