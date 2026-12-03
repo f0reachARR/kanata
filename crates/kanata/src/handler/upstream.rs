@@ -93,9 +93,7 @@ pub(super) async fn send(
         parts,
         crate::body::Logged::wrap(incoming, app.logger.clone(), record, started),
     );
-    for name in HOP_BY_HOP {
-        out.headers_mut().remove(*name);
-    }
+    crate::rewrite::strip_hop_by_hop(out.headers_mut());
     out
 }
 

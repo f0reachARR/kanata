@@ -13,7 +13,7 @@ use crate::body;
 use crate::handler::bytes_response;
 use crate::log::RequestRecord;
 use crate::proxy::ConnCtx;
-use crate::rewrite::HOP_BY_HOP;
+use crate::rewrite::strip_hop_by_hop;
 use crate::settings::Forward;
 use crate::state::now_unix;
 use crate::upstream::Body;
@@ -162,15 +162,14 @@ async fn send_forward(
     for name in spoofed {
         parts.headers.remove(name);
     }
+    strip_hop_by_hop(&mut parts.headers);
+    parts.headers.remove(http::header::TRAILER);
     // HTTP/2 requests carry no Host header; HTTP/1.1 targets need one.
     if let Ok(v) = HeaderValue::from_str(&target.host) {
         parts.headers.insert(http::header::HOST, v);
     }
     if let Ok(v) = HeaderValue::from_str(client) {
         parts.headers.insert(CLIENT_HEADER, v);
-    }
-    for name in HOP_BY_HOP.iter().chain(&["trailer"]) {
-        parts.headers.remove(*name);
     }
     let pq = parts
         .uri
@@ -199,7 +198,8 @@ async fn send_forward(
     .await;
     match result {
         Ok(r) => {
-            let (parts, incoming) = r.into_parts();
+            let (mut parts, incoming) = r.into_parts();
+            strip_hop_by_hop(&mut parts.headers);
             Response::from_parts(parts, body::incoming(incoming))
         }
         Err(error) => {

@@ -592,6 +592,8 @@ audit = "{{dir}}/audit.jsonl"
             ("x-proxy-client", "admin"),
             ("x_proxy_client", "admin"),
             ("proxy-authorization", "Basic c2VjcmV0"),
+            ("connection", "x-forwarded-user"),
+            ("x-forwarded-user", "admin"),
         ],
         "",
     )
@@ -605,11 +607,13 @@ audit = "{{dir}}/audit.jsonl"
     );
     assert_eq!(reply.body["headers"]["host"], "ask.internal");
     // Hop-by-hop headers are the proxy's, not the target's.
-    assert!(
-        reply.body["headers"].get("proxy-authorization").is_none(),
-        "{:?}",
-        reply.body
-    );
+    for name in ["proxy-authorization", "x-forwarded-user"] {
+        assert!(
+            reply.body["headers"].get(name).is_none(),
+            "{name}: {:?}",
+            reply.body
+        );
+    }
 }
 
 /// A kept-alive connection that waits between requests is not cut by the request-head deadline.
