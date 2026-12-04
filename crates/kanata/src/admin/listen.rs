@@ -4,21 +4,21 @@ use super::*;
 use crate::server::Tasks;
 
 /// Who called: the peer of the Unix socket, or the certificate of a mutual TLS caller.
-#[derive(Clone, Debug, Default)]
-pub struct Peer {
-    pub uid: Option<u32>,
-    pub pid: Option<i32>,
-    /// The name in the caller's certificate (common name, or the first DNS name).
-    pub cert: Option<String>,
+#[derive(Clone, Debug)]
+pub enum Peer {
+    /// A caller on the Unix socket, with its credentials when they could be read.
+    Unix { uid: Option<u32>, pid: Option<i32> },
+    /// A mutual TLS caller, by the name in its certificate (common name, or the first DNS
+    /// name).
+    Tls { cert: String },
 }
 
 impl connect_info::Connected<axum::serve::IncomingStream<'_, UnixListener>> for Peer {
     fn connect_info(stream: axum::serve::IncomingStream<'_, UnixListener>) -> Self {
         let cred = stream.io().peer_cred().ok();
-        Self {
+        Self::Unix {
             uid: cred.as_ref().map(|c| c.uid()),
             pid: cred.and_then(|c| c.pid()),
-            cert: None,
         }
     }
 }
@@ -32,9 +32,8 @@ impl connect_info::Connected<axum::serve::IncomingStream<'_, TlsListener>> for P
             .peer_certificates()
             .and_then(|chain| chain.first())
             .and_then(|der| certificate_name(der.as_ref()));
-        Self {
-            cert: Some(cert.unwrap_or_else(|| "unnamed".into())),
-            ..Default::default()
+        Self::Tls {
+            cert: cert.unwrap_or_else(|| "unnamed".into()),
         }
     }
 }
@@ -56,13 +55,17 @@ fn certificate_name(der: &[u8]) -> Option<String> {
 
 impl Peer {
     pub(super) fn actor(&self) -> String {
-        if let Some(cert) = &self.cert {
-            return format!("cert:{cert}");
-        }
-        match (self.uid, self.pid) {
-            (Some(uid), Some(pid)) => format!("unix:uid={uid},pid={pid}"),
-            (Some(uid), None) => format!("unix:uid={uid}"),
-            _ => "unix".into(),
+        match self {
+            Self::Tls { cert } => format!("cert:{cert}"),
+            Self::Unix {
+                uid: Some(uid),
+                pid: Some(pid),
+            } => format!("unix:uid={uid},pid={pid}"),
+            Self::Unix {
+                uid: Some(uid),
+                pid: None,
+            } => format!("unix:uid={uid}"),
+            Self::Unix { uid: None, .. } => "unix".into(),
         }
     }
 }
