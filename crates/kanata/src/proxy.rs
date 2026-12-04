@@ -232,7 +232,7 @@ async fn handle(
         host: host.map(str::to_string),
         port,
         decision: Decision::Blocked,
-        reason: Some(blocked.reason.as_str().into()),
+        reason: Some(blocked.reason),
         rule: blocked.rule.clone(),
         ..Default::default()
     };

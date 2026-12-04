@@ -12,6 +12,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
+use kanata_policy::eval::BlockReason;
 use serde::{Serialize, Serializer};
 use tokio::sync::broadcast;
 
@@ -203,7 +204,7 @@ pub struct RequestRecord {
     pub http_version: String,
     pub decision: Decision,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
+    pub reason: Option<BlockReason>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ruleset: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -241,7 +242,7 @@ pub struct ConnectionRecord {
     pub port: u16,
     pub decision: Decision,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
+    pub reason: Option<BlockReason>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rule: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -526,11 +527,13 @@ mod tests {
             event: Event::Request(Box::new(RequestRecord {
                 phase: RequestPhase::Finished,
                 decision: Decision::Rewritten,
+                reason: Some(BlockReason::RewriteFailed),
                 ..Default::default()
             })),
         };
         assert_eq!(json(&request)["phase"], "finished");
         assert_eq!(json(&request)["decision"], "rewritten");
+        assert_eq!(json(&request)["reason"], "rewrite-failed");
         let connection = Record {
             seq: 2,
             ts: String::new(),

@@ -131,7 +131,7 @@ pub async fn handle(ctx: Arc<ConnCtx>, req: Request<Incoming>) -> Response<Body>
     record.ruleset = verdict.rule.map(|r| r.ruleset.clone());
     if let Some(m) = &verdict.monitored {
         record.decision = Decision::Monitored;
-        record.reason = Some(m.reason.as_str().into());
+        record.reason = Some(m.reason);
         record.rule = m.rule.clone();
     } else {
         record.decision = Decision::Allowed;

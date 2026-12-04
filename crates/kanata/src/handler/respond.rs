@@ -118,7 +118,7 @@ pub(super) fn refuse_with_status(
     let app = &ctx.app;
     record.phase = RequestPhase::Blocked;
     record.decision = Decision::Blocked;
-    record.reason = Some(blocked.reason.as_str().into());
+    record.reason = Some(blocked.reason);
     if blocked.rule.is_some() {
         record.rule = blocked.rule.clone();
     }

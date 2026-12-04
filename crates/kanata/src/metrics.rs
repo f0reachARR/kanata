@@ -51,8 +51,8 @@ impl Histogram {
 #[derive(Default)]
 pub struct Metrics {
     pub generation: AtomicU64,
-    /// (decision, reason) → count.
-    requests: Mutex<BTreeMap<(Decision, String), u64>>,
+    /// (decision, reason) → count. Reasons are block reasons, or `error`.
+    requests: Mutex<BTreeMap<(Decision, &'static str), u64>>,
     upstream_latency: Mutex<Histogram>,
     /// (source, result) → count.
     secret_fetches: Mutex<BTreeMap<(String, String), u64>>,
@@ -61,12 +61,12 @@ pub struct Metrics {
 }
 
 impl Metrics {
-    pub fn request(&self, decision: Decision, reason: Option<&str>) {
+    pub fn request(&self, decision: Decision, reason: Option<&'static str>) {
         *self
             .requests
             .lock()
             .expect("lock")
-            .entry((decision, reason.unwrap_or("").to_string()))
+            .entry((decision, reason.unwrap_or("")))
             .or_default() += 1;
     }
 

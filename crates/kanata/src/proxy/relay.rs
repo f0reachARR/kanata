@@ -93,7 +93,7 @@ pub(super) async fn relay(
             let reason = match error {
                 crate::upstream::UpstreamError::Private(_) => {
                     record.decision = Decision::Blocked;
-                    record.reason = Some(BlockReason::PrivateAddress.as_str().into());
+                    record.reason = Some(BlockReason::PrivateAddress);
                     Some(BlockReason::PrivateAddress)
                 }
                 _ => None,

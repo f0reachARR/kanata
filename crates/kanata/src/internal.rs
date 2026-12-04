@@ -116,7 +116,7 @@ pub async fn handle(
 fn refused(record: &mut RequestRecord, reason: BlockReason) -> Response<Body> {
     record.phase = RequestPhase::Blocked;
     record.decision = Decision::Blocked;
-    record.reason = Some(reason.as_str().into());
+    record.reason = Some(reason);
     let mut response = body::json(
         reason.status(),
         &serde_json::json!({ "error": "blocked by kanata", "reason": reason.as_str() }),
