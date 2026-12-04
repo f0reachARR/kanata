@@ -188,34 +188,66 @@ pub enum Audit {
     },
 }
 
-enum Sink {
+enum Target {
     Stdout,
     File(PathBuf, File),
 }
 
+struct Sink {
+    target: Target,
+    /// Writing failed last time: said once, and again when it works.
+    failing: bool,
+}
+
 impl Sink {
     fn open(path: Option<&PathBuf>) -> std::io::Result<Self> {
-        Ok(match path {
-            Some(p) => Self::File(
+        let target = match path {
+            Some(p) => Target::File(
                 p.clone(),
                 File::options().create(true).append(true).open(p)?,
             ),
-            None => Self::Stdout,
+            None => Target::Stdout,
+        };
+        Ok(Self {
+            target,
+            failing: false,
         })
     }
 
+    fn name(&self) -> String {
+        match &self.target {
+            Target::Stdout => "standard output".into(),
+            Target::File(path, _) => path.display().to_string(),
+        }
+    }
+
     fn write_line(&mut self, line: &[u8]) {
-        let _ = match self {
-            Self::Stdout => std::io::stdout().lock().write_all(line),
-            Self::File(_, f) => f.write_all(line),
+        let written = match &mut self.target {
+            Target::Stdout => std::io::stdout().lock().write_all(line),
+            Target::File(_, f) => f.write_all(line),
         };
+        match written {
+            Err(error) if !self.failing => {
+                self.failing = true;
+                tracing::error!("cannot write the log to {}: {error}", self.name());
+            }
+            Ok(()) if self.failing => {
+                self.failing = false;
+                tracing::info!("writing the log to {} works again", self.name());
+            }
+            _ => {}
+        }
     }
 
     fn reopen(&mut self) {
-        if let Self::File(path, file) = self
-            && let Ok(f) = File::options().create(true).append(true).open(&*path)
-        {
-            *file = f;
+        if let Target::File(path, file) = &mut self.target {
+            match File::options().create(true).append(true).open(&*path) {
+                Ok(f) => *file = f,
+                Err(error) => tracing::error!(
+                    "cannot reopen {}, still writing to the old file: {error}",
+                    path.display()
+                ),
+            }
         }
     }
 }
