@@ -582,9 +582,10 @@ async fn forward(upstream: SocketAddr, query: &[u8]) -> std::io::Result<Vec<u8>>
     Ok(buf)
 }
 
-pub async fn serve_udp(app: Arc<App>, socket: UdpSocket) {
+/// Serves DNS over UDP. `limiter` is shared by every DNS listener, so that a client's rate holds
+/// across them.
+pub async fn serve_udp(app: Arc<App>, socket: UdpSocket, limiter: Arc<RateLimiter>) {
     let socket = Arc::new(socket);
-    let limiter = Arc::new(RateLimiter::default());
     let mut buf = vec![0u8; 4096];
     loop {
         let (n, peer) = match socket.recv_from(&mut buf).await {
@@ -612,8 +613,8 @@ pub async fn serve_udp(app: Arc<App>, socket: UdpSocket) {
     }
 }
 
-pub async fn serve_tcp(app: Arc<App>, listener: TcpListener) {
-    let limiter = Arc::new(RateLimiter::default());
+/// Serves DNS over TCP, with the same `limiter` as UDP.
+pub async fn serve_tcp(app: Arc<App>, listener: TcpListener, limiter: Arc<RateLimiter>) {
     loop {
         let (mut stream, peer) = match listener.accept().await {
             Ok(accepted) => accepted,

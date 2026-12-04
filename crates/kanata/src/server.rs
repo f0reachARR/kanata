@@ -134,13 +134,20 @@ pub async fn start(settings: Settings) -> Result<Running> {
         if let Some(fake) = &app.fake_ip {
             tasks.spawn("writing fake-ip uses", fake.clone().flush_loop());
         }
+        let limiter = Arc::new(dns::RateLimiter::default());
         for addr in &app.settings.dns.listen {
             let (udp, tcp) = bind_dns(*addr).await?;
             let local = udp.local_addr()?;
             tracing::info!(addr = %local, mode = ?app.settings.dns.mode, "serving DNS");
             dns_addrs.push(local);
-            tasks.spawn("a DNS listener (UDP)", dns::serve_udp(app.clone(), udp));
-            tasks.spawn("a DNS listener (TCP)", dns::serve_tcp(app.clone(), tcp));
+            tasks.spawn(
+                "a DNS listener (UDP)",
+                dns::serve_udp(app.clone(), udp, limiter.clone()),
+            );
+            tasks.spawn(
+                "a DNS listener (TCP)",
+                dns::serve_tcp(app.clone(), tcp, limiter.clone()),
+            );
         }
     }
     admin::serve(app.clone(), &app.settings.admin.socket, &mut tasks).await?;
