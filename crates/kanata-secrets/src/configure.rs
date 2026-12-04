@@ -26,7 +26,11 @@ pub fn settings(source: &SecretSource) -> SourceSettings {
     let defaults = SourceSettings::default();
     let default_timeout = match source.kind {
         SourceType::Grpc => Duration::from_secs(2),
-        _ => defaults.timeout,
+        SourceType::AwsSsm
+        | SourceType::AwsSecretsmanager
+        | SourceType::OnePasswordConnect
+        | SourceType::File
+        | SourceType::Env => defaults.timeout,
     };
     SourceSettings {
         ttl: source.cache_ttl.map_or(defaults.ttl, |d| d.0),
