@@ -250,7 +250,8 @@ impl Store for SqliteStore {
             let mut stmt = conn
                 .prepare("SELECT seq, config, at, actor, detail FROM events WHERE kind = 'config' ORDER BY seq DESC LIMIT ?1")?;
             let rows = stmt
-                .query_map([limit as i64], committed)?
+                // Saturated rather than wrapped to a negative number.
+                .query_map([i64::try_from(limit).unwrap_or(i64::MAX)], committed)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
         })
@@ -574,6 +575,8 @@ mod tests {
         assert_eq!(store.current().await.unwrap().unwrap().config, "b");
         assert_eq!(store.version(g1).await.unwrap().unwrap().config, "a");
         assert_eq!(store.history(10).await.unwrap().len(), 2);
+        assert_eq!(store.history(1).await.unwrap().len(), 1);
+        assert_eq!(store.history(usize::MAX).await.unwrap().len(), 2);
     }
 
     #[tokio::test]
