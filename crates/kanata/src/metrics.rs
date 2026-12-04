@@ -6,6 +6,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use kanata_policy::BlockReason;
+
 use crate::log::{Decision, DnsDecision, labels};
 use crate::state::conns::OpenKind;
 
@@ -17,6 +19,29 @@ labels! {
         Fetched = "fetched",
         Cached = "cached",
         Failed = "failed",
+    }
+}
+
+/// The `reason` label of a counted request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RequestReason {
+    Block(BlockReason),
+    /// The proxy failed (reading the body, reaching the upstream, ...).
+    Error,
+}
+
+impl RequestReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Block(reason) => reason.as_str(),
+            Self::Error => "error",
+        }
+    }
+}
+
+impl From<BlockReason> for RequestReason {
+    fn from(reason: BlockReason) -> Self {
+        Self::Block(reason)
     }
 }
 
@@ -63,8 +88,8 @@ impl Histogram {
 #[derive(Default)]
 pub struct Metrics {
     pub generation: AtomicU64,
-    /// (decision, reason) → count. Reasons are block reasons, or `error`.
-    requests: Mutex<BTreeMap<(Decision, &'static str), u64>>,
+    /// (decision, reason) → count.
+    requests: Mutex<BTreeMap<(Decision, Option<RequestReason>), u64>>,
     upstream_latency: Mutex<Histogram>,
     /// (source, result) → count.
     secret_fetches: Mutex<BTreeMap<String, BTreeMap<SecretFetch, u64>>>,
@@ -73,12 +98,12 @@ pub struct Metrics {
 }
 
 impl Metrics {
-    pub fn request(&self, decision: Decision, reason: Option<&'static str>) {
+    pub fn request(&self, decision: Decision, reason: Option<RequestReason>) {
         *self
             .requests
             .lock()
             .expect("lock")
-            .entry((decision, reason.unwrap_or("")))
+            .entry((decision, reason))
             .or_default() += 1;
     }
 
@@ -141,6 +166,7 @@ impl Metrics {
         }
         let _ = writeln!(out, "# TYPE kanata_requests_total counter");
         for ((decision, reason), n) in self.requests.lock().expect("lock").iter() {
+            let reason = reason.map_or("", RequestReason::as_str);
             let _ = writeln!(
                 out,
                 "kanata_requests_total{{decision=\"{decision}\",reason=\"{reason}\"}} {n}"
@@ -182,8 +208,8 @@ mod tests {
     #[test]
     fn renders_labels_as_text() {
         let m = Metrics::default();
-        m.request(Decision::Blocked, Some("not-allowed"));
-        m.request(Decision::Blocked, Some("not-allowed"));
+        m.request(Decision::Blocked, Some(BlockReason::NotAllowed.into()));
+        m.request(Decision::Blocked, Some(BlockReason::NotAllowed.into()));
         m.request(Decision::Allowed, None);
         m.secret("vault", SecretFetch::Cached, Duration::ZERO);
         m.secret("vault", SecretFetch::Failed, Duration::ZERO);

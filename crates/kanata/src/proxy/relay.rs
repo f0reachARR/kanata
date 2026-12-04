@@ -98,8 +98,7 @@ pub(super) async fn relay(
                 }
                 _ => None,
             };
-            app.metrics
-                .request(record.decision, reason.map(|r| r.as_str()));
+            app.metrics.request(record.decision, reason.map(Into::into));
             record.error = Some(error.to_string());
             app.logger.connection(record);
             return Ok(());

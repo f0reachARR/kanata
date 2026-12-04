@@ -262,7 +262,7 @@ async fn handle(
             }
             Connection::Blocked(b) if port != 80 && port != 443 => {
                 app.metrics
-                    .request(Decision::Blocked, Some(b.reason.as_str()));
+                    .request(Decision::Blocked, Some(b.reason.into()));
                 app.logger.connection(refused(dns_name.as_deref(), &b));
                 return Ok(());
             }
@@ -275,7 +275,7 @@ async fn handle(
     {
         // Nothing can be answered on other ports.
         app.metrics
-            .request(Decision::Blocked, Some(b.reason.as_str()));
+            .request(Decision::Blocked, Some(b.reason.into()));
         app.logger.connection(refused(dns_name.as_deref(), b));
         return Ok(());
     }
@@ -309,7 +309,7 @@ async fn handle(
                     Connection::Tunnel(rule) => Some((RelayKind::Tunnel, rule)),
                     Connection::Blocked(b) if port != 443 => {
                         app.metrics
-                            .request(Decision::Blocked, Some(b.reason.as_str()));
+                            .request(Decision::Blocked, Some(b.reason.into()));
                         app.logger.connection(refused(Some(&name), &b));
                         return Ok(());
                     }
