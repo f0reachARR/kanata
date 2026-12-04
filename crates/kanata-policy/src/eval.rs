@@ -35,59 +35,35 @@ use read::{
     is_json_type, json_top_level_raw,
 };
 
-/// Why a request or connection was stopped. The code is shown in logs and in responses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum BlockReason {
-    NotAllowed,
-    PathDenied,
-    BadPath,
-    NoSni,
-    SniHostMismatch,
-    PlaceholderToUnboundHost,
-    Unsignable,
-    ClientUnknown,
-    ClientExpired,
-    PrivateAddress,
-    DnsHostMismatch,
-    DirectIp,
-    UnscannableBody,
-    SecretUnavailable,
-    RateLimited,
-    StoreUnavailable,
-    /// A request owned by a rewrite rule that cannot be rewritten.
-    RewriteRequired,
-    /// The broker or the upstream failed during a rewrite.
-    RewriteFailed,
-    /// Too many exchanges of the same client and secret waiting.
-    RewriteBusy,
+crate::labels! {
+    /// Why a request or connection was stopped. The code is shown in logs and in responses.
+    pub enum BlockReason {
+        NotAllowed = "not-allowed",
+        PathDenied = "path-denied",
+        BadPath = "bad-path",
+        NoSni = "no-sni",
+        SniHostMismatch = "sni-host-mismatch",
+        PlaceholderToUnboundHost = "placeholder-to-unbound-host",
+        Unsignable = "unsignable",
+        ClientUnknown = "client-unknown",
+        ClientExpired = "client-expired",
+        PrivateAddress = "private-address",
+        DnsHostMismatch = "dns-host-mismatch",
+        DirectIp = "direct-ip",
+        UnscannableBody = "unscannable-body",
+        SecretUnavailable = "secret-unavailable",
+        RateLimited = "rate-limited",
+        StoreUnavailable = "store-unavailable",
+        /// A request owned by a rewrite rule that cannot be rewritten.
+        RewriteRequired = "rewrite-required",
+        /// The broker or the upstream failed during a rewrite.
+        RewriteFailed = "rewrite-failed",
+        /// Too many exchanges of the same client and secret waiting.
+        RewriteBusy = "rewrite-busy",
+    }
 }
 
 impl BlockReason {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::NotAllowed => "not-allowed",
-            Self::PathDenied => "path-denied",
-            Self::BadPath => "bad-path",
-            Self::NoSni => "no-sni",
-            Self::SniHostMismatch => "sni-host-mismatch",
-            Self::PlaceholderToUnboundHost => "placeholder-to-unbound-host",
-            Self::Unsignable => "unsignable",
-            Self::ClientUnknown => "client-unknown",
-            Self::ClientExpired => "client-expired",
-            Self::PrivateAddress => "private-address",
-            Self::DnsHostMismatch => "dns-host-mismatch",
-            Self::DirectIp => "direct-ip",
-            Self::UnscannableBody => "unscannable-body",
-            Self::SecretUnavailable => "secret-unavailable",
-            Self::RateLimited => "rate-limited",
-            Self::StoreUnavailable => "store-unavailable",
-            Self::RewriteRequired => "rewrite-required",
-            Self::RewriteFailed => "rewrite-failed",
-            Self::RewriteBusy => "rewrite-busy",
-        }
-    }
-
     /// The HTTP status of the response.
     pub fn status(self) -> u16 {
         match self {
@@ -98,12 +74,6 @@ impl BlockReason {
             Self::RewriteFailed => 502,
             _ => 403,
         }
-    }
-}
-
-impl std::fmt::Display for BlockReason {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
     }
 }
 
