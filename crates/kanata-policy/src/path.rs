@@ -218,13 +218,14 @@ pub fn form_pairs(text: &str) -> Option<Vec<(String, String)>> {
 
 /// The keys of the query (for logs; values are never logged).
 pub fn query_keys(path_and_query: &str) -> Vec<String> {
-    let mut keys: Vec<String> = query_pairs(path_and_query)
+    // Each key once, in the order of first appearance.
+    let mut seen = std::collections::HashSet::new();
+    query_pairs(path_and_query)
         .unwrap_or_default()
         .into_iter()
         .map(|(k, _)| k)
-        .collect();
-    keys.dedup();
-    keys
+        .filter(|k| seen.insert(k.clone()))
+        .collect()
 }
 
 /// Whether the query satisfies every condition (key → value glob). A key that appears several
@@ -290,6 +291,12 @@ mod tests {
 
     fn matches(p: &str, request: &str) -> bool {
         glob(&pattern(p), &path(request))
+    }
+
+    #[test]
+    fn lists_each_query_key_once() {
+        assert_eq!(query_keys("/p?a=1&b=2&a=3&c&b"), ["a", "b", "c"]);
+        assert!(query_keys("/p").is_empty());
     }
 
     #[test]
