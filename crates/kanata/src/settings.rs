@@ -491,7 +491,7 @@ mod examples {
         let unused: Vec<_> = report
             .warnings
             .iter()
-            .filter(|w| w.code == "unused-ruleset")
+            .filter(|w| w.code == kanata_policy::IssueCode::UnusedRuleset)
             .collect();
         assert_eq!(unused.len(), 1, "{unused:#?}");
     }

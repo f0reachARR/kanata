@@ -14,7 +14,7 @@ use crate::config::{
 };
 use crate::eval::BlockReason;
 use crate::host::{list_covers, lists_overlap, valid_host_pattern};
-use crate::issue::{Issue, Report};
+use crate::issue::{Issue, IssueCode, Report};
 use crate::path;
 
 mod diff;

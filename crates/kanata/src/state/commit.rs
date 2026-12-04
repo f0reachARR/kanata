@@ -242,7 +242,7 @@ impl App {
             };
             report.warn(
                 kanata_policy::Issue::new(
-                    "secret-unreadable",
+                    kanata_policy::IssueCode::SecretUnreadable,
                     format!("secret {name:?} cannot be read now: {error}"),
                 )
                 .resource(format!("secrets.{name}")),
@@ -278,15 +278,18 @@ impl App {
             Ok(errors) => {
                 for (name, error) in errors {
                     report.warn(
-                        kanata_policy::Issue::new("source-unavailable", error)
-                            .resource(format!("secret_sources.{name}")),
+                        kanata_policy::Issue::new(
+                            kanata_policy::IssueCode::SourceUnavailable,
+                            error,
+                        )
+                        .resource(format!("secret_sources.{name}")),
                     );
                 }
                 Some(probe)
             }
             Err(_) => {
                 report.warn(kanata_policy::Issue::new(
-                    "source-unavailable",
+                    kanata_policy::IssueCode::SourceUnavailable,
                     "the secret sources could not be set up in time to check the references",
                 ));
                 None

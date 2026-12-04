@@ -53,7 +53,7 @@ pub fn diff_warnings(old: &Config, new: &Config, report: &mut Report) {
                 )
             };
             report.warn(
-                Issue::new("nested-client-delete", message)
+                Issue::new(IssueCode::NestedClientDelete, message)
                     .resource(format!("clients.{}", before.name)),
             );
         }

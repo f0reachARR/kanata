@@ -56,7 +56,7 @@ pub(super) fn validate_ruleset(
             Some((existing, first)) if *existing != names => report.error(rule_issue(
                 &res,
                 &id,
-                "inconsistent-keys",
+                IssueCode::InconsistentKeys,
                 format!(
                     "inject rules for slot {:?} must have the same key names as {first}",
                     rule.slot
@@ -71,7 +71,7 @@ pub(super) fn validate_ruleset(
             report.warn(rule_issue(
                 &res,
                 &id,
-                "wildcard-inject",
+                IssueCode::WildcardInject,
                 "the real value reaches every host under the wildcard, including ones a third party may control",
             ));
         }
@@ -86,7 +86,7 @@ fn validate_slot(res: &str, slot_name: &str, slot: &Slot, report: &mut Report) {
     if slot.placeholder.is_some() == !slot.fields.is_empty() {
         report.error(
             Issue::new(
-                "invalid-slot",
+                IssueCode::InvalidSlot,
                 "a slot has either `placeholder` or `fields` (one or more)",
             )
             .resource(&slot_res),
@@ -98,7 +98,7 @@ fn validate_slot(res: &str, slot_name: &str, slot: &Slot, report: &mut Report) {
         if !valid_name(field) || field == "value" {
             report.error(
                 Issue::new(
-                    "invalid-slot",
+                    IssueCode::InvalidSlot,
                     format!(
                         "field name {field:?} must be lowercase letters, digits, - or _, and not \"value\""
                     ),
@@ -111,7 +111,7 @@ fn validate_slot(res: &str, slot_name: &str, slot: &Slot, report: &mut Report) {
         if !valid_placeholder_format(format) {
             report.error(
                 Issue::new(
-                    "invalid-placeholder",
+                    IssueCode::InvalidPlaceholder,
                     format!(
                         "placeholder {format:?} must contain {{id}} once and otherwise only printable ASCII without spaces or braces"
                     ),
@@ -123,7 +123,7 @@ fn validate_slot(res: &str, slot_name: &str, slot: &Slot, report: &mut Report) {
 }
 
 /// An issue about one rule of a ruleset.
-fn rule_issue(res: &str, id: &str, code: &'static str, message: impl Into<String>) -> Issue {
+fn rule_issue(res: &str, id: &str, code: IssueCode, message: impl Into<String>) -> Issue {
     Issue::new(code, message).resource(res).rule(id)
 }
 
@@ -144,14 +144,14 @@ fn check_rule_name(
         report.error(rule_issue(
             res,
             id,
-            "invalid-name",
+            IssueCode::InvalidName,
             format!(
                 "rule name {rule_name:?} cannot be only digits (unnamed rules use their index)"
             ),
         ));
     }
     if !seen.insert(rule_name.to_string()) {
-        report.error(rule_issue(res, id, "duplicate-name", duplicate));
+        report.error(rule_issue(res, id, IssueCode::DuplicateName, duplicate));
     }
 }
 
@@ -166,28 +166,38 @@ fn check_conditions(
     report: &mut Report,
 ) {
     if hosts.is_empty() {
-        report.error(rule_issue(res, id, "no-hosts", "a rule needs hosts"));
+        report.error(rule_issue(
+            res,
+            id,
+            IssueCode::NoHosts,
+            "a rule needs hosts",
+        ));
     }
     for host in hosts {
         if !valid_host_pattern(host) {
             let message = format!("{host:?} is not a valid host pattern");
-            report.error(rule_issue(res, id, "invalid-host", message));
+            report.error(rule_issue(res, id, IssueCode::InvalidHost, message));
         }
     }
     for method in methods {
         if !is_token(method) {
             let message = format!("{method:?} is not a valid method");
-            report.error(rule_issue(res, id, "invalid-method", message));
+            report.error(rule_issue(res, id, IssueCode::InvalidMethod, message));
         }
     }
     for p in paths {
         if !p.starts_with('/') {
             let message = format!("path {p:?} must start with '/'");
-            report.error(rule_issue(res, id, "invalid-path", message));
+            report.error(rule_issue(res, id, IssueCode::InvalidPath, message));
         }
     }
     if ports.contains(&0) {
-        report.error(rule_issue(res, id, "invalid-port", "port 0 is not valid"));
+        report.error(rule_issue(
+            res,
+            id,
+            IssueCode::InvalidPort,
+            "port 0 is not valid",
+        ));
     }
 }
 
@@ -206,7 +216,7 @@ fn validate_rule(res: &str, id: &str, rule: &Rule, settings: &Settings, report: 
         report.error(rule_issue(
             res,
             id,
-            "connection-rule-with-http-conditions",
+            IssueCode::ConnectionRuleWithHttpConditions,
             format!(
                 "a {} rule is not decrypted and cannot have methods or paths",
                 rule.action.as_str()
@@ -218,7 +228,7 @@ fn validate_rule(res: &str, id: &str, rule: &Rule, settings: &Settings, report: 
             report.error(rule_issue(
                 res,
                 id,
-                "tunnel-needs-fake-ip",
+                IssueCode::TunnelNeedsFakeIp,
                 "tunnel rules need dns.mode = \"fake-ip\"",
             ));
         }
@@ -226,7 +236,7 @@ fn validate_rule(res: &str, id: &str, rule: &Rule, settings: &Settings, report: 
             report.error(rule_issue(
                 res,
                 id,
-                "tunnel-needs-interception",
+                IssueCode::TunnelNeedsInterception,
                 "tunnel rules on ports other than 80 and 443 need redirect or tproxy interception",
             ));
         }
@@ -235,7 +245,7 @@ fn validate_rule(res: &str, id: &str, rule: &Rule, settings: &Settings, report: 
         report.error(rule_issue(
             res,
             id,
-            "invalid-field",
+            IssueCode::InvalidField,
             "on_unscannable is only for allow rules",
         ));
     }
@@ -256,7 +266,7 @@ fn validate_rewrite<'r>(
         report.error(rule_issue(
             res,
             &id,
-            "duplicate-name",
+            IssueCode::DuplicateName,
             format!("two rewrite rules are named {:?}", rule.name),
         ));
     }
@@ -265,7 +275,7 @@ fn validate_rewrite<'r>(
         report.error(rule_issue(
             res,
             &id,
-            "unknown-reference",
+            IssueCode::UnknownReference,
             format!("no slot named {:?} in this ruleset", rule.slot),
         ));
     }
@@ -282,17 +292,17 @@ fn validate_inject(res: &str, id: &str, ruleset: &Ruleset, rule: &InjectRule, re
         &rule.ports,
         report,
     );
-    let err = |code: &'static str, msg: &str, report: &mut Report| {
+    let err = |code: IssueCode, msg: &str, report: &mut Report| {
         report.error(rule_issue(res, id, code, msg));
     };
     match (ruleset.slots.get(&rule.slot), &rule.field) {
         (None, _) => err(
-            "unknown-reference",
+            IssueCode::UnknownReference,
             &format!("no slot named {:?} in this ruleset", rule.slot),
             report,
         ),
         (Some(slot), None) if !slot.fields.is_empty() => err(
-            "missing-field",
+            IssueCode::MissingField,
             &format!(
                 "slot {:?} has fields: name the one to inject with `field`",
                 rule.slot
@@ -300,7 +310,7 @@ fn validate_inject(res: &str, id: &str, ruleset: &Ruleset, rule: &InjectRule, re
             report,
         ),
         (Some(slot), Some(field)) if !slot.fields.contains_key(field) => err(
-            "unknown-reference",
+            IssueCode::UnknownReference,
             &format!("slot {:?} has no field {field:?}", rule.slot),
             report,
         ),
@@ -310,7 +320,7 @@ fn validate_inject(res: &str, id: &str, ruleset: &Ruleset, rule: &InjectRule, re
         InjectIn::Header => {
             match &rule.header {
                 None => err(
-                    "missing-field",
+                    IssueCode::MissingField,
                     "an inject rule with in = \"header\" needs `header`",
                     report,
                 ),
@@ -318,7 +328,7 @@ fn validate_inject(res: &str, id: &str, ruleset: &Ruleset, rule: &InjectRule, re
                     let lower = h.to_ascii_lowercase();
                     if !is_token(h) || FORBIDDEN_HEADERS.contains(&lower.as_str()) {
                         err(
-                            "forbidden-header",
+                            IssueCode::ForbiddenHeader,
                             &format!("header {h:?} cannot be injected"),
                             report,
                         );
@@ -327,7 +337,7 @@ fn validate_inject(res: &str, id: &str, ruleset: &Ruleset, rule: &InjectRule, re
             }
             if rule.param.is_some() {
                 err(
-                    "invalid-field",
+                    IssueCode::InvalidField,
                     "`param` is only for in = \"query\" or \"body\"",
                     report,
                 );
@@ -336,28 +346,28 @@ fn validate_inject(res: &str, id: &str, ruleset: &Ruleset, rule: &InjectRule, re
         InjectIn::Query | InjectIn::Body => {
             if rule.param.as_deref().is_none_or(str::is_empty) {
                 err(
-                    "missing-field",
+                    IssueCode::MissingField,
                     "an inject rule with in = \"query\" or \"body\" needs `param`",
                     report,
                 );
             }
             if rule.header.is_some() {
                 err(
-                    "invalid-field",
+                    IssueCode::InvalidField,
                     "`header` is only for in = \"header\"",
                     report,
                 );
             }
             if rule.format != InjectFormat::Replace {
                 err(
-                    "invalid-field",
+                    IssueCode::InvalidField,
                     "basic-password is only for headers",
                     report,
                 );
             }
             if rule.mode == InjectMode::Set {
                 err(
-                    "invalid-field",
+                    IssueCode::InvalidField,
                     "mode = \"set\" is only for headers",
                     report,
                 );
@@ -366,7 +376,7 @@ fn validate_inject(res: &str, id: &str, ruleset: &Ruleset, rule: &InjectRule, re
     }
     if rule.username.is_some() && rule.format != InjectFormat::BasicPassword {
         err(
-            "invalid-field",
+            IssueCode::InvalidField,
             "`username` is only for format = \"basic-password\"",
             report,
         );
@@ -374,14 +384,14 @@ fn validate_inject(res: &str, id: &str, ruleset: &Ruleset, rule: &InjectRule, re
     for (key, sources) in &rule.keys {
         if !valid_name(key) {
             err(
-                "invalid-name",
+                IssueCode::InvalidName,
                 &format!("key name {key:?} is not valid"),
                 report,
             );
         }
         if sources.is_empty() {
             err(
-                "invalid-key",
+                IssueCode::InvalidKey,
                 &format!("key {key:?} has no sources"),
                 report,
             );
@@ -389,7 +399,7 @@ fn validate_inject(res: &str, id: &str, ruleset: &Ruleset, rule: &InjectRule, re
         for s in sources {
             if KeySource::parse(s).is_none() {
                 err(
-                    "invalid-key",
+                    IssueCode::InvalidKey,
                     &format!(
                         "key source {s:?} must be query.<name>, body_json.<name>, header.<name> or host"
                     ),
@@ -401,7 +411,7 @@ fn validate_inject(res: &str, id: &str, ruleset: &Ruleset, rule: &InjectRule, re
     for status in &rule.refresh_on_status {
         if !(100..=599).contains(status) {
             err(
-                "invalid-status",
+                IssueCode::InvalidStatus,
                 &format!("{status} is not an HTTP status"),
                 report,
             );
