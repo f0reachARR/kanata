@@ -61,14 +61,14 @@ impl Registry {
         }
     }
 
-    /// Cancels every connection. Returns how many.
+    /// Cancels every connection. Returns how many were not cancelled already.
     pub fn cancel_all(&self) -> usize {
         let conns = self.conns.lock().expect("lock");
         conns
             .values()
             .filter(|c| !c.cancel.is_cancelled())
-            .for_each(|c| c.cancel.cancel());
-        conns.len()
+            .map(|c| c.cancel.cancel())
+            .count()
     }
 
     pub fn count(&self) -> usize {
@@ -135,4 +135,22 @@ impl Registry {
 
 fn entry_allowed(c: &ConnEntry, snapshot: &Snapshot, now: i64) -> bool {
     snapshot.still_allows(c.source, c.client.as_deref(), &c.kind, now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Connections already cancelled (and still closing) are not counted again.
+    #[test]
+    fn counts_only_newly_cancelled() {
+        let registry = Registry::default();
+        let ip: IpAddr = "10.0.0.1".parse().unwrap();
+        let _a = registry.register(None, ip, OpenConnection::Http);
+        let _b = registry.register(None, ip, OpenConnection::Http);
+        assert_eq!(registry.cancel_all(), 2);
+        let _c = registry.register(None, ip, OpenConnection::Http);
+        assert_eq!(registry.cancel_all(), 1);
+        assert_eq!(registry.cancel_all(), 0);
+    }
 }
