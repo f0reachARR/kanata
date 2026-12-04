@@ -50,7 +50,7 @@ CREATE TABLE IF NOT EXISTS nodes (
 pub struct SqliteStore {
     conn: Arc<Mutex<Connection>>,
     /// The latest sequence number, to wake up watchers.
-    latest: watch::Sender<u64>,
+    latest: Arc<watch::Sender<u64>>,
 }
 
 fn backend(e: impl std::fmt::Display) -> Error {
@@ -107,7 +107,7 @@ impl SqliteStore {
         })? as u64;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
-            latest: watch::Sender::new(latest),
+            latest: Arc::new(watch::Sender::new(latest)),
         })
     }
 
@@ -123,17 +123,19 @@ impl SqliteStore {
         .await
         .map_err(backend)?
     }
+}
 
-    fn notify(&self, seq: u64) {
-        self.latest.send_if_modified(|v| {
-            if seq > *v {
-                *v = seq;
-                true
-            } else {
-                false
-            }
-        });
-    }
+/// Wakes up watchers for `seq`. Called in the blocking task right after the write, which runs to
+/// the end even if the caller's future is dropped: the event is never stored unannounced.
+fn notify(latest: &watch::Sender<u64>, seq: u64) {
+    latest.send_if_modified(|v| {
+        if seq > *v {
+            *v = seq;
+            true
+        } else {
+            false
+        }
+    });
 }
 
 fn current_generation(conn: &Connection) -> rusqlite::Result<u64> {
@@ -202,8 +204,8 @@ impl Store for SqliteStore {
     }
 
     async fn commit(&self, expected: u64, commit: NewCommit) -> Result<u64> {
-        let seq = self
-            .with(move |conn| {
+        let latest = self.latest.clone();
+        self.with(move |conn| {
                 let tx = conn
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 let current = current_generation(&tx)?;
@@ -225,11 +227,10 @@ impl Store for SqliteStore {
                     [HISTORY],
                 )?;
                 tx.commit()?;
+                notify(&latest, seq);
                 Ok(seq)
             })
-            .await?;
-        self.notify(seq);
-        Ok(seq)
+            .await
     }
 
     async fn version(&self, generation: u64) -> Result<Option<Committed>> {
@@ -263,22 +264,22 @@ impl Store for SqliteStore {
             Event::Config => return Err(Error::Backend("use commit for configurations".into())),
             Event::RefreshSecret(name) => ("refresh", name),
         };
-        let seq = self
-            .with(move |conn| {
-                conn.execute(
-                    "INSERT INTO events (kind, at, detail) VALUES (?1, ?2, ?3)",
-                    params![kind, now(), detail],
-                )?;
-                // Old non-configuration events are not needed once seen.
-                conn.execute(
-                    "DELETE FROM events WHERE kind != 'config' AND at < ?1",
-                    [now() - 86400],
-                )?;
-                Ok(conn.last_insert_rowid() as u64)
-            })
-            .await?;
-        self.notify(seq);
-        Ok(seq)
+        let latest = self.latest.clone();
+        self.with(move |conn| {
+            conn.execute(
+                "INSERT INTO events (kind, at, detail) VALUES (?1, ?2, ?3)",
+                params![kind, now(), detail],
+            )?;
+            // Old non-configuration events are not needed once seen.
+            conn.execute(
+                "DELETE FROM events WHERE kind != 'config' AND at < ?1",
+                [now() - 86400],
+            )?;
+            let seq = conn.last_insert_rowid() as u64;
+            notify(&latest, seq);
+            Ok(seq)
+        })
+        .await
     }
 
     async fn watch(&self, after: u64) -> Result<Vec<(u64, Event)>> {
