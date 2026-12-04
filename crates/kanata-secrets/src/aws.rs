@@ -107,12 +107,49 @@ impl SecretsManagerProvider {
     }
 }
 
-/// Takes a key out of a JSON secret (strings as is, numbers and booleans as text).
+/// Takes a key out of a JSON secret (strings as is, numbers and booleans as text). Only that
+/// key's value is built: the others, secrets too, are skipped rather than copied into a tree
+/// that is dropped without being wiped.
 pub fn json_field(text: &[u8], field: &str) -> Result<Vec<u8>, FetchError> {
-    let value: serde_json::Value = serde_json::from_slice(text)
-        .map_err(|_| FetchError::Failed("the secret is not JSON".into()))?;
-    match value.get(field) {
-        Some(serde_json::Value::String(s)) => Ok(s.clone().into_bytes()),
+    use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
+
+    struct Field<'f>(&'f str);
+
+    impl<'de> Visitor<'de> for Field<'_> {
+        type Value = Option<serde_json::Value>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut found = None;
+            while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                if key == self.0 {
+                    found = Some(map.next_value()?);
+                } else {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(found)
+        }
+    }
+
+    impl<'de> DeserializeSeed<'de> for Field<'_> {
+        type Value = Option<serde_json::Value>;
+
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            d.deserialize_map(self)
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_slice(text);
+    let value = Field(field)
+        .deserialize(&mut de)
+        .and_then(|v| de.end().map(|()| v))
+        .map_err(|_| FetchError::Failed("the secret is not a JSON object".into()))?;
+    match value {
+        Some(serde_json::Value::String(s)) => Ok(s.into_bytes()),
         Some(v @ (serde_json::Value::Number(_) | serde_json::Value::Bool(_))) => {
             Ok(v.to_string().into_bytes())
         }
@@ -165,6 +202,18 @@ mod tests {
         );
         assert!(json_field(text, "nested").is_err());
         assert!(json_field(b"plain", "x").is_err());
+        assert!(json_field(b"[1]", "x").is_err());
+        assert!(json_field(br#"{"x":"a"} trailing"#, "x").is_err());
+        // Escapes, and the last of repeated keys (as before).
+        assert_eq!(
+            json_field(br#"{"a":{"b":[1,"\u0041"]},"x":"q\"\u00e9","x":"z"}"#, "x").unwrap(),
+            b"z"
+        );
+        assert_eq!(
+            json_field(br#"{"x":"q\"\u00e9"}"#, "x").unwrap(),
+            "q\"\u{e9}".as_bytes()
+        );
+        assert_eq!(json_field(br#"{"x":1.5e300}"#, "x").unwrap(), b"1.5e+300");
     }
 }
 

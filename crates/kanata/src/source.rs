@@ -50,7 +50,7 @@ pub async fn sync_file(app: &App) -> Result<()> {
     {
         Ok(result) => {
             for w in &result.report.warnings {
-                tracing::warn!(code = w.code, "{}", w.message);
+                tracing::warn!(code = w.code.as_str(), "{}", w.message);
             }
             Ok(())
         }

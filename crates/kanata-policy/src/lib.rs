@@ -8,6 +8,7 @@ pub mod compile;
 pub mod config;
 pub mod host;
 pub mod issue;
+pub mod labels;
 pub mod path;
 #[cfg(test)]
 pub(crate) mod testutil;
@@ -17,7 +18,7 @@ pub use compile::{
     Settings, Snapshot, compile,
 };
 pub use config::{Config, Sources};
-pub use issue::{Issue, Report};
+pub use issue::{Issue, IssueCode, Report};
 pub mod eval;
 
 pub use eval::{BlockReason, Blocked, Body, Connection, Head, Placeholder, Plan, Verdict};

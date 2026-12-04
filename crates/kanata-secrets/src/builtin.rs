@@ -31,47 +31,51 @@ pub struct FileProvider {
     pub allowed: Vec<PathBuf>,
 }
 
-/// Whether `path`, after resolving symbolic links, is inside one of `allowed`. Fails when
-/// `path` cannot be resolved (it does not exist, say).
-fn is_within(allowed: &[PathBuf], path: &Path) -> std::io::Result<bool> {
+/// `path` with symbolic links resolved, if it is inside one of `allowed`. Fails when `path`
+/// cannot be resolved (it does not exist, say). The resolved path is the one to read, so that a
+/// link changed after the check does not lead elsewhere.
+fn resolve_within(allowed: &[PathBuf], path: &Path) -> std::io::Result<Option<PathBuf>> {
     let real = std::fs::canonicalize(path)?;
-    Ok(allowed
+    let inside = allowed
         .iter()
-        .any(|dir| std::fs::canonicalize(dir).is_ok_and(|dir| real.starts_with(dir))))
+        .any(|dir| std::fs::canonicalize(dir).is_ok_and(|dir| real.starts_with(dir)));
+    Ok(inside.then_some(real))
 }
 
 /// Reads a file that, after resolving symbolic links, is inside one of `allowed` (any file when
 /// empty).
 pub fn read_within(allowed: &[PathBuf], path: &Path) -> Result<Vec<u8>, String> {
+    let mut path = path.to_path_buf();
     if !allowed.is_empty() {
-        let inside = is_within(allowed, path).map_err(|e| format!("{}: {e}", path.display()))?;
-        if !inside {
-            return Err(format!(
-                "{} leads outside the allowed directories",
-                path.display()
-            ));
-        }
+        path = resolve_within(allowed, &path)
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            .ok_or_else(|| format!("{} leads outside the allowed directories", path.display()))?;
     }
-    std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
+    std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn io_error(e: std::io::Error) -> FetchError {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => FetchError::NotFound,
+        std::io::ErrorKind::PermissionDenied => FetchError::Denied,
+        _ => FetchError::Failed(e.to_string()),
+    }
 }
 
 #[async_trait]
 impl Provider for FileProvider {
     async fn resolve(&self, request: &ResolveRequest) -> Result<(Answer, CacheHint), FetchError> {
-        let path = match &self.base {
+        let mut path = match &self.base {
             Some(base) => base.join(&request.reference),
             None => PathBuf::from(&request.reference),
         };
         if !self.allowed.is_empty() {
             let allowed = self.allowed.clone();
-            let checked = path.clone();
-            let inside = tokio::task::spawn_blocking(move || is_within(&allowed, &checked).ok())
+            path = tokio::task::spawn_blocking(move || resolve_within(&allowed, &path))
                 .await
-                .map_err(|e| FetchError::Failed(e.to_string()))?;
-            // A file that cannot be resolved (missing) is reported by the read below.
-            if inside == Some(false) {
-                return Err(FetchError::Denied);
-            }
+                .map_err(|e| FetchError::Failed(e.to_string()))?
+                .map_err(io_error)?
+                .ok_or(FetchError::Denied)?;
         }
         match tokio::fs::read(&path).await {
             Ok(mut bytes) => {
@@ -83,9 +87,7 @@ impl Provider for FileProvider {
                 }
                 Ok((Answer::Value(Value::single(bytes)), CacheHint::default()))
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(FetchError::NotFound),
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err(FetchError::Denied),
-            Err(e) => Err(FetchError::Failed(e.to_string())),
+            Err(e) => Err(io_error(e)),
         }
     }
 }

@@ -50,7 +50,7 @@ CREATE TABLE IF NOT EXISTS nodes (
 pub struct SqliteStore {
     conn: Arc<Mutex<Connection>>,
     /// The latest sequence number, to wake up watchers.
-    latest: watch::Sender<u64>,
+    latest: Arc<watch::Sender<u64>>,
 }
 
 fn backend(e: impl std::fmt::Display) -> Error {
@@ -60,6 +60,29 @@ fn backend(e: impl std::fmt::Display) -> Error {
 impl From<rusqlite::Error> for Error {
     fn from(e: rusqlite::Error) -> Self {
         backend(e)
+    }
+}
+
+/// The `kind` column of `events`. Queries about configurations only write `'config'` in their
+/// SQL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EventKind {
+    Config,
+    Refresh,
+}
+
+impl EventKind {
+    const ALL: [Self; 2] = [Self::Config, Self::Refresh];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Config => "config",
+            Self::Refresh => "refresh",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == text)
     }
 }
 
@@ -107,7 +130,7 @@ impl SqliteStore {
         })? as u64;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
-            latest: watch::Sender::new(latest),
+            latest: Arc::new(watch::Sender::new(latest)),
         })
     }
 
@@ -123,17 +146,19 @@ impl SqliteStore {
         .await
         .map_err(backend)?
     }
+}
 
-    fn notify(&self, seq: u64) {
-        self.latest.send_if_modified(|v| {
-            if seq > *v {
-                *v = seq;
-                true
-            } else {
-                false
-            }
-        });
-    }
+/// Wakes up watchers for `seq`. Called in the blocking task right after the write, which runs to
+/// the end even if the caller's future is dropped: the event is never stored unannounced.
+fn notify(latest: &watch::Sender<u64>, seq: u64) {
+    latest.send_if_modified(|v| {
+        if seq > *v {
+            *v = seq;
+            true
+        } else {
+            false
+        }
+    });
 }
 
 fn current_generation(conn: &Connection) -> rusqlite::Result<u64> {
@@ -202,34 +227,33 @@ impl Store for SqliteStore {
     }
 
     async fn commit(&self, expected: u64, commit: NewCommit) -> Result<u64> {
-        let seq = self
-            .with(move |conn| {
-                let tx = conn
-                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                let current = current_generation(&tx)?;
-                if current != expected {
-                    return Err(Error::Conflict { current });
-                }
-                tx.execute(
-                    "INSERT INTO events (kind, at, actor, detail, config) VALUES ('config', ?1, ?2, ?3, ?4)",
-                    params![now(), commit.actor, commit.change, commit.config],
-                )?;
-                let seq = tx.last_insert_rowid() as u64;
-                for client in &commit.purge_clients {
-                    purge(&tx, client)?;
-                }
-                // Keep the content of the latest configurations only.
-                tx.execute(
-                    "UPDATE events SET config = NULL WHERE kind = 'config' AND config IS NOT NULL AND seq NOT IN \
-                     (SELECT seq FROM events WHERE kind = 'config' ORDER BY seq DESC LIMIT ?1)",
-                    [HISTORY],
-                )?;
-                tx.commit()?;
-                Ok(seq)
-            })
-            .await?;
-        self.notify(seq);
-        Ok(seq)
+        let latest = self.latest.clone();
+        self.with(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let current = current_generation(&tx)?;
+            if current != expected {
+                return Err(Error::Conflict { current });
+            }
+            tx.execute(
+                "INSERT INTO events (kind, at, actor, detail, config) VALUES ('config', ?1, ?2, ?3, ?4)",
+                params![now(), commit.actor, commit.change, commit.config],
+            )?;
+            let seq = tx.last_insert_rowid() as u64;
+            for client in &commit.purge_clients {
+                purge(&tx, client)?;
+            }
+            // Keep the content of the latest configurations only.
+            tx.execute(
+                "UPDATE events SET config = NULL WHERE kind = 'config' AND config IS NOT NULL AND seq NOT IN \
+                 (SELECT seq FROM events WHERE kind = 'config' ORDER BY seq DESC LIMIT ?1)",
+                [HISTORY],
+            )?;
+            tx.commit()?;
+            notify(&latest, seq);
+            Ok(seq)
+        })
+        .await
     }
 
     async fn version(&self, generation: u64) -> Result<Option<Committed>> {
@@ -250,7 +274,8 @@ impl Store for SqliteStore {
             let mut stmt = conn
                 .prepare("SELECT seq, config, at, actor, detail FROM events WHERE kind = 'config' ORDER BY seq DESC LIMIT ?1")?;
             let rows = stmt
-                .query_map([limit as i64], committed)?
+                // Saturated rather than wrapped to a negative number.
+                .query_map([i64::try_from(limit).unwrap_or(i64::MAX)], committed)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
         })
@@ -260,24 +285,24 @@ impl Store for SqliteStore {
     async fn post(&self, event: Event) -> Result<u64> {
         let (kind, detail) = match event {
             Event::Config => return Err(Error::Backend("use commit for configurations".into())),
-            Event::RefreshSecret(name) => ("refresh", name),
+            Event::RefreshSecret(name) => (EventKind::Refresh, name),
         };
-        let seq = self
-            .with(move |conn| {
-                conn.execute(
-                    "INSERT INTO events (kind, at, detail) VALUES (?1, ?2, ?3)",
-                    params![kind, now(), detail],
-                )?;
-                // Old non-configuration events are not needed once seen.
-                conn.execute(
-                    "DELETE FROM events WHERE kind != 'config' AND at < ?1",
-                    [now() - 86400],
-                )?;
-                Ok(conn.last_insert_rowid() as u64)
-            })
-            .await?;
-        self.notify(seq);
-        Ok(seq)
+        let latest = self.latest.clone();
+        self.with(move |conn| {
+            conn.execute(
+                "INSERT INTO events (kind, at, detail) VALUES (?1, ?2, ?3)",
+                params![kind.as_str(), now(), detail],
+            )?;
+            // Old non-configuration events are not needed once seen.
+            conn.execute(
+                "DELETE FROM events WHERE kind != 'config' AND at < ?1",
+                [now() - 86400],
+            )?;
+            let seq = conn.last_insert_rowid() as u64;
+            notify(&latest, seq);
+            Ok(seq)
+        })
+        .await
     }
 
     async fn watch(&self, after: u64) -> Result<Vec<(u64, Event)>> {
@@ -298,10 +323,9 @@ impl Store for SqliteStore {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows
                 .into_iter()
-                .filter_map(|(seq, kind, detail)| match kind.as_str() {
-                    "config" => Some((seq, Event::Config)),
-                    "refresh" => Some((seq, Event::RefreshSecret(detail))),
-                    _ => None,
+                .filter_map(|(seq, kind, detail)| match EventKind::parse(&kind)? {
+                    EventKind::Config => Some((seq, Event::Config)),
+                    EventKind::Refresh => Some((seq, Event::RefreshSecret(detail))),
                 })
                 .collect())
         })
@@ -574,6 +598,8 @@ mod tests {
         assert_eq!(store.current().await.unwrap().unwrap().config, "b");
         assert_eq!(store.version(g1).await.unwrap().unwrap().config, "a");
         assert_eq!(store.history(10).await.unwrap().len(), 2);
+        assert_eq!(store.history(1).await.unwrap().len(), 1);
+        assert_eq!(store.history(usize::MAX).await.unwrap().len(), 2);
     }
 
     #[tokio::test]

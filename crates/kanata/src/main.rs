@@ -162,18 +162,24 @@ fn main() -> Result<()> {
         )
         .init();
     let runtime = tokio::runtime::Runtime::new()?;
-    let client = match (
-        &cli.admin_url,
-        &cli.admin_ca,
-        &cli.admin_cert,
-        &cli.admin_key,
-    ) {
-        (None, ..) => cli::AdminClient::new(cli.socket.clone()),
-        (Some(url), Some(ca), Some(cert), Some(key)) => cli::AdminClient::tls(url, ca, cert, key)?,
+    // Made only by the commands that talk to the admin API: `run` or `schema` must not fail on
+    // admin settings in the environment.
+    let (socket, admin_url, admin_ca, admin_cert, admin_key) = (
+        cli.socket,
+        cli.admin_url,
+        cli.admin_ca,
+        cli.admin_cert,
+        cli.admin_key,
+    );
+    let admin = || match (&admin_url, &admin_ca, &admin_cert, &admin_key) {
+        (None, ..) => Ok(cli::AdminClient::new(socket.clone())),
+        (Some(url), Some(ca), Some(cert), Some(key)) => cli::AdminClient::tls(url, ca, cert, key),
         (Some(_), ..) => {
             anyhow::bail!("--admin-url needs --admin-ca, --admin-cert and --admin-key")
         }
     };
+    // A path segment of the admin API.
+    let segment = kanata_policy::path::encode_component;
     let ok = runtime.block_on(async {
         match cli.command {
             Command::Run { settings } => run(settings).await.map(|_| true),
@@ -182,9 +188,9 @@ fn main() -> Result<()> {
                 offline: true,
                 settings,
             } => cli::validate_offline(&file, settings.as_deref()),
-            Command::Validate { file, .. } => cli::validate(&client, &file).await,
-            Command::Diff { file } => cli::diff(&client, &file).await,
-            Command::Apply { file, dry_run } => cli::apply(&client, &file, dry_run).await,
+            Command::Validate { file, .. } => cli::validate(&admin()?, &file).await,
+            Command::Diff { file } => cli::diff(&admin()?, &file).await,
+            Command::Apply { file, dry_run } => cli::apply(&admin()?, &file, dry_run).await,
             Command::Eval {
                 url,
                 client: c,
@@ -194,7 +200,7 @@ fn main() -> Result<()> {
                 body,
                 config,
             } => cli::eval(
-                &client,
+                &admin()?,
                 (c, source),
                 &method,
                 &url,
@@ -205,7 +211,7 @@ fn main() -> Result<()> {
             .await
             .map(|_| true),
             Command::Effective { client: c } => {
-                cli::show(&client, &format!("/v1/clients/{c}/effective"))
+                cli::show(&admin()?, &format!("/v1/clients/{}/effective", segment(&c)))
                     .await
                     .map(|_| true)
             }
@@ -221,29 +227,31 @@ fn main() -> Result<()> {
                     ("limit", Some(limit.to_string())),
                     ("follow", follow.then(|| "true".to_string())),
                 ]);
-                client.stream(&format!("/v1/logs{q}")).await.map(|_| true)
+                admin()?.stream(&format!("/v1/logs{q}")).await.map(|_| true)
             }
             Command::Secrets { action: None } => {
-                cli::show(&client, "/v1/secrets").await.map(|_| true)
+                cli::show(&admin()?, "/v1/secrets").await.map(|_| true)
             }
             Command::Secrets {
                 action: Some(SecretsAction::Refresh { name }),
             } => cli::post(
-                &client,
-                &format!("/v1/secrets/{name}/refresh"),
+                &admin()?,
+                &format!("/v1/secrets/{}/refresh", segment(&name)),
                 serde_json::json!({}),
             )
             .await
             .map(|_| true),
             Command::Placeholders { client: c } => cli::show(
-                &client,
+                &admin()?,
                 &format!("/v1/placeholders{}", cli::query(&[("client", c)])),
             )
             .await
             .map(|_| true),
-            Command::History { limit } => cli::show(&client, &format!("/v1/history?limit={limit}"))
-                .await
-                .map(|_| true),
+            Command::History { limit } => {
+                cli::show(&admin()?, &format!("/v1/history?limit={limit}"))
+                    .await
+                    .map(|_| true)
+            }
             Command::Openapi => {
                 println!(
                     "{}",
@@ -267,7 +275,7 @@ fn main() -> Result<()> {
                 allow_input,
             } => nft_rules(&settings, source, interface, routes, policy, allow_input),
             Command::Rollback { generation } => cli::post(
-                &client,
+                &admin()?,
                 "/v1/rollback",
                 serde_json::json!({ "generation": generation }),
             )
@@ -319,12 +327,17 @@ fn nft_rules(
 
 async fn run(path: PathBuf) -> Result<()> {
     let settings = Settings::load(&path)?;
-    let running = server::start(settings).await?;
-    let app = running.app;
+    let server::Running { app, mut tasks, .. } = server::start(settings).await?;
 
-    // SIGHUP reopens the logs and, in static mode, reloads the configuration file.
-    let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    // SIGHUP reopens the logs and, in static mode, reloads the configuration file. The streams
+    // are made once, so that a signal arriving during a reload is kept for the next turn.
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut hup = signal(SignalKind::hangup())?;
+    let mut term = signal(SignalKind::terminate())?;
+    let mut int = signal(SignalKind::interrupt())?;
+    // A task that should run as long as the proxy ended: exit with an error rather than serve
+    // stale state (or nothing) while looking ready.
+    let mut failed = None;
     loop {
         tokio::select! {
             _ = hup.recv() => {
@@ -333,7 +346,12 @@ async fn run(path: PathBuf) -> Result<()> {
                 source::reload(&app).await;
             }
             _ = term.recv() => break,
-            _ = tokio::signal::ctrl_c() => break,
+            _ = int.recv() => break,
+            error = tasks.stopped() => {
+                tracing::error!("{error}; shutting down");
+                failed = Some(error);
+                break;
+            }
         }
     }
     tracing::info!("shutting down");
@@ -345,5 +363,8 @@ async fn run(path: PathBuf) -> Result<()> {
     {
         tracing::warn!("exchanges still running at shutdown");
     }
-    Ok(())
+    match failed {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }

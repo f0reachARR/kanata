@@ -17,7 +17,7 @@ use kanata_policy::host::normalize_host;
 use kanata_policy::{ClientMatch, Effective};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::log::ConnectionRecord;
+use crate::log::{ConnectionKind, ConnectionPhase, ConnectionRecord, Decision};
 use crate::settings::Interception;
 use crate::state::{App, now_unix};
 use crate::upstream::Pool;
@@ -29,7 +29,7 @@ mod sniff;
 pub use sniff::Prefixed;
 
 use http::serve_http;
-use relay::{RelayTarget, relay};
+use relay::{RelayKind, RelayTarget, relay};
 use sniff::{read_client_hello, read_more};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,9 +179,14 @@ async fn admit(app: &App, source: IpAddr, dst: &Destination) -> Admission {
     if let (Some(fake), Some(name)) = (&app.fake_ip, &client) {
         if fake.contains(dst.ip) {
             match fake.lookup(name, dst.ip).await {
-                Some(n) => dns_name = Some(n),
-                None => {
+                Ok(Some(n)) => dns_name = Some(n),
+                Ok(None) => {
                     blocked.get_or_insert(Blocked::new(BlockReason::DirectIp));
+                }
+                // Not a direct connection: the name is not known now.
+                Err(error) => {
+                    tracing::warn!(client = %name, ip = %dst.ip, "fake-ip lookup failed: {error}");
+                    blocked.get_or_insert(Blocked::new(BlockReason::StoreUnavailable));
                 }
             }
         } else if dst.intercepted {
@@ -217,16 +222,17 @@ async fn handle(
         outage,
     } = admit(&app, source, &dst).await;
 
-    let record = |kind: &'static str, host: Option<&str>, blocked: &Blocked| ConnectionRecord {
-        phase: "open",
-        kind,
+    // A connection refused before anything is read.
+    let refused = |host: Option<&str>, blocked: &Blocked| ConnectionRecord {
+        phase: ConnectionPhase::Open,
+        kind: ConnectionKind::Blocked,
         client: client.clone(),
         source: source.to_string(),
         generation: app.generation(),
         host: host.map(str::to_string),
         port,
-        decision: "blocked".into(),
-        reason: Some(blocked.reason.as_str().into()),
+        decision: Decision::Blocked,
+        reason: Some(blocked.reason),
         rule: blocked.rule.clone(),
         ..Default::default()
     };
@@ -249,18 +255,19 @@ async fn handle(
                         port,
                         rule: rule.id.clone(),
                         allow_private: rule.allow_private,
-                        kind: "tunnel",
+                        kind: RelayKind::Tunnel,
                     },
                 )
                 .await;
             }
             Connection::Blocked(b) if port != 80 && port != 443 => {
-                app.metrics.request("blocked", Some(b.reason.as_str()));
-                app.logger
-                    .connection(record("blocked", dns_name.as_deref(), &b));
+                app.metrics
+                    .request(Decision::Blocked, Some(b.reason.into()));
+                app.logger.connection(refused(dns_name.as_deref(), &b));
                 return Ok(());
             }
-            _ => {}
+            // Decided once the SNI or the request is read.
+            Connection::Http | Connection::Passthrough(_) | Connection::Blocked(_) => {}
         }
     } else if let Some(b) = &blocked
         && port != 80
@@ -268,9 +275,9 @@ async fn handle(
         && kind == ListenerKind::Transparent
     {
         // Nothing can be answered on other ports.
-        app.metrics.request("blocked", Some(b.reason.as_str()));
-        app.logger
-            .connection(record("blocked", dns_name.as_deref(), b));
+        app.metrics
+            .request(Decision::Blocked, Some(b.reason.into()));
+        app.logger.connection(refused(dns_name.as_deref(), b));
         return Ok(());
     }
 
@@ -298,30 +305,33 @@ async fn handle(
                 .as_deref()
                 .is_some_and(|d| normalize_host(d) != name);
             if !mismatch {
-                match effective.connection(Some(&name), port) {
-                    Connection::Passthrough(rule) | Connection::Tunnel(rule) => {
-                        return relay(
-                            app.clone(),
-                            stream,
-                            Bytes::from(buf),
-                            RelayTarget {
-                                client: client.clone(),
-                                source,
-                                host: name,
-                                port,
-                                rule: rule.id.clone(),
-                                allow_private: rule.allow_private,
-                                kind: "passthrough",
-                            },
-                        )
-                        .await;
-                    }
+                let relayed = match effective.connection(Some(&name), port) {
+                    Connection::Passthrough(rule) => Some((RelayKind::Passthrough, rule)),
+                    Connection::Tunnel(rule) => Some((RelayKind::Tunnel, rule)),
                     Connection::Blocked(b) if port != 443 => {
-                        app.metrics.request("blocked", Some(b.reason.as_str()));
-                        app.logger.connection(record("blocked", Some(&name), &b));
+                        app.metrics
+                            .request(Decision::Blocked, Some(b.reason.into()));
+                        app.logger.connection(refused(Some(&name), &b));
                         return Ok(());
                     }
-                    _ => {}
+                    Connection::Http | Connection::Blocked(_) => None,
+                };
+                if let Some((kind, rule)) = relayed {
+                    return relay(
+                        app.clone(),
+                        stream,
+                        Bytes::from(buf),
+                        RelayTarget {
+                            client: client.clone(),
+                            source,
+                            host: name,
+                            port,
+                            rule: rule.id.clone(),
+                            allow_private: rule.allow_private,
+                            kind,
+                        },
+                    )
+                    .await;
                 }
             }
         }

@@ -731,6 +731,76 @@ profile = "p"
         assert_eq!(parse_rfc3339("2000-03-01T00:00:00.5Z"), Some(951_868_800));
         assert!(parse_rfc3339("2000-13-01T00:00:00Z").is_none());
         assert!(parse_rfc3339("yesterday").is_none());
+        assert_eq!(
+            parse_rfc3339("2000-02-29T00:00:00.25-01:30"),
+            Some(951_787_800)
+        );
+        // Signs inside the offset, offsets and days out of range.
+        for text in [
+            "1970-01-01T00:00:00+-5:00",
+            "1970-01-01T00:00:00++5:00",
+            "1970-01-01T00:00:00+99:99",
+            "1970-01-01T00:00:00+05:60",
+            "2001-02-29T00:00:00Z",
+            "2000-02-31T00:00:00Z",
+            "2000-04-31T00:00:00Z",
+        ] {
+            assert!(parse_rfc3339(text).is_none(), "{text}");
+        }
+    }
+
+    /// `as_str` and the serialized form are written separately (the derives keep the variants'
+    /// descriptions in the schema), so every variant is checked here.
+    #[test]
+    fn as_str_matches_serde() {
+        fn check<T>(all: &[T], as_str: fn(T) -> &'static str)
+        where
+            T: Copy + PartialEq + std::fmt::Debug + Serialize + serde::de::DeserializeOwned,
+        {
+            for &v in all {
+                assert_eq!(serde_json::to_value(v).unwrap(), as_str(v), "{v:?}");
+                assert_eq!(serde_json::from_value::<T>(as_str(v).into()).unwrap(), v);
+            }
+        }
+        // The matches fail to compile when a variant is added, until it is listed.
+        let sources = [
+            SourceType::AwsSsm,
+            SourceType::AwsSecretsmanager,
+            SourceType::OnePasswordConnect,
+            SourceType::Grpc,
+            SourceType::File,
+            SourceType::Env,
+        ];
+        for t in sources {
+            match t {
+                SourceType::AwsSsm
+                | SourceType::AwsSecretsmanager
+                | SourceType::OnePasswordConnect
+                | SourceType::Grpc
+                | SourceType::File
+                | SourceType::Env => {}
+            }
+        }
+        check(&sources, SourceType::as_str);
+        let kinds = [RewriteKind::Exchange, RewriteKind::Sign];
+        for k in kinds {
+            match k {
+                RewriteKind::Exchange | RewriteKind::Sign => {}
+            }
+        }
+        check(&kinds, RewriteKind::as_str);
+        let actions = [
+            Action::Allow,
+            Action::Deny,
+            Action::Passthrough,
+            Action::Tunnel,
+        ];
+        for a in actions {
+            match a {
+                Action::Allow | Action::Deny | Action::Passthrough | Action::Tunnel => {}
+            }
+        }
+        check(&actions, Action::as_str);
     }
 }
 

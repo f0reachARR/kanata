@@ -11,25 +11,27 @@ pub(super) async fn send(
     started: Instant,
 ) -> Response<Body> {
     let app = &ctx.app;
+    let upgrade = p.upgrade();
     let mut builder = upstream_request(
         ctx,
         &p.parts.method,
         &w.path_and_query,
         &w.headers,
-        p.upgrade,
+        upgrade,
         w.body.is_some(),
         &p.host,
     );
-    let upstream_body = match (w.body, p.read, p.passthrough) {
-        (Some(changed), _, _) => {
+    let upstream_body = match (w.body, p.body) {
+        (Some(changed), _) => {
             builder = builder.header(http::header::CONTENT_LENGTH, changed.len());
             body::full(changed)
         }
-        (None, Some(ReadBody::Complete(b, trailers)), _) => body::with_trailers(b, trailers),
-        (None, Some(ReadBody::TooLarge(prefix, rest)), _) => body::prefixed(prefix, rest),
-        (None, Some(ReadBody::Empty), _) => body::empty(),
-        (None, None, Some(incoming)) => body::incoming(incoming),
-        (None, None, None) => body::empty(),
+        (None, RequestBody::Read(ReadBody::Complete(b, trailers))) => {
+            body::with_trailers(b, trailers)
+        }
+        (None, RequestBody::Read(ReadBody::TooLarge(prefix, rest))) => body::prefixed(prefix, rest),
+        (None, RequestBody::Read(ReadBody::Empty)) => body::empty(),
+        (None, RequestBody::Unread(incoming)) => body::incoming(incoming),
     };
     // The upstream's deadline starts once the request body has been sent: a long upload is not
     // the upstream being slow.
@@ -50,7 +52,7 @@ pub(super) async fn send(
         ctx,
         &p.host,
         p.allow_private,
-        p.upgrade,
+        upgrade,
         upstream_req,
         sent_rx,
     )
@@ -72,7 +74,7 @@ pub(super) async fn send(
     scrub_reflected_headers(response.headers_mut(), &w.reflections);
     drop(w.reflections);
     app.metrics
-        .request(&record.decision, record.reason.as_deref());
+        .request(record.decision, record.reason.map(Into::into));
 
     if status == 101 && !(p.downstream_upgrade.is_some() && is_websocket(response.headers())) {
         record.error = Some("the upstream switched to a protocol that is not allowed".into());
@@ -86,7 +88,7 @@ pub(super) async fn send(
         );
     }
 
-    record.phase = "started";
+    record.phase = RequestPhase::Started;
     app.logger.request(record.clone());
     let (parts, incoming) = response.into_parts();
     let mut out = Response::from_parts(
@@ -231,7 +233,7 @@ pub(super) fn relay_upgrade(
     started: Instant,
 ) -> Response<Body> {
     let app = &ctx.app;
-    record.phase = "started";
+    record.phase = RequestPhase::Started;
     record.upgrade = response
         .headers()
         .get(http::header::UPGRADE)
@@ -252,24 +254,32 @@ pub(super) fn relay_upgrade(
         // Registered first and checked again: a configuration applied since the decision
         // closes it.
         let guard = app2.conns.register(record.client.clone(), source, kind);
-        if !app2.conns.recheck(&guard, &app2.snapshot(), now_unix()) {
-            return;
+        // Every way out is logged as finished, with why it ended early.
+        let result = async {
+            if !app2.conns.recheck(&guard, &app2.snapshot(), now_unix()) {
+                return Some("the configuration changed".to_string());
+            }
+            let both = async { (downstream.await, upstream_upgrade.await) };
+            let upgraded = tokio::select! {
+                r = both => r,
+                _ = guard.cancel.cancelled() => {
+                    return Some("closed by a configuration change".into());
+                }
+            };
+            let (down, up) = match upgraded {
+                (Ok(down), Ok(up)) => (down, up),
+                (Err(e), _) => return Some(format!("client upgrade failed: {e}")),
+                (_, Err(e)) => return Some(format!("upstream upgrade failed: {e}")),
+            };
+            let mut down = hyper_util::rt::TokioIo::new(down);
+            let mut up = hyper_util::rt::TokioIo::new(up);
+            tokio::select! {
+                r = tokio::io::copy_bidirectional(&mut down, &mut up) => r.err().map(|e| e.to_string()),
+                _ = guard.cancel.cancelled() => Some("closed by a configuration change".into()),
+            }
         }
-        let both = async { (downstream.await, upstream_upgrade.await) };
-        let upgraded = tokio::select! {
-            r = both => r,
-            _ = guard.cancel.cancelled() => return,
-        };
-        let (Ok(down), Ok(up)) = upgraded else {
-            return;
-        };
-        let mut down = hyper_util::rt::TokioIo::new(down);
-        let mut up = hyper_util::rt::TokioIo::new(up);
-        let result = tokio::select! {
-            r = tokio::io::copy_bidirectional(&mut down, &mut up) => r.err().map(|e| e.to_string()),
-            _ = guard.cancel.cancelled() => Some("closed by a configuration change".into()),
-        };
-        record.phase = "finished";
+        .await;
+        record.phase = RequestPhase::Finished;
         record.error = result;
         record.duration_ms = Some(started.elapsed().as_millis() as u64);
         app2.logger.request(record);

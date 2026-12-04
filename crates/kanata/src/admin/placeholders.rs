@@ -110,12 +110,12 @@ pub(super) async fn register_placeholder(
     check_registered(&format, &input.placeholder)
         .map_err(|message| error(StatusCode::UNPROCESSABLE_ENTITY, message))?;
     // No placeholder may contain another, or be contained in another.
-    if let Ok(all) = app.store.placeholders(None).await
-        && let Some((other, _)) = all.iter().find(|(k, v)| {
-            !(k.client == input.client && k.slot == input.slot && k.field == input.field)
-                && (v.contains(&input.placeholder) || input.placeholder.contains(v.as_str()))
-        })
-    {
+    // Without the others the check cannot be made: refuse rather than skip it.
+    let all = app.store.placeholders(None).await.map_err(unavailable)?;
+    if let Some((other, _)) = all.iter().find(|(k, v)| {
+        !(k.client == input.client && k.slot == input.slot && k.field == input.field)
+            && (v.contains(&input.placeholder) || input.placeholder.contains(v.as_str()))
+    }) {
         return Err(error(
             StatusCode::CONFLICT,
             format!("the placeholder overlaps one of client {:?}", other.client),

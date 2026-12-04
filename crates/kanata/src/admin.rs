@@ -31,19 +31,21 @@ use tokio::net::UnixListener;
 use crate::settings::ConfigMode;
 use crate::state::{App, CommitError, now_unix};
 
-/// The resource kinds, as they appear in paths and in the configuration.
-pub const KINDS: &[&str] = &[
-    "secret_sources",
-    "secrets",
-    "rulesets",
-    "profiles",
-    "clients",
-];
+crate::log::labels! {
+    /// The resource kinds, as they appear in paths and in the configuration.
+    pub enum ResourceKind {
+        SecretSources = "secret_sources",
+        Secrets = "secrets",
+        Rulesets = "rulesets",
+        Profiles = "profiles",
+        Clients = "clients",
+    }
+}
 
 /// The resources of one kind in a configuration (as JSON) by name. Clients are a list with a
 /// `name` field; the other kinds are maps.
-pub fn resources(config: &Value, kind: &str) -> serde_json::Map<String, Value> {
-    match config.get(kind) {
+pub fn resources(config: &Value, kind: ResourceKind) -> serde_json::Map<String, Value> {
+    match config.get(kind.as_str()) {
         Some(Value::Array(list)) => list
             .iter()
             .map(|c| {
@@ -211,13 +213,7 @@ fn invalid(message: String) -> Response {
         .into_response()
 }
 
-fn kind_ok(kind: &str) -> Result<(), Response> {
-    if KINDS.contains(&kind) {
-        Ok(())
-    } else {
-        Err(error(
-            StatusCode::NOT_FOUND,
-            format!("no resource kind {kind:?}"),
-        ))
-    }
+fn parse_kind(kind: &str) -> Result<ResourceKind, Response> {
+    ResourceKind::parse(kind)
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, format!("no resource kind {kind:?}")))
 }

@@ -91,10 +91,10 @@ pub(super) fn extract_key(
     query: Option<&[(String, String)]>,
     body: Body<'_>,
     encoded: bool,
-) -> Result<String, &'static str> {
-    let mut reason = "missing";
+) -> Result<String, KeyFailure> {
+    let mut reason = KeyFailure::Missing;
     for source in sources {
-        let got: Result<String, &'static str> = match source {
+        let got: Result<String, KeyFailure> = match source {
             KeySource::Host => Ok(host.to_string()),
             KeySource::Query(name) => {
                 let mut values = query
@@ -103,9 +103,9 @@ pub(super) fn extract_key(
                     .filter(|(k, _)| k == name)
                     .map(|(_, v)| v);
                 match values.next() {
-                    None => Err("missing"),
+                    None => Err(KeyFailure::Missing),
                     Some(first) if values.all(|v| v == first) => Ok(first.clone()),
-                    Some(_) => Err("duplicate-key"),
+                    Some(_) => Err(KeyFailure::DuplicateKey),
                 }
             }
             KeySource::Header(name) => {
@@ -113,28 +113,28 @@ pub(super) fn extract_key(
                 match (values.next(), values.next()) {
                     (Some((_, v)), None) => std::str::from_utf8(v)
                         .map(str::to_string)
-                        .map_err(|_| "missing"),
-                    (Some(_), Some(_)) => Err("duplicate-key"),
-                    _ => Err("missing"),
+                        .map_err(|_| KeyFailure::Missing),
+                    (Some(_), Some(_)) => Err(KeyFailure::DuplicateKey),
+                    _ => Err(KeyFailure::Missing),
                 }
             }
             KeySource::BodyJson(name) => match body {
-                Body::Empty | Body::Skipped => Err("no-body"),
-                Body::TooLarge => Err("too-large"),
-                Body::Complete(_) if encoded => Err("encoded"),
+                Body::Empty | Body::Skipped => Err(KeyFailure::NoBody),
+                Body::TooLarge => Err(KeyFailure::TooLarge),
+                Body::Complete(_) if encoded => Err(KeyFailure::Encoded),
                 Body::Complete(_) if !is_json_type(header(head.headers, "content-type")) => {
-                    Err("not-json")
+                    Err(KeyFailure::NotJson)
                 }
                 Body::Complete(bytes) => json_top_level(bytes, name).and_then(|v| match v {
                     serde_json::Value::String(s) => Ok(s),
                     serde_json::Value::Number(n) if n.is_i64() || n.is_u64() => Ok(n.to_string()),
-                    _ => Err("missing"),
+                    _ => Err(KeyFailure::Missing),
                 }),
             },
         };
         match got {
             Ok(v) if v.chars().count() <= KEY_MAX_CHARS => return Ok(v),
-            Ok(_) => reason = "missing",
+            Ok(_) => reason = KeyFailure::Missing,
             Err(r) => reason = r,
         }
     }
@@ -143,23 +143,23 @@ pub(super) fn extract_key(
 
 /// The value of a top-level key of a JSON object. Duplicate keys (after unescaping) are an error,
 /// because servers disagree on which one wins.
-pub fn json_top_level(body: &[u8], key: &str) -> Result<serde_json::Value, &'static str> {
+pub fn json_top_level(body: &[u8], key: &str) -> Result<serde_json::Value, KeyFailure> {
     let raw = json_top_level_raw(body, key)?;
-    serde_json::from_str(raw.get()).map_err(|_| "invalid-json")
+    serde_json::from_str(raw.get()).map_err(|_| KeyFailure::InvalidJson)
 }
 
 /// Like [`json_top_level`], but the value as it is written in `body` (a slice of it).
 pub(super) fn json_top_level_raw<'b>(
     body: &'b [u8],
     key: &str,
-) -> Result<&'b serde_json::value::RawValue, &'static str> {
+) -> Result<&'b serde_json::value::RawValue, KeyFailure> {
     use serde::de::{Deserializer as _, IgnoredAny, MapAccess, Visitor};
     use serde_json::value::RawValue;
 
     struct Find<'k>(&'k str);
 
     impl<'de> Visitor<'de> for Find<'_> {
-        type Value = Result<&'de RawValue, &'static str>;
+        type Value = Result<&'de RawValue, KeyFailure>;
 
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("a JSON object")
@@ -181,17 +181,19 @@ pub(super) fn json_top_level_raw<'b>(
                 }
             }
             Ok(match (duplicate, found) {
-                (true, _) => Err("duplicate-key"),
+                (true, _) => Err(KeyFailure::DuplicateKey),
                 (false, Some(v)) => Ok(v),
-                (false, None) => Err("missing"),
+                (false, None) => Err(KeyFailure::Missing),
             })
         }
     }
 
     // Anything but an object at the top level is a type error from the visitor.
     let mut de = serde_json::Deserializer::from_slice(body);
-    let result = de.deserialize_any(Find(key)).map_err(|_| "invalid-json")?;
-    de.end().map_err(|_| "invalid-json")?;
+    let result = de
+        .deserialize_any(Find(key))
+        .map_err(|_| KeyFailure::InvalidJson)?;
+    de.end().map_err(|_| KeyFailure::InvalidJson)?;
     result
 }
 
@@ -251,20 +253,26 @@ mod tests {
         );
         assert_eq!(
             json_top_level(br#"{"app": 1, "app": 2}"#, "app"),
-            Err("duplicate-key")
+            Err(KeyFailure::DuplicateKey)
         );
         for other in ["[1]", "1", "-1", "1.5", r#""x""#, "null", "true"] {
             assert_eq!(
                 json_top_level(other.as_bytes(), "app"),
-                Err("invalid-json"),
+                Err(KeyFailure::InvalidJson),
                 "{other}"
             );
         }
-        assert_eq!(json_top_level(br#"{"app": 1"#, "app"), Err("invalid-json"));
-        assert_eq!(json_top_level(br#"{"other": 1}"#, "app"), Err("missing"));
+        assert_eq!(
+            json_top_level(br#"{"app": 1"#, "app"),
+            Err(KeyFailure::InvalidJson)
+        );
+        assert_eq!(
+            json_top_level(br#"{"other": 1}"#, "app"),
+            Err(KeyFailure::Missing)
+        );
         assert_eq!(
             json_top_level(br#"{"app": 1} x"#, "app"),
-            Err("invalid-json")
+            Err(KeyFailure::InvalidJson)
         );
     }
 }

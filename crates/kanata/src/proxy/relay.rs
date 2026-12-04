@@ -9,9 +9,26 @@ use bytes::Bytes;
 use kanata_policy::eval::BlockReason;
 use tokio::net::TcpStream;
 
-use crate::log::ConnectionRecord;
+use crate::log::{ConnectionKind, ConnectionPhase, ConnectionRecord, Decision};
 use crate::state::{App, now_unix};
+use crate::upstream::UpstreamError;
 use kanata_policy::eval::OpenConnection;
+
+/// How a connection is relayed; the check against later configurations expects the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RelayKind {
+    Passthrough,
+    Tunnel,
+}
+
+impl From<RelayKind> for ConnectionKind {
+    fn from(kind: RelayKind) -> Self {
+        match kind {
+            RelayKind::Passthrough => Self::Passthrough,
+            RelayKind::Tunnel => Self::Tunnel,
+        }
+    }
+}
 
 pub(super) struct RelayTarget {
     pub(super) client: Option<String>,
@@ -20,7 +37,7 @@ pub(super) struct RelayTarget {
     pub(super) port: u16,
     pub(super) rule: String,
     pub(super) allow_private: bool,
-    pub(super) kind: &'static str,
+    pub(super) kind: RelayKind,
 }
 
 /// Relays a connection without looking at it (`passthrough`, `tunnel`).
@@ -32,35 +49,29 @@ pub(super) async fn relay(
 ) -> Result<()> {
     let started = Instant::now();
     let mut record = ConnectionRecord {
-        phase: "open",
-        kind: target.kind,
+        phase: ConnectionPhase::Open,
+        kind: target.kind.into(),
         client: target.client.clone(),
         source: target.source.to_string(),
         generation: app.generation(),
         host: Some(target.host.clone()),
         port: target.port,
-        decision: "allowed".into(),
+        decision: Decision::Allowed,
         rule: Some(target.rule.clone()),
         ..Default::default()
     };
     // Registered before connecting, and checked again against the current snapshot: a
     // configuration applied since the decision (or while connecting) closes it.
-    let kind = if target.kind == "tunnel" {
-        OpenConnection::Tunnel {
-            host: target.host.clone(),
-            port: target.port,
-        }
-    } else {
-        OpenConnection::Passthrough {
-            host: target.host.clone(),
-            port: target.port,
-        }
+    let (host, port) = (target.host.clone(), target.port);
+    let kind = match target.kind {
+        RelayKind::Tunnel => OpenConnection::Tunnel { host, port },
+        RelayKind::Passthrough => OpenConnection::Passthrough { host, port },
     };
     let guard = app
         .conns
         .register(target.client.clone(), target.source, kind);
     if !app.conns.recheck(&guard, &app.snapshot(), now_unix()) {
-        record.decision = "blocked".into();
+        record.decision = Decision::Blocked;
         record.error = Some("the configuration changed".into());
         app.logger.connection(record);
         return Ok(());
@@ -71,7 +82,7 @@ pub(super) async fn relay(
     let connected = tokio::select! {
         r = connect => r,
         _ = guard.cancel.cancelled() => {
-            record.decision = "blocked".into();
+            record.decision = Decision::Blocked;
             record.error = Some("closed by a configuration change".into());
             app.logger.connection(record);
             return Ok(());
@@ -81,21 +92,24 @@ pub(super) async fn relay(
         Ok(u) => u,
         Err(error) => {
             let reason = match error {
-                crate::upstream::UpstreamError::Private(_) => {
-                    record.decision = "blocked".into();
-                    record.reason = Some(BlockReason::PrivateAddress.as_str().into());
+                UpstreamError::Private(_) => {
+                    record.decision = Decision::Blocked;
+                    record.reason = Some(BlockReason::PrivateAddress);
                     Some(BlockReason::PrivateAddress)
                 }
-                _ => None,
+                UpstreamError::Resolve(_)
+                | UpstreamError::Connect(_)
+                | UpstreamError::Tls(_)
+                | UpstreamError::Http(_)
+                | UpstreamError::Timeout => None,
             };
-            app.metrics
-                .request(&record.decision, reason.map(|r| r.as_str()));
+            app.metrics.request(record.decision, reason.map(Into::into));
             record.error = Some(error.to_string());
             app.logger.connection(record);
             return Ok(());
         }
     };
-    app.metrics.request("allowed", None);
+    app.metrics.request(Decision::Allowed, None);
     app.logger.connection(record.clone());
     let mut upstream = upstream;
     let mut sent = 0u64;
@@ -113,7 +127,7 @@ pub(super) async fn relay(
         },
         _ = guard.cancel.cancelled() => (Some("closed by a configuration change".into()), None),
     };
-    record.phase = "close";
+    record.phase = ConnectionPhase::Close;
     if let Some((up, down)) = bytes {
         record.sent_bytes = Some(sent + up);
         record.received_bytes = Some(down);

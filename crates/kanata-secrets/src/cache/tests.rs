@@ -536,3 +536,35 @@ async fn dropped_values_are_not_served_stale() {
     tokio::time::advance(Duration::from_secs(10)).await;
     assert!(dropped.await.unwrap().is_err());
 }
+
+/// A value that expires while fetching its replacement fails is not served stale.
+#[tokio::test(start_paused = true)]
+async fn values_expired_while_fetching_are_not_served_stale() {
+    let fake = Arc::new(Fake {
+        delay: Duration::from_secs(20),
+        ..Arc::into_inner(Fake::new(false)).unwrap()
+    });
+    let s = secrets(
+        &fake,
+        SourceSettings {
+            max_stale: Some(Duration::from_secs(3600)),
+            timeout: Duration::from_secs(60),
+            ..Default::default()
+        },
+    );
+    let fetch = |s: &Secrets| {
+        let s = s.clone();
+        tokio::spawn(async move { s.get("src", &req("short")).await })
+    };
+    // Stored after 20 seconds, expiring 90 seconds after it was made.
+    let first = fetch(&s);
+    tokio::time::advance(Duration::from_secs(21)).await;
+    first.await.unwrap().unwrap();
+    *fake.fail.lock().unwrap() = true;
+    // Still before the expiry when asked, after it when the fetch fails.
+    tokio::time::advance(Duration::from_secs(70)).await;
+    let late = fetch(&s);
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(21)).await;
+    assert!(late.await.unwrap().is_err());
+}

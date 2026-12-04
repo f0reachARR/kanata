@@ -39,6 +39,42 @@ pub struct Input<'a> {
 }
 
 /// The default of the base input and forward chains.
+/// An address family of the rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Family {
+    V4,
+    V6,
+}
+
+impl Family {
+    const ALL: [Self; 2] = [Self::V4, Self::V6];
+
+    /// Matches a client packet.
+    fn client_match(self) -> &'static str {
+        match self {
+            Self::V4 => "ip saddr @clients4",
+            Self::V6 => "ip6 saddr @clients6",
+        }
+    }
+
+    fn nfproto(self) -> &'static str {
+        match self {
+            Self::V4 => "ipv4",
+            Self::V6 => "ipv6",
+        }
+    }
+}
+
+/// The family's name in nft (`tproxy ip to ...`).
+impl std::fmt::Display for Family {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::V4 => "ip",
+            Self::V6 => "ip6",
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum Policy {
     /// Accept the host's other traffic: clients' traffic is still dropped unless handled. Safe
@@ -112,22 +148,17 @@ pub fn generate(input: &Input<'_>) -> Result<String> {
     set(&mut out, "clients4", "ipv4_addr", &v4);
     set(&mut out, "clients6", "ipv6_addr", &v6);
     set(&mut out, "client_ifaces", "ifname", &ifaces);
-    // Matches a client packet.
-    let from = |family: &str| match family {
-        "ip" => "ip saddr @clients4",
-        _ => "ip6 saddr @clients6",
-    };
-    let families: Vec<&str> = if s.dns.range6.is_some() {
-        vec!["ip", "ip6"]
+    let families: &[Family] = if s.dns.range6.is_some() {
+        &Family::ALL
     } else {
-        vec!["ip"]
+        &[Family::V4]
     };
     // What to intercept per family: the client sources, and everything arriving on the client
     // interfaces.
-    let intercepted = |family: &str| -> Vec<String> {
-        let mut out = vec![from(family).to_string()];
+    let intercepted = |family: Family| -> Vec<String> {
+        let mut out = vec![family.client_match().to_string()];
         if !ifaces.is_empty() {
-            let nfproto = if family == "ip" { "ipv4" } else { "ipv6" };
+            let nfproto = family.nfproto();
             out.push(format!("iifname @client_ifaces meta nfproto {nfproto}"));
         }
         out
@@ -136,7 +167,7 @@ pub fn generate(input: &Input<'_>) -> Result<String> {
     // DNS and TCP to the proxy.
     w!("  chain prerouting_nat {{");
     w!("    type nat hook prerouting priority dstnat; policy accept;");
-    for m in families.iter().flat_map(|f| intercepted(f)) {
+    for m in families.iter().flat_map(|&f| intercepted(f)) {
         if let Some(dns) = dns {
             w!("    {m} meta l4proto {{ udp, tcp }} th dport 53 redirect to :{dns}");
         }
@@ -157,7 +188,7 @@ pub fn generate(input: &Input<'_>) -> Result<String> {
         let p = transparent.expect("checked");
         w!("  chain prerouting_tproxy {{");
         w!("    type filter hook prerouting priority mangle; policy accept;");
-        for f in &families {
+        for &f in families {
             for m in intercepted(f) {
                 w!(
                     "    {m} meta l4proto tcp tproxy {f} to :{p} meta mark set {TPROXY_MARK:#x} accept"
@@ -223,8 +254,8 @@ pub fn generate(input: &Input<'_>) -> Result<String> {
     if !ifaces.is_empty() && s.dns.range6.is_none() {
         w!("    iifname @client_ifaces meta nfproto ipv6 drop");
     }
-    for f in ["ip", "ip6"] {
-        w!("    {} jump from_client_input", from(f));
+    for f in Family::ALL {
+        w!("    {} jump from_client_input", f.client_match());
     }
     if ifaces.is_empty() {
         // Without client interfaces, a client's IPv6 link-local address is in no client set.
@@ -248,8 +279,8 @@ pub fn generate(input: &Input<'_>) -> Result<String> {
     w!("    type filter hook forward priority filter; policy {policy};");
     // Replies from clients to connections opened from elsewhere (published ports).
     w!("    ct direction reply ct state established,related accept");
-    for f in ["ip", "ip6"] {
-        w!("    {} jump from_client_forward", from(f));
+    for f in Family::ALL {
+        w!("    {} jump from_client_forward", f.client_match());
     }
     if !ifaces.is_empty() {
         w!("    iifname @client_ifaces jump from_client_forward");

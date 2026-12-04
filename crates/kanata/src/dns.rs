@@ -24,7 +24,7 @@ use kanata_store::Store;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, UdpSocket};
 
-use crate::log::{DnsRecord, Event};
+use crate::log::{DnsDecision, DnsRecord, Event};
 use crate::state::{App, now_unix};
 
 /// Names of IPv6 assignments carry this suffix in the store (one address per name and family).
@@ -327,8 +327,8 @@ impl FakeIp {
         Ok(Some(oldest.addr))
     }
 
-    /// The name a client's address was assigned to.
-    pub async fn lookup(&self, client: &str, ip: IpAddr) -> Option<String> {
+    /// The name a client's address was assigned to; `None` for an address never given out.
+    pub async fn lookup(&self, client: &str, ip: IpAddr) -> kanata_store::Result<Option<String>> {
         let cached = self
             .by_addr
             .lock()
@@ -338,7 +338,9 @@ impl FakeIp {
         let name = match cached {
             Some(n) => n,
             None => {
-                let stored = self.store.fake_ip_lookup(client, ip).await.ok().flatten()?;
+                let Some(stored) = self.store.fake_ip_lookup(client, ip).await? else {
+                    return Ok(None);
+                };
                 self.remember(client, &stored, ip);
                 stored
                     .strip_suffix(V6_SUFFIX)
@@ -347,7 +349,7 @@ impl FakeIp {
             }
         };
         self.touch(client, ip);
-        Some(name)
+        Ok(Some(name))
     }
 
     pub fn forget(&self, client: &str) {
@@ -432,7 +434,7 @@ pub async fn answer(
     }
     let source = source.to_canonical();
     if !app.config_ok() {
-        app.metrics.dns("store-unavailable");
+        app.metrics.dns(DnsDecision::StoreUnavailable);
         let mut response = Message::response(request.metadata.id, request.metadata.op_code);
         response.queries = request.queries.clone();
         response.metadata.response_code = ResponseCode::ServFail;
@@ -443,7 +445,7 @@ pub async fn answer(
     let (client, effective) = match (matched.name(), matched.effective()) {
         (Some(c), Some(e)) => (c.to_string(), e.clone()),
         _ => {
-            app.metrics.dns("refused");
+            app.metrics.dns(DnsDecision::Refused);
             // Logged within the rate of one client's queries, shared by every unknown source:
             // anything that reaches the listener (with any source address, over UDP) could
             // otherwise grow the log at packet rate.
@@ -463,7 +465,7 @@ pub async fn answer(
                     .first()
                     .map(|q| q.query_type().to_string())
                     .unwrap_or_default(),
-                decision: "refused".into(),
+                decision: DnsDecision::Refused,
                 answer: None,
             })));
             return None;
@@ -474,7 +476,7 @@ pub async fn answer(
     response.metadata.recursion_available = true;
     response.queries = request.queries.clone();
     if !limiter.allow(&client, app.settings.dns.rate_per_client) {
-        app.metrics.dns("rate-limited");
+        app.metrics.dns(DnsDecision::RateLimited);
         response.metadata.response_code = ResponseCode::Refused;
         return response.to_vec().ok();
     }
@@ -494,7 +496,7 @@ pub async fn answer(
         source: source.to_string(),
         name: name.clone(),
         qtype: qtype.to_string(),
-        decision: "empty".into(),
+        decision: DnsDecision::Empty,
         answer: None,
     };
     let mut add = |ip: IpAddr, record: &mut DnsRecord| {
@@ -505,7 +507,7 @@ pub async fn answer(
         response
             .answers
             .push(Record::from_rdata(question.name().clone(), ttl, rdata));
-        record.decision = "answered".into();
+        record.decision = DnsDecision::Answered;
         record.answer = Some(ip.to_string());
     };
     match app.settings.dns.mode {
@@ -534,10 +536,16 @@ pub async fn answer(
                 && matches!(qtype, RecordType::A | RecordType::AAAA | RecordType::CNAME)
                 && let Some(upstream) = app.settings.dns.upstream
             {
-                app.metrics.dns("forwarded");
-                record.decision = "forwarded".into();
+                app.metrics.dns(DnsDecision::Forwarded);
+                record.decision = DnsDecision::Forwarded;
                 app.logger.log(Event::Dns(Box::new(record)));
-                return forward(upstream, query).await;
+                return match forward(upstream, query).await {
+                    Ok(answer) => Some(answer),
+                    Err(error) => {
+                        tracing::warn!(%upstream, "DNS forwarding failed: {error}");
+                        None
+                    }
+                };
             }
             if let Some(proxy) = app.settings.dns.answer
                 && matches!(
@@ -550,34 +558,34 @@ pub async fn answer(
         }
         DnsMode::Off => return None,
     }
-    app.metrics.dns(&record.decision);
+    app.metrics.dns(record.decision);
     app.logger.log(Event::Dns(Box::new(record)));
     response.to_vec().ok()
 }
 
-/// Asks the upstream resolver and returns its answer as is.
-async fn forward(upstream: SocketAddr, query: &[u8]) -> Option<Vec<u8>> {
-    let bind: SocketAddr = if upstream.is_ipv4() {
-        "0.0.0.0:0"
+/// Asks the upstream resolver and returns its answer as is. The socket is connected, so that
+/// only the resolver's datagrams are read.
+async fn forward(upstream: SocketAddr, query: &[u8]) -> std::io::Result<Vec<u8>> {
+    let bind = if upstream.is_ipv4() {
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
     } else {
-        "[::]:0"
-    }
-    .parse()
-    .ok()?;
-    let socket = UdpSocket::bind(bind).await.ok()?;
-    socket.send_to(query, upstream).await.ok()?;
+        SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+    };
+    let socket = UdpSocket::bind(bind).await?;
+    socket.connect(upstream).await?;
+    socket.send(query).await?;
     let mut buf = vec![0u8; 4096];
-    let (n, _) = tokio::time::timeout(Duration::from_secs(3), socket.recv_from(&mut buf))
+    let n = tokio::time::timeout(Duration::from_secs(3), socket.recv(&mut buf))
         .await
-        .ok()?
-        .ok()?;
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "no answer in 3s"))??;
     buf.truncate(n);
-    Some(buf)
+    Ok(buf)
 }
 
-pub async fn serve_udp(app: Arc<App>, socket: UdpSocket) {
+/// Serves DNS over UDP. `limiter` is shared by every DNS listener, so that a client's rate holds
+/// across them.
+pub async fn serve_udp(app: Arc<App>, socket: UdpSocket, limiter: Arc<RateLimiter>) {
     let socket = Arc::new(socket);
-    let limiter = Arc::new(RateLimiter::default());
     let mut buf = vec![0u8; 4096];
     loop {
         let (n, peer) = match socket.recv_from(&mut buf).await {
@@ -605,17 +613,23 @@ pub async fn serve_udp(app: Arc<App>, socket: UdpSocket) {
     }
 }
 
-pub async fn serve_tcp(app: Arc<App>, listener: TcpListener) {
-    let limiter = Arc::new(RateLimiter::default());
+/// Serves DNS over TCP, with the same `limiter` as UDP.
+pub async fn serve_tcp(app: Arc<App>, listener: TcpListener, limiter: Arc<RateLimiter>) {
     loop {
-        let Ok((mut stream, peer)) = listener.accept().await else {
-            continue;
+        let (mut stream, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                // Out of file descriptors, for one: wait rather than spin.
+                tracing::warn!("DNS accept failed: {error}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
         };
         let (app, limiter) = (app.clone(), limiter.clone());
         tokio::spawn(async move {
             loop {
                 // Idle or slow connections are closed.
-                let limit = std::time::Duration::from_secs(10);
+                let limit = Duration::from_secs(10);
                 let Ok(Ok(len)) = tokio::time::timeout(limit, stream.read_u16()).await else {
                     return;
                 };
@@ -629,9 +643,12 @@ pub async fn serve_tcp(app: Arc<App>, listener: TcpListener) {
                 let Some(reply) = answer(&app, &limiter, peer.ip(), &query).await else {
                     return;
                 };
-                if stream.write_u16(reply.len() as u16).await.is_err()
-                    || stream.write_all(&reply).await.is_err()
-                {
+                // A client that does not read its answers is closed too.
+                let write = async {
+                    stream.write_u16(reply.len() as u16).await?;
+                    stream.write_all(&reply).await
+                };
+                if !matches!(tokio::time::timeout(limit, write).await, Ok(Ok(()))) {
                     return;
                 }
             }
@@ -642,6 +659,24 @@ pub async fn serve_tcp(app: Arc<App>, listener: TcpListener) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the resolver's answer is taken, not a datagram from anyone else.
+    #[tokio::test]
+    async fn forwards_to_the_resolver_only() {
+        let resolver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = resolver.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (n, from) = resolver.recv_from(&mut buf).await.unwrap();
+            // Someone else answers first.
+            let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            other.send_to(b"spoofed", from).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            resolver.send_to(&buf[..n], from).await.unwrap();
+        });
+        assert_eq!(forward(addr, b"query").await.unwrap(), b"query");
+        task.await.unwrap();
+    }
 
     #[test]
     fn picks_addresses_inside_the_range() {
@@ -668,10 +703,16 @@ mod tests {
         assert_ne!(a, b);
         // a.com was just used (only in memory): b.com's address is the one reused.
         tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-        assert_eq!(fake.lookup("c1", a).await.as_deref(), Some("a.com"));
+        assert_eq!(
+            fake.lookup("c1", a).await.unwrap().as_deref(),
+            Some("a.com")
+        );
         let c = fake.assign("c1", "c.com", false).await.unwrap();
         assert_eq!(c, b);
-        assert_eq!(fake.lookup("c1", a).await.as_deref(), Some("a.com"));
+        assert_eq!(
+            fake.lookup("c1", a).await.unwrap().as_deref(),
+            Some("a.com")
+        );
     }
 
     #[tokio::test]
@@ -682,15 +723,24 @@ mod tests {
         assert_eq!(fake.assign("c1", "a.com", false).await.unwrap(), a);
         let b = fake.assign("c1", "b.com", false).await.unwrap();
         assert_ne!(a, b);
-        assert_eq!(fake.lookup("c1", a).await.as_deref(), Some("a.com"));
+        assert_eq!(
+            fake.lookup("c1", a).await.unwrap().as_deref(),
+            Some("a.com")
+        );
         // Another client has its own assignments over the whole range.
         let other = fake.assign("c2", "z.com", false).await.unwrap();
         assert!(fake.range.contains(&other));
-        assert_ne!(fake.lookup("c2", a).await.as_deref(), Some("a.com"));
+        assert_ne!(
+            fake.lookup("c2", a).await.unwrap().as_deref(),
+            Some("a.com")
+        );
         // Over the limit, the least recently used address is reused.
         let c = fake.assign("c1", "c.com", false).await.unwrap();
         assert!(c == a || c == b);
-        assert_eq!(fake.lookup("c1", c).await.as_deref(), Some("c.com"));
+        assert_eq!(
+            fake.lookup("c1", c).await.unwrap().as_deref(),
+            Some("c.com")
+        );
     }
 
     /// Concurrent queries do not take the client over the limit.

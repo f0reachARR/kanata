@@ -70,7 +70,7 @@ fn validate_source(
         if !present {
             report.error(
                 Issue::new(
-                    "missing-field",
+                    IssueCode::MissingField,
                     format!("a {} source needs `{field}`", source.kind.as_str()),
                 )
                 .resource(&res),
@@ -85,7 +85,7 @@ fn validate_source(
             {
                 report.error(
                     Issue::new(
-                        "invalid-endpoint",
+                        IssueCode::InvalidEndpoint,
                         "the endpoint must be unix:<path> or https://<host>:<port>",
                     )
                     .resource(&res),
@@ -116,14 +116,15 @@ fn validate_source(
             {
                 report.error(
                     Issue::new(
-                        "invalid-endpoint",
+                        IssueCode::InvalidEndpoint,
                         "the url must be https://, or http:// to localhost",
                     )
                     .resource(&res),
                 );
             }
         }
-        _ => {}
+        SourceType::AwsSsm | SourceType::AwsSecretsmanager | SourceType::File | SourceType::Env => {
+        }
     }
 }
 
@@ -145,7 +146,7 @@ fn validate_secret(
     if !source.allow_refs.is_empty() && !has_prefix(&source.allow_refs, &secret.reference) {
         report.error(
             Issue::new(
-                "ref-not-allowed",
+                IssueCode::RefNotAllowed,
                 format!(
                     "ref {:?} is outside allow_refs of source {:?}",
                     secret.reference, secret.source
@@ -161,11 +162,20 @@ fn validate_secret(
         SourceType::Env if !has_prefix(&settings.env_refs, &secret.reference) => {
             report.error(env_not_allowed(&res, &secret.reference));
         }
-        _ => {}
+        SourceType::File
+        | SourceType::Env
+        | SourceType::AwsSsm
+        | SourceType::AwsSecretsmanager
+        | SourceType::OnePasswordConnect
+        | SourceType::Grpc => {}
     }
     if secret.field.is_some() && source.kind != SourceType::AwsSecretsmanager {
         report.error(
-            Issue::new("invalid-field", "`field` is only for aws-secretsmanager").resource(&res),
+            Issue::new(
+                IssueCode::InvalidField,
+                "`field` is only for aws-secretsmanager",
+            )
+            .resource(&res),
         );
     }
 }
@@ -181,14 +191,15 @@ fn validate_clients(config: &Config, report: &mut Report) {
         }
         if !names.insert(&client.name) {
             report.error(
-                Issue::new("duplicate-name", "two clients have the same name").resource(&res),
+                Issue::new(IssueCode::DuplicateName, "two clients have the same name")
+                    .resource(&res),
             );
         }
         for &source in client.source.iter() {
             if let Some(other) = sources.insert(source, &client.name) {
                 report.error(
                     Issue::new(
-                        "duplicate-source",
+                        IssueCode::DuplicateSource,
                         format!("source {source} is also used by client {other:?}"),
                     )
                     .resource(&res),
@@ -211,7 +222,7 @@ fn warn_unused_rulesets(config: &Config, report: &mut Report) {
         if !used {
             report.warn(
                 Issue::new(
-                    "unused-ruleset",
+                    IssueCode::UnusedRuleset,
                     format!("ruleset {name:?} is not used by any profile or client"),
                 )
                 .resource(format!("rulesets.{name}")),
@@ -261,7 +272,7 @@ fn has_prefix(prefixes: &[String], text: &str) -> bool {
 
 fn env_not_allowed(res: &str, var: &str) -> Issue {
     Issue::new(
-        "ref-not-allowed",
+        IssueCode::RefNotAllowed,
         format!("environment variable {var:?} is outside what the proxy settings allow"),
     )
     .resource(res)
@@ -269,7 +280,7 @@ fn env_not_allowed(res: &str, var: &str) -> Issue {
 
 fn file_not_allowed(res: &str, file: &str) -> Issue {
     Issue::new(
-        "ref-not-allowed",
+        IssueCode::RefNotAllowed,
         format!("file {file:?} is outside the paths the proxy settings allow"),
     )
     .resource(res)
@@ -277,14 +288,18 @@ fn file_not_allowed(res: &str, file: &str) -> Issue {
 
 fn invalid_name(res: &str, name: &str) -> Issue {
     Issue::new(
-        "invalid-name",
+        IssueCode::InvalidName,
         format!("{name:?} is not a valid name (lower-case letters, digits, '-' and '_', up to 63)"),
     )
     .resource(res)
 }
 
 fn unknown_ref(res: &str, kind: &str, name: &str) -> Issue {
-    Issue::new("unknown-reference", format!("no {kind} named {name:?}")).resource(res)
+    Issue::new(
+        IssueCode::UnknownReference,
+        format!("no {kind} named {name:?}"),
+    )
+    .resource(res)
 }
 
 fn check_ruleset_list(config: &Config, res: &str, rulesets: &[String], report: &mut Report) {
@@ -296,7 +311,7 @@ fn check_ruleset_list(config: &Config, res: &str, rulesets: &[String], report: &
         if !seen.insert(name) {
             report.error(
                 Issue::new(
-                    "duplicate-ruleset",
+                    IssueCode::DuplicateRuleset,
                     format!("ruleset {name:?} is listed twice"),
                 )
                 .resource(res),
@@ -330,7 +345,7 @@ fn check_assignments(
         let Some((ruleset, slot)) = key.split_once('.') else {
             report.error(
                 Issue::new(
-                    "invalid-slot-key",
+                    IssueCode::InvalidSlotKey,
                     format!("{key:?} must be <ruleset>.<slot>"),
                 )
                 .resource(res),
@@ -354,7 +369,7 @@ fn check_assignments(
                 if !keys.contains(k) {
                     report.error(
                         Issue::new(
-                            "unknown-key",
+                            IssueCode::UnknownKey,
                             format!("{key}: `when` uses key {k:?}, which no inject rule of the slot takes out"),
                         )
                         .resource(res),
@@ -373,7 +388,7 @@ fn check_assignments(
             }) {
                 report.warn(
                     Issue::new(
-                        "assignment-shadowed",
+                        IssueCode::AssignmentShadowed,
                         format!("{key}: entry {i} never matches because entry {j} comes first"),
                     )
                     .resource(res),

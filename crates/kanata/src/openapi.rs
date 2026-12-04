@@ -7,7 +7,7 @@
 use schemars::generate::SchemaSettings;
 use serde_json::{Map, Value, json};
 
-use crate::admin::{EvalInput, RegisterInput, RollbackInput, ValidateInput};
+use crate::admin::{EvalInput, RegisterInput, ResourceKind, RollbackInput, ValidateInput};
 use crate::state::CommitResult;
 use kanata_policy::{Config, Report};
 
@@ -94,7 +94,7 @@ pub fn document() -> Value {
             "required": ["error"],
         }),
     );
-    let kinds = json!({ "type": "string", "enum": crate::admin::KINDS });
+    let kinds = json!({ "type": "string", "enum": crate::admin::ResourceKind::ALL });
     let mut paths = Map::new();
     let mut path = |p: &str, item: Value| {
         paths.insert(p.to_string(), item);
@@ -144,10 +144,10 @@ pub fn document() -> Value {
     );
     // `GET /v1/secrets` is the secrets' state; the secret resources are in `/v1/config` and
     // `/v1/secrets/{name}`.
-    let listed: Vec<&str> = crate::admin::KINDS
+    let listed: Vec<ResourceKind> = ResourceKind::ALL
         .iter()
         .copied()
-        .filter(|k| *k != "secrets")
+        .filter(|k| *k != ResourceKind::Secrets)
         .collect();
     let listed_kinds = json!({ "type": "string", "enum": listed });
     path(
@@ -248,6 +248,7 @@ pub fn document() -> Value {
                     "404": error("No such client or slot."),
                     "409": error("The client has expired, another value is registered, or the value is used."),
                     "422": error("The value does not fit the slot, or `field` is not empty."),
+                    "503": error("The store is not available."),
                 },
             },
         }),

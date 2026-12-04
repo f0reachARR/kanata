@@ -14,7 +14,7 @@ use kanata_policy::{Config, Effective, Snapshot};
 use kanata_secrets::HttpAnswer;
 
 use crate::body::{self, ReadBody};
-use crate::log::RequestRecord;
+use crate::log::{Decision, RequestPhase, RequestRecord};
 use crate::proxy::ConnCtx;
 use crate::rewrite;
 use crate::state::{App, now_unix};
@@ -46,15 +46,35 @@ struct Planned {
     path_and_query: String,
     headers: Vec<(String, Vec<u8>)>,
     parts: http::request::Parts,
-    /// The body as read for inspection, or the body to pass on as it comes.
-    read: Option<ReadBody>,
-    passthrough: Option<Incoming>,
+    body: RequestBody,
     placeholders: Arc<Vec<Placeholder>>,
     plan: Plan,
     allow_private: bool,
     /// A WebSocket upgrade, which may take the connection over.
-    upgrade: bool,
     downstream_upgrade: Option<OnUpgrade>,
+}
+
+impl Planned {
+    /// Whether the request is a WebSocket upgrade.
+    fn upgrade(&self) -> bool {
+        self.downstream_upgrade.is_some()
+    }
+}
+
+/// The request body: read for inspection, or passed on as it comes.
+enum RequestBody {
+    Read(ReadBody),
+    Unread(Incoming),
+}
+
+impl RequestBody {
+    /// The whole body, when it was read completely.
+    fn complete(&self) -> Option<&bytes::Bytes> {
+        match self {
+            Self::Read(ReadBody::Complete(b, _)) => Some(b),
+            Self::Read(ReadBody::Empty | ReadBody::TooLarge(..)) | Self::Unread(_) => None,
+        }
+    }
 }
 
 /// The request to send, with the real values written.
@@ -130,11 +150,11 @@ pub async fn handle(ctx: Arc<ConnCtx>, req: Request<Incoming>) -> Response<Body>
     record.rule = verdict.rule.map(|r| r.id.clone());
     record.ruleset = verdict.rule.map(|r| r.ruleset.clone());
     if let Some(m) = &verdict.monitored {
-        record.decision = "monitored".into();
-        record.reason = Some(m.reason.as_str().into());
+        record.decision = Decision::Monitored;
+        record.reason = Some(m.reason);
         record.rule = m.rule.clone();
     } else {
-        record.decision = "allowed".into();
+        record.decision = Decision::Allowed;
     }
 
     // Only WebSocket may take a connection over. Other upgrades (h2c, ...) would carry the
@@ -142,7 +162,7 @@ pub async fn handle(ctx: Arc<ConnCtx>, req: Request<Incoming>) -> Response<Body>
     let upgrade = req.method() == http::Method::GET && is_websocket(req.headers());
     let downstream_upgrade = upgrade.then(|| hyper::upgrade::on(&mut req));
     let (parts, incoming) = req.into_parts();
-    let (read, passthrough) = match read_body(&app, &effective, incoming).await {
+    let body = match read_body(&app, &effective, incoming).await {
         Ok(r) => r,
         Err(error) => {
             record.error = Some(format!("read the request body: {error}"));
@@ -159,11 +179,11 @@ pub async fn handle(ctx: Arc<ConnCtx>, req: Request<Incoming>) -> Response<Body>
             );
         }
     };
-    let view = match &read {
-        Some(ReadBody::Empty) => BodyView::Empty,
-        Some(ReadBody::Complete(b, _)) => BodyView::Complete(b),
-        Some(ReadBody::TooLarge(..)) => BodyView::TooLarge,
-        None => BodyView::Skipped,
+    let view = match &body {
+        RequestBody::Read(ReadBody::Empty) => BodyView::Empty,
+        RequestBody::Read(ReadBody::Complete(b, _)) => BodyView::Complete(b),
+        RequestBody::Read(ReadBody::TooLarge(..)) => BodyView::TooLarge,
+        RequestBody::Unread(_) => BodyView::Skipped,
     };
     record.body_scanned = matches!(view, BodyView::Complete(_) | BodyView::Empty);
     let placeholders = if effective.slots.is_empty() {
@@ -197,12 +217,10 @@ pub async fn handle(ctx: Arc<ConnCtx>, req: Request<Incoming>) -> Response<Body>
         path_and_query,
         headers,
         parts,
-        read,
-        passthrough,
+        body,
         placeholders,
         plan,
         allow_private,
-        upgrade,
         downstream_upgrade,
     };
     forward(&ctx, planned, record, started).await
@@ -263,7 +281,17 @@ async fn answer_early(
         return Err(crate::internal::handle(ctx, req, record, started).await);
     }
     if let Some(blocked) = &ctx.blocked {
-        return Err(refuse(ctx, record, blocked.clone(), None, started));
+        let transient = blocked.reason == BlockReason::StoreUnavailable;
+        let mut response = refuse(ctx, record, blocked.clone(), None, started);
+        // The store failed while admitting the connection (looking up a fake address, say): a
+        // new connection may succeed, so this one is not kept for later requests.
+        if transient && req.version() < http::Version::HTTP_2 {
+            response.headers_mut().insert(
+                http::header::CONNECTION,
+                http::HeaderValue::from_static("close"),
+            );
+        }
+        return Err(response);
     }
     Ok((req, record))
 }
@@ -277,7 +305,7 @@ fn request_record(
     path_and_query: &str,
 ) -> RequestRecord {
     RequestRecord {
-        phase: "blocked",
+        phase: RequestPhase::Blocked,
         client: ctx.client.clone(),
         source: ctx.source.to_string(),
         generation,
@@ -289,7 +317,7 @@ fn request_record(
         path: path_and_query.split('?').next().unwrap_or("/").to_string(),
         query_keys: query_keys(path_and_query),
         http_version: format!("{:?}", req.version()),
-        decision: "blocked".into(),
+        decision: Decision::Blocked,
         request_bytes: req
             .headers()
             .get(http::header::CONTENT_LENGTH)
@@ -314,7 +342,7 @@ async fn forward(
         let rw = p.effective.rewrite(planned);
         let secret = &p.snapshot.config.secrets[&planned.secret];
         record.rule = Some(rw.id.clone());
-        record.decision = "rewritten".into();
+        record.decision = Decision::Rewritten;
         let owned = rewrite::Owned {
             source: secret.source.clone(),
             reference: secret.reference.clone(),
@@ -330,10 +358,7 @@ async fn forward(
             method: p.method.clone(),
             path_and_query: p.path_and_query.clone(),
             headers: p.headers.clone(),
-            body: match &p.read {
-                Some(ReadBody::Complete(b, _)) => b.to_vec(),
-                _ => Vec::new(),
-            },
+            body: p.body.complete().map(|b| b.to_vec()).unwrap_or_default(),
         };
         match rewrite_owned(ctx, record, rw.kind, owned, head_only, started).await {
             Ok((r, s)) => {
@@ -365,9 +390,9 @@ async fn read_body(
     app: &App,
     effective: &Effective,
     incoming: Incoming,
-) -> Result<(Option<ReadBody>, Option<Incoming>), body::ReadError> {
+) -> Result<RequestBody, body::ReadError> {
     if !effective.needs_body() {
-        return Ok((None, Some(incoming)));
+        return Ok(RequestBody::Unread(incoming));
     }
     let read = body::read_limited(
         incoming,
@@ -376,5 +401,5 @@ async fn read_body(
         app.settings.limits.idle_timeout.0,
     )
     .await?;
-    Ok((Some(read), None))
+    Ok(RequestBody::Read(read))
 }

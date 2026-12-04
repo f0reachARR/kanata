@@ -20,7 +20,7 @@ fn ok(text: &str) -> (Snapshot, Report) {
 }
 
 fn codes(issues: &[Issue]) -> Vec<&'static str> {
-    issues.iter().map(|i| i.code).collect()
+    issues.iter().map(|i| i.code.as_str()).collect()
 }
 
 const BASE: &str = r#"
@@ -191,6 +191,12 @@ profile = "p"
         (
             "refresh_token = \"rt-{id}\"",
             "value = \"rt-{id}\"",
+            "invalid-slot",
+        ),
+        // The empty name stands for a slot without fields.
+        (
+            "refresh_token = \"rt-{id}\"",
+            "\"\" = \"rt-{id}\"",
             "invalid-slot",
         ),
         ("rt-{id}", "rt", "invalid-placeholder"),
@@ -460,7 +466,7 @@ secrets = { "key.k" = "k" }
     let widens = report
         .warnings
         .iter()
-        .find(|w| w.code == "derived-rule-widens")
+        .find(|w| w.code == IssueCode::DerivedRuleWidens)
         .unwrap();
     assert_eq!(widens.related_rule.as_deref(), Some("narrow/rules/0"));
 }

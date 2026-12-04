@@ -9,7 +9,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt as _, Empty, Full};
 use hyper::body::{Body as _, Frame, Incoming, SizeHint};
 
-use crate::log::{Logger, RequestRecord};
+use crate::log::{Logger, RequestPhase, RequestRecord};
 use crate::upstream::{Body, BoxError};
 
 pub fn full(bytes: impl Into<Bytes>) -> Body {
@@ -243,7 +243,7 @@ impl Logged {
 
     fn finish(&mut self, error: Option<String>) {
         if let Some(mut record) = self.record.take() {
-            record.phase = "finished";
+            record.phase = RequestPhase::Finished;
             record.response_bytes = Some(self.bytes);
             record.duration_ms = Some(self.started.elapsed().as_millis() as u64);
             if error.is_some() {

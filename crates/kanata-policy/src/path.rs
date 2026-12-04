@@ -124,18 +124,29 @@ pub fn pattern_sets_may_intersect(a: &[Vec<String>], b: &[Vec<String>]) -> bool 
             .any(|x| b.iter().any(|y| patterns_may_intersect(x, y)))
 }
 
-/// Whether `path` matches the segment pattern.
+/// Whether `path` matches the segment pattern. Linear in the pattern times the path, however
+/// many `**` the pattern has (trying every split per `**` is exponential in their number).
 pub fn glob(pattern: &[String], path: &[String]) -> bool {
-    match pattern.split_first() {
-        None => path.is_empty(),
-        Some((first, rest)) if first == "**" => {
-            (0..=path.len()).any(|skip| glob(rest, &path[skip..]))
+    // `reach[i]`: the pattern so far matches the first `i` segments of the path.
+    let mut reach = vec![false; path.len() + 1];
+    reach[0] = true;
+    for p in pattern {
+        if p == "**" {
+            // Any number of segments: every position from the first reached one.
+            if let Some(first) = reach.iter().position(|r| *r) {
+                reach[first..].fill(true);
+            }
+        } else {
+            for i in (0..path.len()).rev() {
+                reach[i + 1] = reach[i] && segment_matches(p, &path[i]);
+            }
+            reach[0] = false;
         }
-        Some((first, rest)) => match path.split_first() {
-            Some((segment, path_rest)) => segment_matches(first, segment) && glob(rest, path_rest),
-            None => false,
-        },
+        if !reach.contains(&true) {
+            return false;
+        }
     }
+    reach[path.len()]
 }
 
 /// Matches one segment (or a query value) against a pattern where `*` is any string.
@@ -218,13 +229,14 @@ pub fn form_pairs(text: &str) -> Option<Vec<(String, String)>> {
 
 /// The keys of the query (for logs; values are never logged).
 pub fn query_keys(path_and_query: &str) -> Vec<String> {
-    let mut keys: Vec<String> = query_pairs(path_and_query)
+    // Each key once, in the order of first appearance.
+    let mut seen = std::collections::HashSet::new();
+    query_pairs(path_and_query)
         .unwrap_or_default()
         .into_iter()
         .map(|(k, _)| k)
-        .collect();
-    keys.dedup();
-    keys
+        .filter(|k| seen.insert(k.clone()))
+        .collect()
 }
 
 /// Whether the query satisfies every condition (key → value glob). A key that appears several
@@ -293,6 +305,12 @@ mod tests {
     }
 
     #[test]
+    fn lists_each_query_key_once() {
+        assert_eq!(query_keys("/p?a=1&b=2&a=3&c&b"), ["a", "b", "c"]);
+        assert!(query_keys("/p").is_empty());
+    }
+
+    #[test]
     fn normalizes_paths() {
         assert_eq!(path("/repos//a/b/c?x=1"), ["repos", "a", "b", "c"]);
         assert_eq!(path("/Repos/Forte%46ibre"), ["repos", "fortefibre"]);
@@ -352,6 +370,62 @@ mod tests {
         assert!(!matches("/ab*ba", "/aba"));
         assert!(matches("/", "/"));
         assert!(matches("/**", "/anything/at/all"));
+    }
+
+    /// The same answers as trying every split, on every small pattern and path.
+    #[test]
+    fn glob_agrees_with_backtracking() {
+        fn backtrack(pattern: &[String], path: &[String]) -> bool {
+            match pattern.split_first() {
+                None => path.is_empty(),
+                Some((first, rest)) if first == "**" => {
+                    (0..=path.len()).any(|skip| backtrack(rest, &path[skip..]))
+                }
+                Some((first, rest)) => path.split_first().is_some_and(|(segment, path_rest)| {
+                    segment_matches(first, segment) && backtrack(rest, path_rest)
+                }),
+            }
+        }
+        // Every sequence of up to `len` items from `alphabet`.
+        fn all(alphabet: &[&str], len: usize) -> Vec<Vec<String>> {
+            let mut out = vec![vec![]];
+            let mut last = vec![vec![]];
+            for _ in 0..len {
+                last = last
+                    .iter()
+                    .flat_map(|s: &Vec<String>| {
+                        alphabet.iter().map(move |a| {
+                            let mut s = s.clone();
+                            s.push(a.to_string());
+                            s
+                        })
+                    })
+                    .collect();
+                out.extend(last.iter().cloned());
+            }
+            out
+        }
+        for pattern in all(&["**", "*", "a", "b*"], 4) {
+            for path in all(&["a", "b", "bc"], 4) {
+                assert_eq!(
+                    glob(&pattern, &path),
+                    backtrack(&pattern, &path),
+                    "{pattern:?} {path:?}"
+                );
+            }
+        }
+    }
+
+    /// Many `**` against a long path that does not match.
+    #[test]
+    fn glob_is_not_exponential_in_double_stars() {
+        let pattern = pattern(&"/**/a".repeat(16));
+        let path: Vec<String> = std::iter::repeat_n("a".to_string(), 800)
+            .chain(["b".to_string()])
+            .collect();
+        let started = std::time::Instant::now();
+        assert!(!glob(&pattern, &path));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 
     #[test]

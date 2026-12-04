@@ -35,59 +35,35 @@ use read::{
     is_json_type, json_top_level_raw,
 };
 
-/// Why a request or connection was stopped. The code is shown in logs and in responses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum BlockReason {
-    NotAllowed,
-    PathDenied,
-    BadPath,
-    NoSni,
-    SniHostMismatch,
-    PlaceholderToUnboundHost,
-    Unsignable,
-    ClientUnknown,
-    ClientExpired,
-    PrivateAddress,
-    DnsHostMismatch,
-    DirectIp,
-    UnscannableBody,
-    SecretUnavailable,
-    RateLimited,
-    StoreUnavailable,
-    /// A request owned by a rewrite rule that cannot be rewritten.
-    RewriteRequired,
-    /// The broker or the upstream failed during a rewrite.
-    RewriteFailed,
-    /// Too many exchanges of the same client and secret waiting.
-    RewriteBusy,
+crate::labels! {
+    /// Why a request or connection was stopped. The code is shown in logs and in responses.
+    pub enum BlockReason {
+        NotAllowed = "not-allowed",
+        PathDenied = "path-denied",
+        BadPath = "bad-path",
+        NoSni = "no-sni",
+        SniHostMismatch = "sni-host-mismatch",
+        PlaceholderToUnboundHost = "placeholder-to-unbound-host",
+        Unsignable = "unsignable",
+        ClientUnknown = "client-unknown",
+        ClientExpired = "client-expired",
+        PrivateAddress = "private-address",
+        DnsHostMismatch = "dns-host-mismatch",
+        DirectIp = "direct-ip",
+        UnscannableBody = "unscannable-body",
+        SecretUnavailable = "secret-unavailable",
+        RateLimited = "rate-limited",
+        StoreUnavailable = "store-unavailable",
+        /// A request owned by a rewrite rule that cannot be rewritten.
+        RewriteRequired = "rewrite-required",
+        /// The broker or the upstream failed during a rewrite.
+        RewriteFailed = "rewrite-failed",
+        /// Too many exchanges of the same client and secret waiting.
+        RewriteBusy = "rewrite-busy",
+    }
 }
 
 impl BlockReason {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::NotAllowed => "not-allowed",
-            Self::PathDenied => "path-denied",
-            Self::BadPath => "bad-path",
-            Self::NoSni => "no-sni",
-            Self::SniHostMismatch => "sni-host-mismatch",
-            Self::PlaceholderToUnboundHost => "placeholder-to-unbound-host",
-            Self::Unsignable => "unsignable",
-            Self::ClientUnknown => "client-unknown",
-            Self::ClientExpired => "client-expired",
-            Self::PrivateAddress => "private-address",
-            Self::DnsHostMismatch => "dns-host-mismatch",
-            Self::DirectIp => "direct-ip",
-            Self::UnscannableBody => "unscannable-body",
-            Self::SecretUnavailable => "secret-unavailable",
-            Self::RateLimited => "rate-limited",
-            Self::StoreUnavailable => "store-unavailable",
-            Self::RewriteRequired => "rewrite-required",
-            Self::RewriteFailed => "rewrite-failed",
-            Self::RewriteBusy => "rewrite-busy",
-        }
-    }
-
     /// The HTTP status of the response.
     pub fn status(self) -> u16 {
         match self {
@@ -96,14 +72,21 @@ impl BlockReason {
             | Self::StoreUnavailable
             | Self::RewriteBusy => 503,
             Self::RewriteFailed => 502,
-            _ => 403,
+            Self::NotAllowed
+            | Self::PathDenied
+            | Self::BadPath
+            | Self::NoSni
+            | Self::SniHostMismatch
+            | Self::PlaceholderToUnboundHost
+            | Self::Unsignable
+            | Self::ClientUnknown
+            | Self::ClientExpired
+            | Self::PrivateAddress
+            | Self::DnsHostMismatch
+            | Self::DirectIp
+            | Self::UnscannableBody
+            | Self::RewriteRequired => 403,
         }
-    }
-}
-
-impl std::fmt::Display for BlockReason {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
     }
 }
 
@@ -254,12 +237,50 @@ pub struct PlanItem {
     pub placeholder: String,
 }
 
-/// Why a key could not be taken out.
+/// Which rewrite rule owns a request.
+#[derive(Debug, Clone, Copy)]
+pub enum Owner<'a> {
+    None,
+    Rule(&'a CompiledRewrite),
+    /// Owned only through an unusual spelling of the path: refused.
+    Misspelled(&'a CompiledRewrite),
+}
+
+impl<'a> Owner<'a> {
+    /// The rule that owns, or would own, the request.
+    pub fn rule(self) -> Option<&'a CompiledRewrite> {
+        match self {
+            Self::None => None,
+            Self::Rule(rw) | Self::Misspelled(rw) => Some(rw),
+        }
+    }
+}
+
+crate::labels! {
+    /// Why a key could not be taken out.
+    pub enum KeyFailure {
+        /// No source had a value (or the value was too long or not text).
+        Missing = "missing",
+        /// The key appears more than once.
+        DuplicateKey = "duplicate-key",
+        NoBody = "no-body",
+        /// The body is larger than the scan limit.
+        TooLarge = "too-large",
+        /// The body has a content encoding.
+        Encoded = "encoded",
+        /// The body is not of a JSON type.
+        NotJson = "not-json",
+        /// The body is not a JSON object.
+        InvalidJson = "invalid-json",
+    }
+}
+
+/// A key that could not be taken out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct KeyNote {
     pub inject: String,
     pub key: String,
-    pub reason: &'static str,
+    pub reason: KeyFailure,
 }
 
 /// Which placeholders to replace and with which secrets.
@@ -354,13 +375,10 @@ impl Effective {
         let method = head.method.to_ascii_uppercase();
         // A path owned only through an unusual spelling is refused below, once the traffic
         // rules have had their say.
-        let (owner, misspelled) = match self.owner(&host, &readings, head.path_and_query) {
-            Ok(owner) => (owner, false),
-            Err(rw) => (Some(rw), true),
-        };
+        let owner = self.owner(&host, &readings, head.path_and_query);
         // TRACE would echo the injected (or rewritten) values back.
         if method == "TRACE"
-            && let Some(rw) = owner
+            && let Some(rw) = owner.rule()
         {
             return Err(Blocked::by(BlockReason::RewriteRequired, &rw.id));
         }
@@ -403,7 +421,7 @@ impl Effective {
                 }),
             };
         }
-        if let Some(rw) = owner {
+        if let Some(rw) = owner.rule() {
             let refuse = || Err(Blocked::by(BlockReason::RewriteRequired, &rw.id));
             // Monitor mode would neither rewrite nor inject consistently.
             if self.mode == ProfileMode::Monitor {
@@ -411,7 +429,7 @@ impl Effective {
             }
             // Traffic rules decide next: what they block stays blocked.
             let rule = decided?;
-            if misspelled || rw.assignment.is_empty() {
+            if matches!(owner, Owner::Misspelled(_)) || rw.assignment.is_empty() {
                 return refuse();
             }
             if !head.tls || head.port != 443 {
@@ -456,34 +474,30 @@ impl Effective {
 
     /// The rewrite rule that owns a request: the first in order whose hosts and paths match,
     /// in any reading of the path. A path owned only through an unusual spelling is refused
-    /// (`Err` with a rule that would own it):
+    /// ([`Owner::Misspelled`] with a rule that would own it):
     /// - readings of a path with `%2F` owned by different rules, or owned by an exchange rule in
     ///   one reading only (a sign rule owning one reading signs the request; the broker refuses
     ///   paths it does not know);
     /// - a path that another rule, or only a rule, owns when read loosely
     ///   ([`path::loose_reading`]: `%20`, `%3F`, a trailing dot, ...).
-    pub fn owner(
-        &self,
-        host: &str,
-        readings: &[Vec<String>],
-        path_and_query: &str,
-    ) -> Result<Option<&CompiledRewrite>, &CompiledRewrite> {
+    pub fn owner(&self, host: &str, readings: &[Vec<String>], path_and_query: &str) -> Owner<'_> {
         let find = |reading: &[String]| self.rewrites.iter().find(|rw| rw.owns(host, reading));
         let owners: Vec<Option<&CompiledRewrite>> = readings.iter().map(|r| find(r)).collect();
         let first = owners.iter().flatten().next().copied();
         if let Some(rw) = first {
             for other in &owners {
                 match other {
-                    Some(o) if !std::ptr::eq(*o, rw) => return Err(rw),
-                    None if rw.kind == RewriteKind::Exchange => return Err(rw),
+                    Some(o) if !std::ptr::eq(*o, rw) => return Owner::Misspelled(rw),
+                    None if rw.kind == RewriteKind::Exchange => return Owner::Misspelled(rw),
                     _ => {}
                 }
             }
         }
         match (first, find(&path::loose_reading(path_and_query))) {
-            (Some(rw), Some(loose)) if !std::ptr::eq(rw, loose) => Err(loose),
-            (None, Some(loose)) => Err(loose),
-            (first, _) => Ok(first),
+            (Some(rw), Some(loose)) if !std::ptr::eq(rw, loose) => Owner::Misspelled(loose),
+            (None, Some(loose)) => Owner::Misspelled(loose),
+            (Some(rw), _) => Owner::Rule(rw),
+            (None, None) => Owner::None,
         }
     }
 

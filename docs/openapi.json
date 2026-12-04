@@ -608,6 +608,16 @@
               }
             },
             "description": "The value does not fit the slot, or `field` is not empty."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The store is not available."
           }
         }
       }
@@ -1726,7 +1736,7 @@
         "type": "object",
         "properties": {
           "code": {
-            "type": "string"
+            "$ref": "#/components/schemas/IssueCode"
           },
           "message": {
             "type": "string"
@@ -1777,6 +1787,53 @@
           "profiles"
         ],
         "description": "One error or warning. Codes are stable so that callers can decide per code whether to show a\nwarning, ask for confirmation, or refuse the change themselves."
+      },
+      "IssueCode": {
+        "type": "string",
+        "enum": [
+          "assignment-shadowed",
+          "connection-rule-overlap",
+          "connection-rule-with-http-conditions",
+          "derived-rule-shadowed",
+          "derived-rule-widens",
+          "duplicate-name",
+          "duplicate-ruleset",
+          "duplicate-source",
+          "forbidden-header",
+          "inconsistent-keys",
+          "invalid-endpoint",
+          "invalid-field",
+          "invalid-host",
+          "invalid-key",
+          "invalid-method",
+          "invalid-name",
+          "invalid-path",
+          "invalid-placeholder",
+          "invalid-port",
+          "invalid-slot",
+          "invalid-slot-key",
+          "invalid-status",
+          "missing-field",
+          "nested-client-delete",
+          "no-hosts",
+          "ref-not-allowed",
+          "rewrite-assignment",
+          "rewrite-in-monitor",
+          "rewrite-kind-overlap",
+          "rewrite-shadowed",
+          "rewrite-shared-target",
+          "rule-shadowed",
+          "secret-unreadable",
+          "slot-fields-source",
+          "source-unavailable",
+          "tunnel-needs-fake-ip",
+          "tunnel-needs-interception",
+          "unassigned-slot",
+          "unknown-key",
+          "unknown-reference",
+          "unused-ruleset",
+          "wildcard-inject"
+        ]
       },
       "CommitResult": {
         "type": "object",

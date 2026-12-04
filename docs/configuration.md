@@ -40,11 +40,11 @@ metrics = "127.0.0.1:9090"         # /healthz, /readyz, /metrics
 [dns]
 mode = "fake-ip"            # "fake-ip", "resolve" or "off" (default)
 listen = ["10.250.0.1:53"]
-range = "198.18.0.0/15"     # fake-ip addresses for IPv4
-# range6 = "fd00:198::/64"  # AAAA is answered only with an IPv6 range
+range = "198.18.0.0/15"     # fake-ip addresses for IPv4 (/30 or larger)
+# range6 = "fd00:198::/64"  # AAAA is answered only with an IPv6 range (/126 or larger)
 ttl = 60
 max_per_client = 4096       # addresses per client and family; the least recently used is reused (0: no limit)
-rate_per_client = 100.0     # queries per second
+rate_per_client = 100.0     # queries per second, over all DNS listeners
 # upstream = "1.1.1.1:53"   # resolve
 # answer = "10.250.0.1"     # resolve: the address for names the client cannot reach
 
@@ -89,6 +89,11 @@ to = "unix:/run/chloe/ask.sock"
 `SIGHUP` reopens the log files and, in `static` mode, reloads the configuration file (which is
 also reloaded when it changes). A file that does not validate is reported and the running
 configuration is kept; at startup it stops the proxy.
+
+`SIGTERM` and `SIGINT` stop the proxy, waiting up to 10 seconds for token exchanges in progress.
+If one of the proxy's own long-running parts stops (a listener fails, or watching the store or
+the configuration file panics), the proxy shuts down the same way and exits with an error, so that
+a supervisor restarts it rather than it serving stale state.
 
 ## Resources
 

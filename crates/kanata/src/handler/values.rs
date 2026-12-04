@@ -6,10 +6,10 @@ use std::time::Instant;
 use http::Response;
 use kanata_policy::eval::{self, BlockReason, Blocked, Parts, Placeholder, Plan, PlanItem};
 use kanata_policy::{Config, Effective};
-use kanata_secrets::{HttpAnswer, Outcome, ResolveRequest, Value};
+use kanata_secrets::{FetchError, HttpAnswer, Outcome, ResolveRequest, Value};
 
-use crate::body::ReadBody;
-use crate::log::{Audit, Injected, RequestRecord};
+use crate::log::{Audit, Injected, RequestRecord, Skipped};
+use crate::metrics::SecretFetch;
 use crate::proxy::ConnCtx;
 use crate::upstream::Body;
 
@@ -88,9 +88,9 @@ pub(super) async fn fetch_values(
                 app.metrics.secret(
                     source,
                     if fetched.from_cache {
-                        "cached"
+                        SecretFetch::Cached
                     } else {
-                        "fetched"
+                        SecretFetch::Fetched
                     },
                     started.elapsed(),
                 );
@@ -104,12 +104,12 @@ pub(super) async fn fetch_values(
                 match fetched.outcome {
                     Outcome::Value(v) => values.push(Some(v)),
                     Outcome::NoValue(reason) => {
-                        injected.skipped = Some("no-value".into());
+                        injected.skipped = Some(Skipped::NoValue);
                         injected.reason = (!reason.is_empty()).then_some(reason);
                         values.push(None);
                     }
                     Outcome::Respond(response) => {
-                        injected.skipped = Some("answered".into());
+                        injected.skipped = Some(Skipped::Answered);
                         // The first in rule order is the answer.
                         answer.get_or_insert(response);
                         values.push(None);
@@ -117,7 +117,8 @@ pub(super) async fn fetch_values(
                 }
             }
             Err(error) => {
-                app.metrics.secret(source, "failed", started.elapsed());
+                app.metrics
+                    .secret(source, SecretFetch::Failed, started.elapsed());
                 app.logger.audit(Audit::Secret {
                     client: client.to_string(),
                     secret: item.secret.clone(),
@@ -126,8 +127,13 @@ pub(super) async fn fetch_values(
                     error: Some(error.to_string()),
                 });
                 let reason = match error {
-                    kanata_secrets::FetchError::RateLimited => BlockReason::RateLimited,
-                    _ => BlockReason::SecretUnavailable,
+                    FetchError::RateLimited => BlockReason::RateLimited,
+                    FetchError::NotFound
+                    | FetchError::Denied
+                    | FetchError::Timeout
+                    | FetchError::Busy
+                    | FetchError::UnknownSource(_)
+                    | FetchError::Failed(_) => BlockReason::SecretUnavailable,
                 };
                 failure.get_or_insert((reason, format!("{}: {error}", item.secret)));
                 values.push(None);
@@ -208,10 +214,11 @@ pub(super) async fn write_values(
     };
     let mut headers = std::mem::take(&mut p.headers);
     let mut path_and_query = std::mem::take(&mut p.path_and_query);
-    let mut body_bytes: Option<Vec<u8>> = match (&p.read, p.plan.touches_body()) {
-        (Some(ReadBody::Complete(b, _)), true) => Some(b.to_vec()),
-        _ => None,
-    };
+    let mut body_bytes: Option<Vec<u8>> = p
+        .body
+        .complete()
+        .filter(|_| p.plan.touches_body())
+        .map(|b| b.to_vec());
     let signing = signed.is_some();
     if let Some((pq, h, b)) = signed {
         path_and_query = pq;

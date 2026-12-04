@@ -20,7 +20,7 @@ pub(super) fn check_rewrites(
     if effective.mode == ProfileMode::Monitor && !rewrites.is_empty() {
         report.warn(scope(
             Issue::new(
-                "rewrite-in-monitor",
+                IssueCode::RewriteInMonitor,
                 "requests owned by rewrite rules are refused in monitor mode",
             )
             .resource(format!("profiles.{}", effective.profile)),
@@ -46,7 +46,7 @@ fn check_slot_field_sources(
         });
         if not_grpc {
             report.error(scope(Issue::new(
-                "slot-fields-source",
+                IssueCode::SlotFieldsSource,
                 format!(
                     "slot {} has fields: assign it secrets from grpc sources only",
                     slot.key
@@ -73,7 +73,7 @@ fn check_assignment(
         if !single || !grpc {
             report.error(scope(
                 Issue::new(
-                    "rewrite-assignment",
+                    IssueCode::RewriteAssignment,
                     format!(
                         "slot {} has rewrite rules: assign it one secret, without `when`, from a grpc source",
                         rw.slot
@@ -96,7 +96,7 @@ fn check_connection_rules(
         if rule.action.is_connection_level() && lists_overlap(&rule.hosts, &rw.hosts) {
             report.error(scope(
                 Issue::new(
-                    "connection-rule-overlap",
+                    IssueCode::ConnectionRuleOverlap,
                     format!(
                         "{} rule {} overlaps rewrite rule {}",
                         rule.action.as_str(),
@@ -126,7 +126,7 @@ fn check_earlier_rewrites(
             // A sign rule would let an exchange's response through unrewritten.
             report.error(scope(
                 Issue::new(
-                    "rewrite-kind-overlap",
+                    IssueCode::RewriteKindOverlap,
                     format!(
                         "{} rule {} and {} rule {} may own the same requests",
                         earlier.kind.as_str(),
@@ -141,7 +141,7 @@ fn check_earlier_rewrites(
         } else if rw.covered_by(earlier) {
             report.warn(scope(
                 Issue::new(
-                    "rewrite-shadowed",
+                    IssueCode::RewriteShadowed,
                     format!(
                         "rewrite rule {} never owns a request because of {}",
                         rw.id, earlier.id
@@ -187,7 +187,7 @@ fn check_shared_targets(
             {
                 report.error(scope(
                     Issue::new(
-                        "rewrite-shared-target",
+                        IssueCode::RewriteSharedTarget,
                         format!(
                             "slot {} uses the same secret source and ref as slot {}, which has rewrite rules",
                             slot.key, owner

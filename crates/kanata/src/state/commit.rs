@@ -26,23 +26,38 @@ pub enum CommitError {
 /// The configuration changes are made against, and the generation it has.
 pub struct Base {
     pub generation: u64,
-    /// `None` when the stored configuration cannot even be read as a configuration.
-    pub config: Option<Arc<Config>>,
-    /// The compiled form, when it is the one in use.
-    pub snapshot: Option<Arc<Snapshot>>,
-    /// The stored text, when it cannot be read as a configuration.
-    pub unreadable: Option<String>,
+    pub config: BaseConfig,
+}
+
+/// Which configuration a [`Base`] has.
+pub enum BaseConfig {
+    /// The one in use, with its compiled form.
+    InUse(Arc<Snapshot>),
+    /// The store's, which is not in use.
+    Stored(Arc<Config>),
+    /// The store's text, which cannot even be read as a configuration.
+    Unreadable(String),
 }
 
 impl Base {
+    /// The configuration, unless it cannot be read.
+    pub fn config(&self) -> Option<&Arc<Config>> {
+        match &self.config {
+            BaseConfig::InUse(snapshot) => Some(&snapshot.config),
+            BaseConfig::Stored(config) => Some(config),
+            BaseConfig::Unreadable(_) => None,
+        }
+    }
+
     /// Clients whose configuration differs in `new`.
     pub fn affected(&self, new: &Snapshot) -> Vec<String> {
-        match (&self.snapshot, &self.config) {
-            (Some(s), _) => affected_clients(s, new),
+        match &self.config {
+            BaseConfig::InUse(s) => affected_clients(s, new),
             // The stored configuration is not in use: every client of either may change.
-            (None, config) => {
-                let mut all: Vec<String> = config
-                    .iter()
+            BaseConfig::Stored(_) | BaseConfig::Unreadable(_) => {
+                let mut all: Vec<String> = self
+                    .config()
+                    .into_iter()
                     .flat_map(|c| c.clients.iter())
                     .chain(&new.config.clients)
                     .map(|c| c.name.clone())
@@ -86,7 +101,7 @@ impl App {
             });
         }
         let empty = Config::default();
-        let old = current.config.as_deref().unwrap_or(&empty);
+        let old = current.config().map_or(&empty, |c| &**c);
         let (snapshot, mut report) = compile(&config, &self.policy_settings);
         diff_warnings(old, &config, &mut report);
         let Some(snapshot) = snapshot else {
@@ -107,9 +122,9 @@ impl App {
         }
         // Without If-Match, the change is made against the configuration it was computed from.
         let base = expected.unwrap_or(current.generation);
-        let purge_clients = match &current.unreadable {
-            None => purged_clients(old, &config),
-            Some(text) => self
+        let purge_clients = match &current.config {
+            BaseConfig::InUse(_) | BaseConfig::Stored(_) => purged_clients(old, &config),
+            BaseConfig::Unreadable(text) => self
                 .purged_from_unreadable(text, &config)
                 .await
                 .map_err(CommitError::Store)?,
@@ -169,26 +184,23 @@ impl App {
         if self.config_ok() {
             return Ok(Base {
                 generation: snapshot.generation,
-                config: Some(snapshot.config.clone()),
-                snapshot: Some(snapshot),
-                unreadable: None,
+                config: BaseConfig::InUse(snapshot),
             });
         }
         match self.store.current().await {
             Ok(Some(c)) => {
-                let config = Config::from_json(c.config.as_bytes()).ok().map(Arc::new);
+                let config = match Config::from_json(c.config.as_bytes()) {
+                    Ok(config) => BaseConfig::Stored(Arc::new(config)),
+                    Err(_) => BaseConfig::Unreadable(c.config),
+                };
                 Ok(Base {
                     generation: c.generation,
-                    unreadable: config.is_none().then_some(c.config),
                     config,
-                    snapshot: None,
                 })
             }
             Ok(None) => Ok(Base {
                 generation: 0,
-                config: Some(Arc::new(Config::default())),
-                snapshot: None,
-                unreadable: None,
+                config: BaseConfig::Stored(Arc::new(Config::default())),
             }),
             Err(e) => Err(e.to_string()),
         }
@@ -197,8 +209,16 @@ impl App {
     /// Waits until this process applied `generation` (or a later one).
     pub async fn wait_applied(&self, generation: u64) {
         let mut rx = self.applied.subscribe();
-        let _ =
+        let waited =
             tokio::time::timeout(Duration::from_secs(10), rx.wait_for(|g| *g >= generation)).await;
+        if !matches!(waited, Ok(Ok(_))) {
+            // Committed all the same: the answer goes out, and the generation applies later.
+            tracing::warn!(
+                generation,
+                applied = *self.applied.borrow(),
+                "the committed configuration is not applied after 10 seconds"
+            );
+        }
     }
 
     /// Tries to read the secret references that are new or changed and adds a warning for those
@@ -234,7 +254,7 @@ impl App {
             };
             report.warn(
                 kanata_policy::Issue::new(
-                    "secret-unreadable",
+                    kanata_policy::IssueCode::SecretUnreadable,
                     format!("secret {name:?} cannot be read now: {error}"),
                 )
                 .resource(format!("secrets.{name}")),
@@ -270,15 +290,18 @@ impl App {
             Ok(errors) => {
                 for (name, error) in errors {
                     report.warn(
-                        kanata_policy::Issue::new("source-unavailable", error)
-                            .resource(format!("secret_sources.{name}")),
+                        kanata_policy::Issue::new(
+                            kanata_policy::IssueCode::SourceUnavailable,
+                            error,
+                        )
+                        .resource(format!("secret_sources.{name}")),
                     );
                 }
                 Some(probe)
             }
             Err(_) => {
                 report.warn(kanata_policy::Issue::new(
-                    "source-unavailable",
+                    kanata_policy::IssueCode::SourceUnavailable,
                     "the secret sources could not be set up in time to check the references",
                 ));
                 None

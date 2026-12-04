@@ -1,23 +1,24 @@
 //! Where the admin API listens, and who is calling.
 
 use super::*;
+use crate::server::Tasks;
 
 /// Who called: the peer of the Unix socket, or the certificate of a mutual TLS caller.
-#[derive(Clone, Debug, Default)]
-pub struct Peer {
-    pub uid: Option<u32>,
-    pub pid: Option<i32>,
-    /// The name in the caller's certificate (common name, or the first DNS name).
-    pub cert: Option<String>,
+#[derive(Clone, Debug)]
+pub enum Peer {
+    /// A caller on the Unix socket, with its credentials when they could be read.
+    Unix { uid: Option<u32>, pid: Option<i32> },
+    /// A mutual TLS caller, by the name in its certificate (common name, or the first DNS
+    /// name).
+    Tls { cert: String },
 }
 
 impl connect_info::Connected<axum::serve::IncomingStream<'_, UnixListener>> for Peer {
     fn connect_info(stream: axum::serve::IncomingStream<'_, UnixListener>) -> Self {
         let cred = stream.io().peer_cred().ok();
-        Self {
+        Self::Unix {
             uid: cred.as_ref().map(|c| c.uid()),
             pid: cred.and_then(|c| c.pid()),
-            cert: None,
         }
     }
 }
@@ -31,9 +32,8 @@ impl connect_info::Connected<axum::serve::IncomingStream<'_, TlsListener>> for P
             .peer_certificates()
             .and_then(|chain| chain.first())
             .and_then(|der| certificate_name(der.as_ref()));
-        Self {
-            cert: Some(cert.unwrap_or_else(|| "unnamed".into())),
-            ..Default::default()
+        Self::Tls {
+            cert: cert.unwrap_or_else(|| "unnamed".into()),
         }
     }
 }
@@ -55,19 +55,23 @@ fn certificate_name(der: &[u8]) -> Option<String> {
 
 impl Peer {
     pub(super) fn actor(&self) -> String {
-        if let Some(cert) = &self.cert {
-            return format!("cert:{cert}");
-        }
-        match (self.uid, self.pid) {
-            (Some(uid), Some(pid)) => format!("unix:uid={uid},pid={pid}"),
-            (Some(uid), None) => format!("unix:uid={uid}"),
-            _ => "unix".into(),
+        match self {
+            Self::Tls { cert } => format!("cert:{cert}"),
+            Self::Unix {
+                uid: Some(uid),
+                pid: Some(pid),
+            } => format!("unix:uid={uid},pid={pid}"),
+            Self::Unix {
+                uid: Some(uid),
+                pid: None,
+            } => format!("unix:uid={uid}"),
+            Self::Unix { uid: None, .. } => "unix".into(),
         }
     }
 }
 
 /// Serves the admin API on a Unix socket readable only by the owner.
-pub async fn serve(app: Arc<App>, path: &Path) -> anyhow::Result<()> {
+pub async fn serve(app: Arc<App>, path: &Path, tasks: &mut Tasks) -> anyhow::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -90,7 +94,7 @@ pub async fn serve(app: Arc<App>, path: &Path) -> anyhow::Result<()> {
     let listener = result?;
     tracing::info!(socket = %path.display(), "serving the admin API");
     let router = routes().with_state(app);
-    tokio::spawn(async move {
+    tasks.spawn("admin API", async move {
         if let Err(error) = axum::serve(
             listener,
             router.into_make_service_with_connect_info::<Peer>(),
@@ -162,16 +166,23 @@ fn admin_tls(settings: &crate::settings::Admin) -> anyhow::Result<rustls::Server
 pub async fn serve_tls(
     app: Arc<App>,
     addr: std::net::SocketAddr,
+    tasks: &mut Tasks,
 ) -> anyhow::Result<std::net::SocketAddr> {
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(admin_tls(&app.settings.admin)?));
     let tcp = tokio::net::TcpListener::bind(addr).await?;
     let local = tcp.local_addr()?;
     let (tx, rx) = tokio::sync::mpsc::channel(64);
     let deadline = app.settings.limits.handshake_timeout.0;
-    tokio::spawn(async move {
+    tasks.spawn("admin TLS accept", async move {
         loop {
-            let Ok((stream, peer)) = tcp.accept().await else {
-                continue;
+            let (stream, peer) = match tcp.accept().await {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    // Out of file descriptors, for one: wait rather than spin.
+                    tracing::warn!("admin accept failed: {error}");
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    continue;
+                }
             };
             let (acceptor, tx) = (acceptor.clone(), tx.clone());
             tokio::spawn(async move {
@@ -188,7 +199,7 @@ pub async fn serve_tls(
     tracing::info!(addr = %local, "serving the admin API over mutual TLS");
     let router = routes().with_state(app);
     let listener = TlsListener { rx, local };
-    tokio::spawn(async move {
+    tasks.spawn("admin API over TLS", async move {
         if let Err(error) = axum::serve(
             listener,
             router.into_make_service_with_connect_info::<Peer>(),

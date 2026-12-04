@@ -12,8 +12,95 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
+use kanata_policy::eval::BlockReason;
 use serde::Serialize;
 use tokio::sync::broadcast;
+
+pub(crate) use kanata_policy::labels;
+
+labels! {
+    /// Why an inject rule injected nothing.
+    #[derive(Default)]
+    pub enum Skipped {
+        /// The source has no value for the client.
+        #[default]
+        NoValue = "no-value",
+        /// A broker answered the request instead.
+        Answered = "answered",
+    }
+}
+
+labels! {
+    /// Where a request is when it is logged.
+    #[derive(Default)]
+    pub enum RequestPhase {
+        /// Refused before reaching the upstream (or answered by the proxy itself).
+        #[default]
+        Blocked = "blocked",
+        /// The response head is on its way to the client; its body is still to come.
+        Started = "started",
+        Finished = "finished",
+    }
+}
+
+labels! {
+    /// What became of a request or connection.
+    #[derive(Default)]
+    pub enum Decision {
+        #[default]
+        Allowed = "allowed",
+        Blocked = "blocked",
+        /// The rules would block it, but the profile only monitors.
+        Monitored = "monitored",
+        /// For the proxy itself (its CA, a forwarded internal name).
+        Internal = "internal",
+        /// Owned by a rewrite rule and handled with the broker.
+        Rewritten = "rewritten",
+        /// A broker answered instead of the upstream.
+        Answered = "answered",
+    }
+}
+
+labels! {
+    /// What a connection record is about.
+    #[derive(Default)]
+    pub enum ConnectionKind {
+        /// TLS relayed without decrypting, chosen by SNI.
+        #[default]
+        Passthrough = "passthrough",
+        /// Bytes relayed as is, chosen by the fake-ip name.
+        Tunnel = "tunnel",
+        /// Refused before reading anything (no HTTP to answer on).
+        Blocked = "blocked",
+    }
+}
+
+labels! {
+    /// What became of a DNS query. The last two are only counted: such queries are not logged.
+    #[derive(Default)]
+    pub enum DnsDecision {
+        Answered = "answered",
+        /// No address to give (another record type, a name the client cannot reach).
+        #[default]
+        Empty = "empty",
+        /// Not from a client.
+        Refused = "refused",
+        /// Asked of the upstream resolver (`resolve` mode).
+        Forwarded = "forwarded",
+        RateLimited = "rate-limited",
+        StoreUnavailable = "store-unavailable",
+    }
+}
+
+labels! {
+    /// Where a relayed connection is when it is logged.
+    #[derive(Default)]
+    pub enum ConnectionPhase {
+        #[default]
+        Open = "open",
+        Close = "close",
+    }
+}
 
 /// One line of the request log.
 #[derive(Debug, Clone, Serialize)]
@@ -47,11 +134,11 @@ impl Event {
         }
     }
 
-    pub fn decision(&self) -> &str {
+    pub fn decision(&self) -> &'static str {
         match self {
-            Self::Request(r) => &r.decision,
-            Self::Connection(r) => &r.decision,
-            Self::Dns(r) => &r.decision,
+            Self::Request(r) => r.decision.as_str(),
+            Self::Connection(r) => r.decision.as_str(),
+            Self::Dns(r) => r.decision.as_str(),
         }
     }
 }
@@ -70,9 +157,9 @@ pub struct Injected {
     pub key_values: std::collections::BTreeMap<String, String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub from_cache: bool,
-    /// Why nothing was injected (`no-value`).
+    /// Why nothing was injected.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub skipped: Option<String>,
+    pub skipped: Option<Skipped>,
     /// The broker's reason for `no-value` (logged only, never sent to the client).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -80,8 +167,7 @@ pub struct Injected {
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct RequestRecord {
-    /// `blocked`, `started` or `finished`.
-    pub phase: &'static str,
+    pub phase: RequestPhase,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client: Option<String>,
     pub source: String,
@@ -98,10 +184,9 @@ pub struct RequestRecord {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub query_keys: Vec<String>,
     pub http_version: String,
-    /// `allowed`, `blocked`, `monitored` or `internal`.
-    pub decision: String,
+    pub decision: Decision,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
+    pub reason: Option<BlockReason>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ruleset: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -128,10 +213,8 @@ pub struct RequestRecord {
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ConnectionRecord {
-    /// `open` or `close`.
-    pub phase: &'static str,
-    /// `passthrough`, `tunnel` or `blocked`.
-    pub kind: &'static str,
+    pub phase: ConnectionPhase,
+    pub kind: ConnectionKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client: Option<String>,
     pub source: String,
@@ -139,9 +222,9 @@ pub struct ConnectionRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     pub port: u16,
-    pub decision: String,
+    pub decision: Decision,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
+    pub reason: Option<BlockReason>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rule: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -161,8 +244,7 @@ pub struct DnsRecord {
     pub source: String,
     pub name: String,
     pub qtype: String,
-    /// `answered`, `empty` or `refused`.
-    pub decision: String,
+    pub decision: DnsDecision,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
 }
@@ -188,34 +270,66 @@ pub enum Audit {
     },
 }
 
-enum Sink {
+enum Target {
     Stdout,
     File(PathBuf, File),
 }
 
+struct Sink {
+    target: Target,
+    /// Writing failed last time: said once, and again when it works.
+    failing: bool,
+}
+
 impl Sink {
     fn open(path: Option<&PathBuf>) -> std::io::Result<Self> {
-        Ok(match path {
-            Some(p) => Self::File(
+        let target = match path {
+            Some(p) => Target::File(
                 p.clone(),
                 File::options().create(true).append(true).open(p)?,
             ),
-            None => Self::Stdout,
+            None => Target::Stdout,
+        };
+        Ok(Self {
+            target,
+            failing: false,
         })
     }
 
+    fn name(&self) -> String {
+        match &self.target {
+            Target::Stdout => "standard output".into(),
+            Target::File(path, _) => path.display().to_string(),
+        }
+    }
+
     fn write_line(&mut self, line: &[u8]) {
-        let _ = match self {
-            Self::Stdout => std::io::stdout().lock().write_all(line),
-            Self::File(_, f) => f.write_all(line),
+        let written = match &mut self.target {
+            Target::Stdout => std::io::stdout().lock().write_all(line),
+            Target::File(_, f) => f.write_all(line),
         };
+        match written {
+            Err(error) if !self.failing => {
+                self.failing = true;
+                tracing::error!("cannot write the log to {}: {error}", self.name());
+            }
+            Ok(()) if self.failing => {
+                self.failing = false;
+                tracing::info!("writing the log to {} works again", self.name());
+            }
+            _ => {}
+        }
     }
 
     fn reopen(&mut self) {
-        if let Self::File(path, file) = self
-            && let Ok(f) = File::options().create(true).append(true).open(&*path)
-        {
-            *file = f;
+        if let Target::File(path, file) = &mut self.target {
+            match File::options().create(true).append(true).open(&*path) {
+                Ok(f) => *file = f,
+                Err(error) => tracing::error!(
+                    "cannot reopen {}, still writing to the old file: {error}",
+                    path.display()
+                ),
+            }
         }
     }
 }
@@ -374,7 +488,7 @@ mod tests {
     #[test]
     fn logs_why_a_broker_gave_no_value() {
         let injected = Injected {
-            skipped: Some("no-value".into()),
+            skipped: Some(Skipped::NoValue),
             reason: Some("no token for this app".into()),
             ..Default::default()
         };
@@ -383,6 +497,36 @@ mod tests {
         assert_eq!(json["reason"], "no token for this app");
         let json = serde_json::to_value(Injected::default()).unwrap();
         assert!(json.get("reason").is_none());
+    }
+
+    /// The enums are written as the same text as before.
+    #[test]
+    fn writes_labels_as_text() {
+        let json = |r: &Record| serde_json::to_value(r).unwrap();
+        let request = Record {
+            seq: 1,
+            ts: String::new(),
+            event: Event::Request(Box::new(RequestRecord {
+                phase: RequestPhase::Finished,
+                decision: Decision::Rewritten,
+                reason: Some(BlockReason::RewriteFailed),
+                ..Default::default()
+            })),
+        };
+        assert_eq!(json(&request)["phase"], "finished");
+        assert_eq!(json(&request)["decision"], "rewritten");
+        assert_eq!(json(&request)["reason"], "rewrite-failed");
+        let connection = Record {
+            seq: 2,
+            ts: String::new(),
+            event: Event::Connection(Box::new(ConnectionRecord {
+                phase: ConnectionPhase::Close,
+                kind: ConnectionKind::Tunnel,
+                ..Default::default()
+            })),
+        };
+        assert_eq!(json(&connection)["phase"], "close");
+        assert_eq!(json(&connection)["kind"], "tunnel");
     }
 
     #[test]
@@ -398,14 +542,14 @@ mod tests {
     fn keeps_recent_records_per_client() {
         let logger = Logger::memory_only(2);
         for (client, decision) in [
-            ("a", "allowed"),
-            ("a", "blocked"),
-            ("b", "allowed"),
-            ("a", "allowed"),
+            ("a", Decision::Allowed),
+            ("a", Decision::Blocked),
+            ("b", Decision::Allowed),
+            ("a", Decision::Allowed),
         ] {
             logger.request(RequestRecord {
                 client: Some(client.into()),
-                decision: decision.into(),
+                decision,
                 ..Default::default()
             });
         }

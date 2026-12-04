@@ -285,7 +285,7 @@ pub(super) fn check_effective(
             if !effective.slots.iter().any(|s| s.key == key) {
                 report.warn(scope(
                     Issue::new(
-                        "unassigned-slot",
+                        IssueCode::UnassignedSlot,
                         format!("slot {key} has no secret; its inject rules are disabled"),
                     )
                     .resource(format!("rulesets.{rs_name}")),
@@ -307,7 +307,7 @@ fn check_connection_overlaps(
         if i != j && rule.overlaps(other) && (i > j || !other.action.is_connection_level()) {
             report.error(scope(
                 Issue::new(
-                    "connection-rule-overlap",
+                    IssueCode::ConnectionRuleOverlap,
                     format!(
                         "{} rule {} overlaps rule {} on the same host and port",
                         rule.action.as_str(),
@@ -340,7 +340,7 @@ fn warn_shadowed(
             return;
         }
         (
-            "derived-rule-shadowed",
+            IssueCode::DerivedRuleShadowed,
             format!(
                 "derived rule {} never matches because {} ({}) matches first; its \
                  injection never happens",
@@ -351,7 +351,7 @@ fn warn_shadowed(
         )
     } else {
         (
-            "rule-shadowed",
+            IssueCode::RuleShadowed,
             format!("rule {} never matches because of {}", rule.id, rules[by].id),
         )
     };
@@ -383,7 +383,7 @@ fn warn_widening(
         if wider_methods || wider_paths {
             report.warn(scope(
                 Issue::new(
-                    "derived-rule-widens",
+                    IssueCode::DerivedRuleWidens,
                     format!(
                         "derived rule {} allows more than {} narrowed",
                         rule.id, earlier.id

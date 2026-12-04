@@ -3,11 +3,59 @@
 use schemars::JsonSchema;
 use serde::Serialize;
 
+crate::labels! {
+    /// The stable code of an [`Issue`].
+    pub enum IssueCode {
+        AssignmentShadowed = "assignment-shadowed",
+        ConnectionRuleOverlap = "connection-rule-overlap",
+        ConnectionRuleWithHttpConditions = "connection-rule-with-http-conditions",
+        DerivedRuleShadowed = "derived-rule-shadowed",
+        DerivedRuleWidens = "derived-rule-widens",
+        DuplicateName = "duplicate-name",
+        DuplicateRuleset = "duplicate-ruleset",
+        DuplicateSource = "duplicate-source",
+        ForbiddenHeader = "forbidden-header",
+        InconsistentKeys = "inconsistent-keys",
+        InvalidEndpoint = "invalid-endpoint",
+        InvalidField = "invalid-field",
+        InvalidHost = "invalid-host",
+        InvalidKey = "invalid-key",
+        InvalidMethod = "invalid-method",
+        InvalidName = "invalid-name",
+        InvalidPath = "invalid-path",
+        InvalidPlaceholder = "invalid-placeholder",
+        InvalidPort = "invalid-port",
+        InvalidSlot = "invalid-slot",
+        InvalidSlotKey = "invalid-slot-key",
+        InvalidStatus = "invalid-status",
+        MissingField = "missing-field",
+        NestedClientDelete = "nested-client-delete",
+        NoHosts = "no-hosts",
+        RefNotAllowed = "ref-not-allowed",
+        RewriteAssignment = "rewrite-assignment",
+        RewriteInMonitor = "rewrite-in-monitor",
+        RewriteKindOverlap = "rewrite-kind-overlap",
+        RewriteShadowed = "rewrite-shadowed",
+        RewriteSharedTarget = "rewrite-shared-target",
+        RuleShadowed = "rule-shadowed",
+        SecretUnreadable = "secret-unreadable",
+        SlotFieldsSource = "slot-fields-source",
+        SourceUnavailable = "source-unavailable",
+        TunnelNeedsFakeIp = "tunnel-needs-fake-ip",
+        TunnelNeedsInterception = "tunnel-needs-interception",
+        UnassignedSlot = "unassigned-slot",
+        UnknownKey = "unknown-key",
+        UnknownReference = "unknown-reference",
+        UnusedRuleset = "unused-ruleset",
+        WildcardInject = "wildcard-inject",
+    }
+}
+
 /// One error or warning. Codes are stable so that callers can decide per code whether to show a
 /// warning, ask for confirmation, or refuse the change themselves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct Issue {
-    pub code: &'static str,
+    pub code: IssueCode,
     pub message: String,
     /// The resource the issue is about (`rulesets.guard`, `clients.ws-12`, ...).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -30,7 +78,7 @@ pub struct Issue {
 }
 
 impl Issue {
-    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub fn new(code: IssueCode, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -110,5 +158,18 @@ fn push_merged(list: &mut Vec<Issue>, issue: Issue) {
         }
     } else {
         list.push(issue);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_codes_as_text() {
+        let issue = Issue::new(IssueCode::UnusedRuleset, "unused");
+        let json = serde_json::to_value(&issue).unwrap();
+        assert_eq!(json["code"], "unused-ruleset");
+        assert_eq!(IssueCode::UnusedRuleset.to_string(), "unused-ruleset");
     }
 }

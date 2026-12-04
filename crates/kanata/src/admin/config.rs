@@ -5,8 +5,8 @@ use super::*;
 /// The configuration to read and change: the one in use, or the store's while that is not usable.
 async fn base_config(app: &App) -> Result<(u64, Arc<Config>), Response> {
     let base = app.base().await.map_err(unavailable)?;
-    match base.config {
-        Some(c) => Ok((base.generation, c)),
+    match base.config() {
+        Some(c) => Ok((base.generation, c.clone())),
         None => Err(with_etag(
             error(
                 StatusCode::CONFLICT,
@@ -77,7 +77,7 @@ pub(super) async fn put_config(
 }
 
 /// A resource of the configuration as JSON.
-fn resource(config: &Config, kind: &str, name: &str) -> Option<Value> {
+fn resource(config: &Config, kind: ResourceKind, name: &str) -> Option<Value> {
     let value = serde_json::to_value(config).ok()?;
     resources(&value, kind).remove(name)
 }
@@ -85,13 +85,13 @@ fn resource(config: &Config, kind: &str, name: &str) -> Option<Value> {
 /// Replaces (or with `None` removes) one resource.
 pub(super) fn with_resource(
     config: &Config,
-    kind: &str,
+    kind: ResourceKind,
     name: &str,
     new: Option<Value>,
 ) -> Result<Config, String> {
     let mut value = serde_json::to_value(config).map_err(|e| e.to_string())?;
     let obj = value.as_object_mut().expect("object");
-    if kind == "clients" {
+    if kind == ResourceKind::Clients {
         let list = obj.entry("clients").or_insert_with(|| json!([]));
         let list = list.as_array_mut().expect("array");
         let pos = list.iter().position(|c| c["name"] == name);
@@ -112,7 +112,7 @@ pub(super) fn with_resource(
             (None, None) => {}
         }
     } else {
-        let map = obj.entry(kind).or_insert_with(|| json!({}));
+        let map = obj.entry(kind.as_str()).or_insert_with(|| json!({}));
         let map = map.as_object_mut().expect("object");
         match new {
             Some(v) => {
@@ -130,16 +130,16 @@ pub(super) async fn list_resources(
     State(app): State<Arc<App>>,
     UrlPath(kind): UrlPath<String>,
 ) -> Answer {
-    kind_ok(&kind)?;
+    let kind = parse_kind(&kind)?;
     let (generation, config) = base_config(&app).await?;
     let value = serde_json::to_value(&*config).unwrap_or_default();
-    let empty = if kind == "clients" {
+    let empty = if kind == ResourceKind::Clients {
         json!([])
     } else {
         json!({})
     };
     Ok(with_etag(
-        Json(value.get(&kind).cloned().unwrap_or(empty)).into_response(),
+        Json(value.get(kind.as_str()).cloned().unwrap_or(empty)).into_response(),
         generation,
     ))
 }
@@ -148,9 +148,9 @@ pub(super) async fn get_resource(
     State(app): State<Arc<App>>,
     UrlPath((kind, name)): UrlPath<(String, String)>,
 ) -> Answer {
-    kind_ok(&kind)?;
+    let kind = parse_kind(&kind)?;
     let (generation, config) = base_config(&app).await?;
-    let v = resource(&config, &kind, &name).ok_or_else(|| not_found(&kind, &name))?;
+    let v = resource(&config, kind, &name).ok_or_else(|| not_found(kind, &name))?;
     Ok(with_etag(Json(v).into_response(), generation))
 }
 
@@ -162,16 +162,16 @@ pub(super) async fn put_resource(
     headers: HeaderMap,
     Json(value): Json<Value>,
 ) -> Answer {
-    kind_ok(&kind)?;
+    let kind = parse_kind(&kind)?;
     let expected = if_match(&headers)?;
-    if kind == "clients" && value.get("name").is_some_and(|n| n != name.as_str()) {
+    if kind == ResourceKind::Clients && value.get("name").is_some_and(|n| n != name.as_str()) {
         return Err(error(
             StatusCode::BAD_REQUEST,
             "the name in the body differs from the path",
         ));
     }
     let (generation, current) = base_config(&app).await?;
-    let config = with_resource(&current, &kind, &name, Some(value)).map_err(invalid)?;
+    let config = with_resource(&current, kind, &name, Some(value)).map_err(invalid)?;
     let expected = expected.or(Some(generation));
     Ok(change(
         &app,
@@ -191,13 +191,13 @@ pub(super) async fn delete_resource(
     Query(q): Query<ChangeQuery>,
     headers: HeaderMap,
 ) -> Answer {
-    kind_ok(&kind)?;
+    let kind = parse_kind(&kind)?;
     let expected = if_match(&headers)?;
     let (generation, current) = base_config(&app).await?;
-    if resource(&current, &kind, &name).is_none() {
-        return Err(not_found(&kind, &name));
+    if resource(&current, kind, &name).is_none() {
+        return Err(not_found(kind, &name));
     }
-    let config = with_resource(&current, &kind, &name, None).map_err(invalid)?;
+    let config = with_resource(&current, kind, &name, None).map_err(invalid)?;
     let expected = expected.or(Some(generation));
     Ok(change(
         &app,
@@ -210,6 +210,6 @@ pub(super) async fn delete_resource(
     .await)
 }
 
-fn not_found(kind: &str, name: &str) -> Response {
+fn not_found(kind: ResourceKind, name: &str) -> Response {
     error(StatusCode::NOT_FOUND, format!("no {kind} named {name:?}"))
 }

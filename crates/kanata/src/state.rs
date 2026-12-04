@@ -30,7 +30,7 @@ mod commit;
 pub mod conns;
 pub mod placeholders;
 
-pub use commit::{Base, CommitError, CommitResult};
+pub use commit::{Base, BaseConfig, CommitError, CommitResult};
 
 use conns::Registry;
 use placeholders::Placeholders;
@@ -78,7 +78,6 @@ pub struct App {
     pub source_errors: Mutex<Vec<(String, String)>>,
 }
 impl App {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         settings: Settings,
         store: Arc<dyn Store>,
