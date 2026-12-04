@@ -48,7 +48,24 @@ impl Ca {
                 let cert = state_dir.join("ca.pem");
                 let key = state_dir.join("ca.key");
                 if !cert.exists() {
-                    generate(&cert, &key)?;
+                    // Another process starting on the same state directory may be generating
+                    // one too: one generates, the other then finds it. The kernel releases the
+                    // lock if the process dies.
+                    fs::create_dir_all(state_dir)
+                        .with_context(|| format!("create {}", state_dir.display()))?;
+                    let lock_path = state_dir.join("ca.lock");
+                    let lock = fs::OpenOptions::new()
+                        .create(true)
+                        .truncate(false)
+                        .write(true)
+                        .mode(0o600)
+                        .open(&lock_path)
+                        .with_context(|| format!("open {}", lock_path.display()))?;
+                    lock.lock()
+                        .with_context(|| format!("lock {}", lock_path.display()))?;
+                    if !cert.exists() {
+                        generate(&cert, &key)?;
+                    }
                 }
                 (cert, key)
             }
@@ -212,6 +229,24 @@ mod tests {
         // Loading again reuses the same CA.
         let again = Ca::load(&settings::Ca::default(), dir.path()).unwrap();
         assert_eq!(again.published_pem, ca.published_pem);
+    }
+
+    /// Processes starting together on one state directory end up with the same CA.
+    #[test]
+    fn generates_once_when_started_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let loads: Vec<_> = (0..4)
+            .map(|_| {
+                let dir = dir.path().to_path_buf();
+                std::thread::spawn(move || {
+                    Ca::load(&settings::Ca::default(), &dir)
+                        .unwrap()
+                        .published_pem
+                })
+            })
+            .collect();
+        let pems: Vec<String> = loads.into_iter().map(|t| t.join().unwrap()).collect();
+        assert!(pems.iter().all(|p| *p == pems[0]));
     }
 
     /// A key left without a certificate (a start interrupted while generating) is replaced.
