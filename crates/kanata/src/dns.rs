@@ -635,9 +635,12 @@ pub async fn serve_tcp(app: Arc<App>, listener: TcpListener) {
                 let Some(reply) = answer(&app, &limiter, peer.ip(), &query).await else {
                     return;
                 };
-                if stream.write_u16(reply.len() as u16).await.is_err()
-                    || stream.write_all(&reply).await.is_err()
-                {
+                // A client that does not read its answers is closed too.
+                let write = async {
+                    stream.write_u16(reply.len() as u16).await?;
+                    stream.write_all(&reply).await
+                };
+                if !matches!(tokio::time::timeout(limit, write).await, Ok(Ok(()))) {
                     return;
                 }
             }
