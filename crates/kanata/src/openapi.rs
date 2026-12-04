@@ -248,6 +248,7 @@ pub fn document() -> Value {
                     "404": error("No such client or slot."),
                     "409": error("The client has expired, another value is registered, or the value is used."),
                     "422": error("The value does not fit the slot, or `field` is not empty."),
+                    "503": error("The store is not available."),
                 },
             },
         }),
