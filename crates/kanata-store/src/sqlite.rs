@@ -206,31 +206,31 @@ impl Store for SqliteStore {
     async fn commit(&self, expected: u64, commit: NewCommit) -> Result<u64> {
         let latest = self.latest.clone();
         self.with(move |conn| {
-                let tx = conn
-                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                let current = current_generation(&tx)?;
-                if current != expected {
-                    return Err(Error::Conflict { current });
-                }
-                tx.execute(
-                    "INSERT INTO events (kind, at, actor, detail, config) VALUES ('config', ?1, ?2, ?3, ?4)",
-                    params![now(), commit.actor, commit.change, commit.config],
-                )?;
-                let seq = tx.last_insert_rowid() as u64;
-                for client in &commit.purge_clients {
-                    purge(&tx, client)?;
-                }
-                // Keep the content of the latest configurations only.
-                tx.execute(
-                    "UPDATE events SET config = NULL WHERE kind = 'config' AND config IS NOT NULL AND seq NOT IN \
-                     (SELECT seq FROM events WHERE kind = 'config' ORDER BY seq DESC LIMIT ?1)",
-                    [HISTORY],
-                )?;
-                tx.commit()?;
-                notify(&latest, seq);
-                Ok(seq)
-            })
-            .await
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let current = current_generation(&tx)?;
+            if current != expected {
+                return Err(Error::Conflict { current });
+            }
+            tx.execute(
+                "INSERT INTO events (kind, at, actor, detail, config) VALUES ('config', ?1, ?2, ?3, ?4)",
+                params![now(), commit.actor, commit.change, commit.config],
+            )?;
+            let seq = tx.last_insert_rowid() as u64;
+            for client in &commit.purge_clients {
+                purge(&tx, client)?;
+            }
+            // Keep the content of the latest configurations only.
+            tx.execute(
+                "UPDATE events SET config = NULL WHERE kind = 'config' AND config IS NOT NULL AND seq NOT IN \
+                 (SELECT seq FROM events WHERE kind = 'config' ORDER BY seq DESC LIMIT ?1)",
+                [HISTORY],
+            )?;
+            tx.commit()?;
+            notify(&latest, seq);
+            Ok(seq)
+        })
+        .await
     }
 
     async fn version(&self, generation: u64) -> Result<Option<Committed>> {
