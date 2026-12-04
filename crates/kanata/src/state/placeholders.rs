@@ -1,6 +1,7 @@
 //! Issued placeholders, copied from the store.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use anyhow::Result;
@@ -14,6 +15,9 @@ use rand::distr::Alphanumeric;
 #[derive(Default)]
 pub struct Placeholders {
     map: RwLock<HashMap<String, Arc<Vec<Placeholder>>>>,
+    /// How many times a client was forgotten, changed under the map's write lock: a list built
+    /// from what was cached before is not stored back over a `forget`.
+    forgotten: AtomicU64,
 }
 
 fn random_id() -> String {
@@ -35,6 +39,7 @@ impl Placeholders {
             |list: &[Placeholder], slot: &kanata_policy::compile::ActiveSlot, field: &str| {
                 list.iter().any(|p| p.slot == slot.key && p.field == field)
             };
+        let epoch = self.forgotten.load(Ordering::Acquire);
         if let Some(list) = self.map.read().expect("lock").get(client)
             && effective
                 .slots
@@ -77,14 +82,16 @@ impl Placeholders {
             }
         }
         let list = Arc::new(list);
-        self.map
-            .write()
-            .expect("lock")
-            .insert(client.to_string(), list.clone());
+        let mut map = self.map.write().expect("lock");
+        if self.forgotten.load(Ordering::Acquire) == epoch {
+            map.insert(client.to_string(), list.clone());
+        }
         Ok(list)
     }
 
     pub fn forget(&self, client: &str) {
-        self.map.write().expect("lock").remove(client);
+        let mut map = self.map.write().expect("lock");
+        map.remove(client);
+        self.forgotten.fetch_add(1, Ordering::AcqRel);
     }
 }
