@@ -179,9 +179,14 @@ async fn admit(app: &App, source: IpAddr, dst: &Destination) -> Admission {
     if let (Some(fake), Some(name)) = (&app.fake_ip, &client) {
         if fake.contains(dst.ip) {
             match fake.lookup(name, dst.ip).await {
-                Some(n) => dns_name = Some(n),
-                None => {
+                Ok(Some(n)) => dns_name = Some(n),
+                Ok(None) => {
                     blocked.get_or_insert(Blocked::new(BlockReason::DirectIp));
+                }
+                // Not a direct connection: the name is not known now.
+                Err(error) => {
+                    tracing::warn!(client = %name, ip = %dst.ip, "fake-ip lookup failed: {error}");
+                    blocked.get_or_insert(Blocked::new(BlockReason::StoreUnavailable));
                 }
             }
         } else if dst.intercepted {

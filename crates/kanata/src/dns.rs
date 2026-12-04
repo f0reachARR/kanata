@@ -327,8 +327,8 @@ impl FakeIp {
         Ok(Some(oldest.addr))
     }
 
-    /// The name a client's address was assigned to.
-    pub async fn lookup(&self, client: &str, ip: IpAddr) -> Option<String> {
+    /// The name a client's address was assigned to; `None` for an address never given out.
+    pub async fn lookup(&self, client: &str, ip: IpAddr) -> kanata_store::Result<Option<String>> {
         let cached = self
             .by_addr
             .lock()
@@ -338,7 +338,9 @@ impl FakeIp {
         let name = match cached {
             Some(n) => n,
             None => {
-                let stored = self.store.fake_ip_lookup(client, ip).await.ok().flatten()?;
+                let Some(stored) = self.store.fake_ip_lookup(client, ip).await? else {
+                    return Ok(None);
+                };
                 self.remember(client, &stored, ip);
                 stored
                     .strip_suffix(V6_SUFFIX)
@@ -347,7 +349,7 @@ impl FakeIp {
             }
         };
         self.touch(client, ip);
-        Some(name)
+        Ok(Some(name))
     }
 
     pub fn forget(&self, client: &str) {
@@ -677,10 +679,16 @@ mod tests {
         assert_ne!(a, b);
         // a.com was just used (only in memory): b.com's address is the one reused.
         tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-        assert_eq!(fake.lookup("c1", a).await.as_deref(), Some("a.com"));
+        assert_eq!(
+            fake.lookup("c1", a).await.unwrap().as_deref(),
+            Some("a.com")
+        );
         let c = fake.assign("c1", "c.com", false).await.unwrap();
         assert_eq!(c, b);
-        assert_eq!(fake.lookup("c1", a).await.as_deref(), Some("a.com"));
+        assert_eq!(
+            fake.lookup("c1", a).await.unwrap().as_deref(),
+            Some("a.com")
+        );
     }
 
     #[tokio::test]
@@ -691,15 +699,24 @@ mod tests {
         assert_eq!(fake.assign("c1", "a.com", false).await.unwrap(), a);
         let b = fake.assign("c1", "b.com", false).await.unwrap();
         assert_ne!(a, b);
-        assert_eq!(fake.lookup("c1", a).await.as_deref(), Some("a.com"));
+        assert_eq!(
+            fake.lookup("c1", a).await.unwrap().as_deref(),
+            Some("a.com")
+        );
         // Another client has its own assignments over the whole range.
         let other = fake.assign("c2", "z.com", false).await.unwrap();
         assert!(fake.range.contains(&other));
-        assert_ne!(fake.lookup("c2", a).await.as_deref(), Some("a.com"));
+        assert_ne!(
+            fake.lookup("c2", a).await.unwrap().as_deref(),
+            Some("a.com")
+        );
         // Over the limit, the least recently used address is reused.
         let c = fake.assign("c1", "c.com", false).await.unwrap();
         assert!(c == a || c == b);
-        assert_eq!(fake.lookup("c1", c).await.as_deref(), Some("c.com"));
+        assert_eq!(
+            fake.lookup("c1", c).await.unwrap().as_deref(),
+            Some("c.com")
+        );
     }
 
     /// Concurrent queries do not take the client over the limit.
