@@ -17,6 +17,9 @@ fn default_limit() -> usize {
 }
 
 pub(super) async fn logs(State(app): State<Arc<App>>, Query(q): Query<LogQuery>) -> Response {
+    // Subscribed before reading the recent records, so that none falls in between; those seen
+    // twice are skipped by `seq`.
+    let rx = q.follow.then(|| app.logger.subscribe());
     let recent = app
         .logger
         .recent(q.client.as_deref(), q.decision.as_deref(), q.limit);
@@ -28,10 +31,9 @@ pub(super) async fn logs(State(app): State<Arc<App>>, Query(q): Query<LogQuery>)
         }
     }
     let headers = [(header::CONTENT_TYPE, "application/x-ndjson")];
-    if !q.follow {
+    let Some(rx) = rx else {
         return (headers, lines).into_response();
-    }
-    let rx = app.logger.subscribe();
+    };
     let last = recent.last().map_or(0, |r| r.seq);
     let first =
         futures_util::stream::once(
