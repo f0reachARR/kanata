@@ -6,7 +6,17 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::log::{Decision, DnsDecision};
+use crate::log::{Decision, DnsDecision, labels};
+
+labels! {
+    /// How a secret was obtained for a request.
+    pub enum SecretFetch {
+        #[default]
+        Fetched = "fetched",
+        Cached = "cached",
+        Failed = "failed",
+    }
+}
 
 /// Upper bounds of the latency histogram, in seconds.
 const BUCKETS: &[f64] = &[0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0];
@@ -55,7 +65,7 @@ pub struct Metrics {
     requests: Mutex<BTreeMap<(Decision, &'static str), u64>>,
     upstream_latency: Mutex<Histogram>,
     /// (source, result) → count.
-    secret_fetches: Mutex<BTreeMap<(String, String), u64>>,
+    secret_fetches: Mutex<BTreeMap<String, BTreeMap<SecretFetch, u64>>>,
     secret_latency: Mutex<Histogram>,
     dns_queries: Mutex<BTreeMap<DnsDecision, u64>>,
 }
@@ -78,14 +88,17 @@ impl Metrics {
     }
 
     /// `result` is `fetched`, `cached` or `failed`.
-    pub fn secret(&self, source: &str, result: &str, latency: Duration) {
-        *self
-            .secret_fetches
-            .lock()
-            .expect("lock")
-            .entry((source.to_string(), result.to_string()))
-            .or_default() += 1;
-        if result != "cached" {
+    pub fn secret(&self, source: &str, result: SecretFetch, latency: Duration) {
+        {
+            let mut fetches = self.secret_fetches.lock().expect("lock");
+            // The source's name is copied only the first time.
+            let by_result = match fetches.get_mut(source) {
+                Some(m) => m,
+                None => fetches.entry(source.to_string()).or_default(),
+            };
+            *by_result.entry(result).or_default() += 1;
+        }
+        if result != SecretFetch::Cached {
             self.secret_latency
                 .lock()
                 .expect("lock")
@@ -137,11 +150,13 @@ impl Metrics {
             .expect("lock")
             .render(&mut out, "kanata_upstream_seconds", "");
         let _ = writeln!(out, "# TYPE kanata_secret_fetches_total counter");
-        for ((source, result), n) in self.secret_fetches.lock().expect("lock").iter() {
-            let _ = writeln!(
-                out,
-                "kanata_secret_fetches_total{{source=\"{source}\",result=\"{result}\"}} {n}"
-            );
+        for (source, by_result) in self.secret_fetches.lock().expect("lock").iter() {
+            for (result, n) in by_result {
+                let _ = writeln!(
+                    out,
+                    "kanata_secret_fetches_total{{source=\"{source}\",result=\"{result}\"}} {n}"
+                );
+            }
         }
         let _ = writeln!(out, "# TYPE kanata_secret_fetch_seconds histogram");
         self.secret_latency.lock().expect("lock").render(
@@ -154,5 +169,37 @@ impl Metrics {
             let _ = writeln!(out, "kanata_dns_queries_total{{result=\"{result}\"}} {n}");
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Labels are written as text, the same as before they were enums.
+    #[test]
+    fn renders_labels_as_text() {
+        let m = Metrics::default();
+        m.request(Decision::Blocked, Some("not-allowed"));
+        m.request(Decision::Blocked, Some("not-allowed"));
+        m.request(Decision::Allowed, None);
+        m.secret("vault", SecretFetch::Cached, Duration::ZERO);
+        m.secret("vault", SecretFetch::Failed, Duration::ZERO);
+        m.dns(DnsDecision::RateLimited);
+        let out = m.render(0, &Default::default());
+        for line in [
+            "kanata_requests_total{decision=\"blocked\",reason=\"not-allowed\"} 2",
+            "kanata_requests_total{decision=\"allowed\",reason=\"\"} 1",
+            "kanata_secret_fetches_total{source=\"vault\",result=\"cached\"} 1",
+            "kanata_secret_fetches_total{source=\"vault\",result=\"failed\"} 1",
+            "kanata_dns_queries_total{result=\"rate-limited\"} 1",
+        ] {
+            assert!(out.lines().any(|l| l == line), "{line}\n{out}");
+        }
+        // Only fetches are timed, not cache hits.
+        assert!(
+            out.contains("kanata_secret_fetch_seconds_count{} 1"),
+            "{out}"
+        );
     }
 }

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use kanata_policy::eval::BlockReason;
-use serde::{Serialize, Serializer};
+use serde::Serialize;
 use tokio::sync::broadcast;
 
 /// An enum of the values a log field (or metric label) takes, each with its text: `as_str` and
@@ -39,8 +39,8 @@ macro_rules! labels {
             }
         }
 
-        impl Serialize for $name {
-            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        impl ::serde::Serialize for $name {
+            fn serialize<S: ::serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
                 s.serialize_str(self.as_str())
             }
         }
@@ -51,6 +51,18 @@ macro_rules! labels {
             }
         }
     };
+}
+pub(crate) use labels;
+
+labels! {
+    /// Why an inject rule injected nothing.
+    pub enum Skipped {
+        /// The source has no value for the client.
+        #[default]
+        NoValue = "no-value",
+        /// A broker answered the request instead.
+        Answered = "answered",
+    }
 }
 
 labels! {
@@ -175,9 +187,9 @@ pub struct Injected {
     pub key_values: std::collections::BTreeMap<String, String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub from_cache: bool,
-    /// Why nothing was injected (`no-value`).
+    /// Why nothing was injected.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub skipped: Option<String>,
+    pub skipped: Option<Skipped>,
     /// The broker's reason for `no-value` (logged only, never sent to the client).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -506,7 +518,7 @@ mod tests {
     #[test]
     fn logs_why_a_broker_gave_no_value() {
         let injected = Injected {
-            skipped: Some("no-value".into()),
+            skipped: Some(Skipped::NoValue),
             reason: Some("no token for this app".into()),
             ..Default::default()
         };

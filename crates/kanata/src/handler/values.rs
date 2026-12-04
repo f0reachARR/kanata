@@ -9,7 +9,8 @@ use kanata_policy::{Config, Effective};
 use kanata_secrets::{HttpAnswer, Outcome, ResolveRequest, Value};
 
 use crate::body::ReadBody;
-use crate::log::{Audit, Injected, RequestRecord};
+use crate::log::{Audit, Injected, RequestRecord, Skipped};
+use crate::metrics::SecretFetch;
 use crate::proxy::ConnCtx;
 use crate::upstream::Body;
 
@@ -88,9 +89,9 @@ pub(super) async fn fetch_values(
                 app.metrics.secret(
                     source,
                     if fetched.from_cache {
-                        "cached"
+                        SecretFetch::Cached
                     } else {
-                        "fetched"
+                        SecretFetch::Fetched
                     },
                     started.elapsed(),
                 );
@@ -104,12 +105,12 @@ pub(super) async fn fetch_values(
                 match fetched.outcome {
                     Outcome::Value(v) => values.push(Some(v)),
                     Outcome::NoValue(reason) => {
-                        injected.skipped = Some("no-value".into());
+                        injected.skipped = Some(Skipped::NoValue);
                         injected.reason = (!reason.is_empty()).then_some(reason);
                         values.push(None);
                     }
                     Outcome::Respond(response) => {
-                        injected.skipped = Some("answered".into());
+                        injected.skipped = Some(Skipped::Answered);
                         // The first in rule order is the answer.
                         answer.get_or_insert(response);
                         values.push(None);
@@ -117,7 +118,8 @@ pub(super) async fn fetch_values(
                 }
             }
             Err(error) => {
-                app.metrics.secret(source, "failed", started.elapsed());
+                app.metrics
+                    .secret(source, SecretFetch::Failed, started.elapsed());
                 app.logger.audit(Audit::Secret {
                     client: client.to_string(),
                     secret: item.secret.clone(),
