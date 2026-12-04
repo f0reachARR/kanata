@@ -34,14 +34,14 @@ pub(super) async fn validate(
             serde_json::from_value::<Config>(config).map_err(|e| invalid(e.to_string()))?
         }
         (None, Some(kind), Some(name)) => {
-            kind_ok(&kind)?;
+            let kind = parse_kind(&kind)?;
             if base.config().is_none() {
                 return Err(error(
                     StatusCode::CONFLICT,
                     "the stored configuration cannot be read; validate a whole configuration",
                 ));
             }
-            with_resource(current, &kind, &name, input.resource).map_err(invalid)?
+            with_resource(current, kind, &name, input.resource).map_err(invalid)?
         }
         _ => {
             return Err(error(

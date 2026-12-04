@@ -18,6 +18,7 @@ pub mod __private {
 ///     }
 /// }
 /// assert_eq!(Outcome::TimedOut.as_str(), "timed-out");
+/// assert_eq!(Outcome::parse("done"), Some(Outcome::Done));
 /// ```
 #[macro_export]
 macro_rules! labels {
@@ -42,6 +43,12 @@ macro_rules! labels {
                 match self {
                     $(Self::$variant => $text,)+
                 }
+            }
+
+            /// The value with this text.
+            #[allow(dead_code, reason = "not every label set is parsed")]
+            pub fn parse(text: &str) -> Option<Self> {
+                Self::ALL.iter().copied().find(|v| v.as_str() == text)
             }
         }
 

@@ -277,7 +277,7 @@ pub async fn diff(client: &AdminClient, path: &Path) -> Result<bool> {
         bail!("cannot read the configuration: {}", current.body);
     }
     let mut changed = false;
-    for kind in crate::admin::KINDS {
+    for &kind in crate::admin::ResourceKind::ALL {
         let old = crate::admin::resources(&current.body, kind);
         let new = crate::admin::resources(&new, kind);
         let names: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
