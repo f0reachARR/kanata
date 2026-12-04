@@ -603,13 +603,18 @@ impl Inner {
         drop(admission);
         match result {
             Ok(cached) => finish(cached, false),
-            // Not a value that was dropped meanwhile (an exchange rotated it, say).
+            // Not a value that was dropped meanwhile (an exchange rotated it, say), nor one that
+            // expired or got too old while fetching.
             Err(error) => match stale.filter(|(_, stored)| {
-                self.cache
-                    .lock()
-                    .expect("lock")
-                    .get(&key)
-                    .is_some_and(|e| e.stored == *stored)
+                let now = Instant::now();
+                self.cache.lock().expect("lock").get(&key).is_some_and(|e| {
+                    e.stored == *stored
+                        && e.hard_until.is_none_or(|h| now < h)
+                        && source
+                            .settings
+                            .max_stale
+                            .is_some_and(|m| now < later(e.fresh_until, m))
+                })
             }) {
                 Some((cached, _)) => {
                     tracing::warn!(secret = %request.secret, "using a stale value: {error}");
