@@ -197,8 +197,16 @@ impl App {
     /// Waits until this process applied `generation` (or a later one).
     pub async fn wait_applied(&self, generation: u64) {
         let mut rx = self.applied.subscribe();
-        let _ =
+        let waited =
             tokio::time::timeout(Duration::from_secs(10), rx.wait_for(|g| *g >= generation)).await;
+        if !matches!(waited, Ok(Ok(_))) {
+            // Committed all the same: the answer goes out, and the generation applies later.
+            tracing::warn!(
+                generation,
+                applied = *self.applied.borrow(),
+                "the committed configuration is not applied after 10 seconds"
+            );
+        }
     }
 
     /// Tries to read the secret references that are new or changed and adds a warning for those
