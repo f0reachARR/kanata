@@ -17,7 +17,7 @@ use kanata_policy::host::normalize_host;
 use kanata_policy::{ClientMatch, Effective};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::log::{ConnectionPhase, ConnectionRecord};
+use crate::log::{ConnectionPhase, ConnectionRecord, Decision};
 use crate::settings::Interception;
 use crate::state::{App, now_unix};
 use crate::upstream::Pool;
@@ -230,7 +230,7 @@ async fn handle(
         generation: app.generation(),
         host: host.map(str::to_string),
         port,
-        decision: "blocked".into(),
+        decision: Decision::Blocked,
         reason: Some(blocked.reason.as_str().into()),
         rule: blocked.rule.clone(),
         ..Default::default()
@@ -260,7 +260,8 @@ async fn handle(
                 .await;
             }
             Connection::Blocked(b) if port != 80 && port != 443 => {
-                app.metrics.request("blocked", Some(b.reason.as_str()));
+                app.metrics
+                    .request(Decision::Blocked, Some(b.reason.as_str()));
                 app.logger
                     .connection(record("blocked", dns_name.as_deref(), &b));
                 return Ok(());
@@ -273,7 +274,8 @@ async fn handle(
         && kind == ListenerKind::Transparent
     {
         // Nothing can be answered on other ports.
-        app.metrics.request("blocked", Some(b.reason.as_str()));
+        app.metrics
+            .request(Decision::Blocked, Some(b.reason.as_str()));
         app.logger
             .connection(record("blocked", dns_name.as_deref(), b));
         return Ok(());
@@ -307,7 +309,8 @@ async fn handle(
                     Connection::Passthrough(rule) => Some((RelayKind::Passthrough, rule)),
                     Connection::Tunnel(rule) => Some((RelayKind::Tunnel, rule)),
                     Connection::Blocked(b) if port != 443 => {
-                        app.metrics.request("blocked", Some(b.reason.as_str()));
+                        app.metrics
+                            .request(Decision::Blocked, Some(b.reason.as_str()));
                         app.logger.connection(record("blocked", Some(&name), &b));
                         return Ok(());
                     }

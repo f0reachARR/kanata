@@ -2,6 +2,8 @@
 
 use kanata_policy::Effective;
 
+use crate::log::Decision;
+
 use super::config::with_resource;
 use super::*;
 
@@ -129,7 +131,7 @@ pub(super) async fn evaluate(
         } else {
             BlockReason::ClientUnknown
         };
-        let blocked = json!({ "client": client, "decision": "blocked", "reason": reason.as_str() });
+        let blocked = json!({ "client": client, "decision": Decision::Blocked, "reason": reason });
         return Ok(Json(blocked).into_response());
     };
     // The placeholders already issued to the client (none are created by evaluation).
@@ -231,12 +233,12 @@ fn evaluation(
     };
     match connection {
         Connection::Passthrough(r) | Connection::Tunnel(r) => {
-            out["decision"] = "allowed".into();
+            out["decision"] = json!(Decision::Allowed);
             out["rule"] = serde_json::to_value(r).unwrap_or_default();
             return out;
         }
         Connection::Blocked(b) => {
-            out["decision"] = "blocked".into();
+            out["decision"] = json!(Decision::Blocked);
             out["reason"] = b.reason.as_str().into();
             return out;
         }
@@ -255,18 +257,17 @@ fn evaluation(
     let verdict = match effective.check(&head) {
         Ok(v) => v,
         Err(b) => {
-            out["decision"] = "blocked".into();
+            out["decision"] = json!(Decision::Blocked);
             out["reason"] = b.reason.as_str().into();
             out["rule"] = b.rule.into();
             return out;
         }
     };
-    out["decision"] = if verdict.monitored.is_some() {
-        "monitored"
+    out["decision"] = json!(if verdict.monitored.is_some() {
+        Decision::Monitored
     } else {
-        "allowed"
-    }
-    .into();
+        Decision::Allowed
+    });
     if let Some(m) = &verdict.monitored {
         out["reason"] = m.reason.as_str().into();
     }
@@ -285,7 +286,7 @@ fn evaluation(
     match effective.plan(&head, &verdict, view, placeholders) {
         Ok(plan) => {
             if plan.rewrite.is_some() {
-                out["decision"] = "rewritten".into();
+                out["decision"] = json!(Decision::Rewritten);
             }
             out["plan"] = serde_json::to_value(&plan).unwrap_or_default();
             // Key values are shown to the caller of the admin API (not logged).
@@ -297,7 +298,7 @@ fn evaluation(
                 .into();
         }
         Err(b) => {
-            out["decision"] = "blocked".into();
+            out["decision"] = json!(Decision::Blocked);
             out["reason"] = b.reason.as_str().into();
             out["rule"] = b.rule.into();
         }

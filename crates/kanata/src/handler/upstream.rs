@@ -72,7 +72,7 @@ pub(super) async fn send(
     scrub_reflected_headers(response.headers_mut(), &w.reflections);
     drop(w.reflections);
     app.metrics
-        .request(&record.decision, record.reason.as_deref());
+        .request(record.decision, record.reason.as_deref());
 
     if status == 101 && !(p.downstream_upgrade.is_some() && is_websocket(response.headers())) {
         record.error = Some("the upstream switched to a protocol that is not allowed".into());

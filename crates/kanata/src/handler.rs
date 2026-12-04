@@ -14,7 +14,7 @@ use kanata_policy::{Config, Effective, Snapshot};
 use kanata_secrets::HttpAnswer;
 
 use crate::body::{self, ReadBody};
-use crate::log::{RequestPhase, RequestRecord};
+use crate::log::{Decision, RequestPhase, RequestRecord};
 use crate::proxy::ConnCtx;
 use crate::rewrite;
 use crate::state::{App, now_unix};
@@ -130,11 +130,11 @@ pub async fn handle(ctx: Arc<ConnCtx>, req: Request<Incoming>) -> Response<Body>
     record.rule = verdict.rule.map(|r| r.id.clone());
     record.ruleset = verdict.rule.map(|r| r.ruleset.clone());
     if let Some(m) = &verdict.monitored {
-        record.decision = "monitored".into();
+        record.decision = Decision::Monitored;
         record.reason = Some(m.reason.as_str().into());
         record.rule = m.rule.clone();
     } else {
-        record.decision = "allowed".into();
+        record.decision = Decision::Allowed;
     }
 
     // Only WebSocket may take a connection over. Other upgrades (h2c, ...) would carry the
@@ -299,7 +299,7 @@ fn request_record(
         path: path_and_query.split('?').next().unwrap_or("/").to_string(),
         query_keys: query_keys(path_and_query),
         http_version: format!("{:?}", req.version()),
-        decision: "blocked".into(),
+        decision: Decision::Blocked,
         request_bytes: req
             .headers()
             .get(http::header::CONTENT_LENGTH)
@@ -324,7 +324,7 @@ async fn forward(
         let rw = p.effective.rewrite(planned);
         let secret = &p.snapshot.config.secrets[&planned.secret];
         record.rule = Some(rw.id.clone());
-        record.decision = "rewritten".into();
+        record.decision = Decision::Rewritten;
         let owned = rewrite::Owned {
             source: secret.source.clone(),
             reference: secret.reference.clone(),

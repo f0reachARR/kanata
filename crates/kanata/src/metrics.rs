@@ -6,6 +6,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use crate::log::Decision;
+
 /// Upper bounds of the latency histogram, in seconds.
 const BUCKETS: &[f64] = &[0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0];
 
@@ -50,7 +52,7 @@ impl Histogram {
 pub struct Metrics {
     pub generation: AtomicU64,
     /// (decision, reason) → count.
-    requests: Mutex<BTreeMap<(String, String), u64>>,
+    requests: Mutex<BTreeMap<(Decision, String), u64>>,
     upstream_latency: Mutex<Histogram>,
     /// (source, result) → count.
     secret_fetches: Mutex<BTreeMap<(String, String), u64>>,
@@ -59,12 +61,12 @@ pub struct Metrics {
 }
 
 impl Metrics {
-    pub fn request(&self, decision: &str, reason: Option<&str>) {
+    pub fn request(&self, decision: Decision, reason: Option<&str>) {
         *self
             .requests
             .lock()
             .expect("lock")
-            .entry((decision.to_string(), reason.unwrap_or("").to_string()))
+            .entry((decision, reason.unwrap_or("").to_string()))
             .or_default() += 1;
     }
 

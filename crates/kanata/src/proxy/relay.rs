@@ -9,7 +9,7 @@ use bytes::Bytes;
 use kanata_policy::eval::BlockReason;
 use tokio::net::TcpStream;
 
-use crate::log::{ConnectionPhase, ConnectionRecord};
+use crate::log::{ConnectionPhase, ConnectionRecord, Decision};
 use crate::state::{App, now_unix};
 use kanata_policy::eval::OpenConnection;
 
@@ -55,7 +55,7 @@ pub(super) async fn relay(
         generation: app.generation(),
         host: Some(target.host.clone()),
         port: target.port,
-        decision: "allowed".into(),
+        decision: Decision::Allowed,
         rule: Some(target.rule.clone()),
         ..Default::default()
     };
@@ -70,7 +70,7 @@ pub(super) async fn relay(
         .conns
         .register(target.client.clone(), target.source, kind);
     if !app.conns.recheck(&guard, &app.snapshot(), now_unix()) {
-        record.decision = "blocked".into();
+        record.decision = Decision::Blocked;
         record.error = Some("the configuration changed".into());
         app.logger.connection(record);
         return Ok(());
@@ -81,7 +81,7 @@ pub(super) async fn relay(
     let connected = tokio::select! {
         r = connect => r,
         _ = guard.cancel.cancelled() => {
-            record.decision = "blocked".into();
+            record.decision = Decision::Blocked;
             record.error = Some("closed by a configuration change".into());
             app.logger.connection(record);
             return Ok(());
@@ -92,20 +92,20 @@ pub(super) async fn relay(
         Err(error) => {
             let reason = match error {
                 crate::upstream::UpstreamError::Private(_) => {
-                    record.decision = "blocked".into();
+                    record.decision = Decision::Blocked;
                     record.reason = Some(BlockReason::PrivateAddress.as_str().into());
                     Some(BlockReason::PrivateAddress)
                 }
                 _ => None,
             };
             app.metrics
-                .request(&record.decision, reason.map(|r| r.as_str()));
+                .request(record.decision, reason.map(|r| r.as_str()));
             record.error = Some(error.to_string());
             app.logger.connection(record);
             return Ok(());
         }
     };
-    app.metrics.request("allowed", None);
+    app.metrics.request(Decision::Allowed, None);
     app.logger.connection(record.clone());
     let mut upstream = upstream;
     let mut sent = 0u64;

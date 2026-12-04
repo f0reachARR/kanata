@@ -65,6 +65,23 @@ labels! {
 }
 
 labels! {
+    /// What became of a request or connection.
+    pub enum Decision {
+        #[default]
+        Allowed = "allowed",
+        Blocked = "blocked",
+        /// The rules would block it, but the profile only monitors.
+        Monitored = "monitored",
+        /// For the proxy itself (its CA, a forwarded internal name).
+        Internal = "internal",
+        /// Owned by a rewrite rule and handled with the broker.
+        Rewritten = "rewritten",
+        /// A broker answered instead of the upstream.
+        Answered = "answered",
+    }
+}
+
+labels! {
     /// Where a relayed connection is when it is logged.
     pub enum ConnectionPhase {
         #[default]
@@ -107,8 +124,8 @@ impl Event {
 
     pub fn decision(&self) -> &str {
         match self {
-            Self::Request(r) => &r.decision,
-            Self::Connection(r) => &r.decision,
+            Self::Request(r) => r.decision.as_str(),
+            Self::Connection(r) => r.decision.as_str(),
             Self::Dns(r) => &r.decision,
         }
     }
@@ -155,8 +172,7 @@ pub struct RequestRecord {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub query_keys: Vec<String>,
     pub http_version: String,
-    /// `allowed`, `blocked`, `monitored` or `internal`.
-    pub decision: String,
+    pub decision: Decision,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -195,7 +211,7 @@ pub struct ConnectionRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     pub port: u16,
-    pub decision: String,
+    pub decision: Decision,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -482,10 +498,12 @@ mod tests {
             ts: String::new(),
             event: Event::Request(Box::new(RequestRecord {
                 phase: RequestPhase::Finished,
+                decision: Decision::Rewritten,
                 ..Default::default()
             })),
         };
         assert_eq!(json(&request)["phase"], "finished");
+        assert_eq!(json(&request)["decision"], "rewritten");
         let connection = Record {
             seq: 2,
             ts: String::new(),
@@ -510,14 +528,14 @@ mod tests {
     fn keeps_recent_records_per_client() {
         let logger = Logger::memory_only(2);
         for (client, decision) in [
-            ("a", "allowed"),
-            ("a", "blocked"),
-            ("b", "allowed"),
-            ("a", "allowed"),
+            ("a", Decision::Allowed),
+            ("a", Decision::Blocked),
+            ("b", Decision::Allowed),
+            ("a", Decision::Allowed),
         ] {
             logger.request(RequestRecord {
                 client: Some(client.into()),
-                decision: decision.into(),
+                decision,
                 ..Default::default()
             });
         }

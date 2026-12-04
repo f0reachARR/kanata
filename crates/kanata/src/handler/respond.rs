@@ -8,7 +8,7 @@ use kanata_policy::eval::{BlockReason, Blocked};
 use kanata_secrets::HttpAnswer;
 
 use crate::body;
-use crate::log::{RequestPhase, RequestRecord};
+use crate::log::{Decision, RequestPhase, RequestRecord};
 use crate::proxy::ConnCtx;
 use crate::rewrite::{self, BROKER_DROPPED, HOP_BY_HOP};
 use crate::upstream::Body;
@@ -50,7 +50,7 @@ pub(super) fn rewritten(
     record.phase = RequestPhase::Finished;
     record.status = Some(answer.status);
     record.duration_ms = Some(started.elapsed().as_millis() as u64);
-    ctx.app.metrics.request("rewritten", None);
+    ctx.app.metrics.request(Decision::Rewritten, None);
     ctx.app.logger.request(record);
     broker_response(answer, head_only)
 }
@@ -86,10 +86,10 @@ pub(super) fn answered(
     started: Instant,
 ) -> Response<Body> {
     record.phase = RequestPhase::Finished;
-    record.decision = "answered".into();
+    record.decision = Decision::Answered;
     record.status = Some(answer.status);
     record.duration_ms = Some(started.elapsed().as_millis() as u64);
-    ctx.app.metrics.request("answered", None);
+    ctx.app.metrics.request(Decision::Answered, None);
     ctx.app.logger.request(record);
     broker_response(answer, head_only)
 }
@@ -117,7 +117,7 @@ pub(super) fn refuse_with_status(
 ) -> Response<Body> {
     let app = &ctx.app;
     record.phase = RequestPhase::Blocked;
-    record.decision = "blocked".into();
+    record.decision = Decision::Blocked;
     record.reason = Some(blocked.reason.as_str().into());
     if blocked.rule.is_some() {
         record.rule = blocked.rule.clone();
@@ -125,7 +125,7 @@ pub(super) fn refuse_with_status(
     record.status = Some(status);
     record.duration_ms = Some(started.elapsed().as_millis() as u64);
     app.metrics
-        .request("blocked", Some(blocked.reason.as_str()));
+        .request(Decision::Blocked, Some(blocked.reason.as_str()));
     let mut body = serde_json::json!({
         "error": "blocked by kanata",
         "reason": blocked.reason.as_str(),
@@ -160,7 +160,7 @@ pub(super) fn error_response(
     record.phase = RequestPhase::Finished;
     record.status = Some(status);
     record.duration_ms = Some(started.elapsed().as_millis() as u64);
-    ctx.app.metrics.request(&record.decision, Some("error"));
+    ctx.app.metrics.request(record.decision, Some("error"));
     ctx.app.logger.request(record);
     body::json(status, &serde_json::json!({ "error": message }))
 }

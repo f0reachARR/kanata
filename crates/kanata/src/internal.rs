@@ -11,7 +11,7 @@ use kanata_policy::{BlockReason, Effective};
 
 use crate::body;
 use crate::handler::bytes_response;
-use crate::log::{RequestPhase, RequestRecord};
+use crate::log::{Decision, RequestPhase, RequestRecord};
 use crate::proxy::ConnCtx;
 use crate::rewrite::strip_hop_by_hop;
 use crate::settings::Forward;
@@ -51,7 +51,7 @@ pub async fn handle(
     started: Instant,
 ) -> Response<Body> {
     let app = &ctx.app;
-    record.decision = "internal".into();
+    record.decision = Decision::Internal;
     record.phase = RequestPhase::Finished;
     let path = req.uri().path().to_string();
     let response = match (req.method().as_str(), path.as_str()) {
@@ -115,7 +115,7 @@ pub async fn handle(
 /// The refusal for a connection whose client cannot use the proxy's endpoints.
 fn refused(record: &mut RequestRecord, reason: BlockReason) -> Response<Body> {
     record.phase = RequestPhase::Blocked;
-    record.decision = "blocked".into();
+    record.decision = Decision::Blocked;
     record.reason = Some(reason.as_str().into());
     let mut response = body::json(
         reason.status(),
@@ -135,7 +135,7 @@ pub async fn forward(
     mut record: RequestRecord,
     started: Instant,
 ) -> Response<Body> {
-    record.decision = "internal".into();
+    record.decision = Decision::Internal;
     record.phase = RequestPhase::Finished;
     let response = match current(ctx) {
         Ok((client, _)) => send_forward(req, target, &client, &mut record).await,
