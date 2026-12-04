@@ -185,8 +185,15 @@ impl Owned {
                 "the broker changed the method, host or path of the request",
             ));
         }
+        // Compared whole: a host with `?` in it would make the bases above shorter than this.
         let prefix = format!("https://{}", self.host);
-        Ok(rewritten.url[prefix.len()..].to_string())
+        rewritten
+            .url
+            .strip_prefix(&prefix)
+            .map(str::to_string)
+            .ok_or_else(|| {
+                Failure::failed("the broker changed the method, host or path of the request")
+            })
     }
 }
 
@@ -454,5 +461,55 @@ mod hop_by_hop_tests {
         let mut left: Vec<_> = headers.keys().map(|n| n.as_str()).collect();
         left.sort();
         assert_eq!(left, ["content-length", "content-type"]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn owned(host: &str, path_and_query: &str) -> Owned {
+        Owned {
+            source: "b".into(),
+            reference: "r".into(),
+            client: "c".into(),
+            rule: "rule".into(),
+            kind: RewriteKind::Sign,
+            placeholders: BTreeMap::new(),
+            host: host.into(),
+            allow_private: false,
+            method: "GET".into(),
+            path_and_query: path_and_query.into(),
+            headers: vec![],
+            body: vec![],
+        }
+    }
+
+    fn rewritten(url: &str) -> HttpRequestMessage {
+        HttpRequestMessage {
+            method: "GET".into(),
+            url: url.into(),
+            headers: vec![],
+            body: vec![],
+        }
+    }
+
+    /// Only the query may change; a short URL is refused, not cut out of bounds.
+    #[test]
+    fn checks_the_brokers_request() {
+        let o = owned("api.example", "/x?a=1");
+        assert_eq!(
+            o.check_request(&rewritten("https://api.example/x?a=2"))
+                .ok()
+                .as_deref(),
+            Some("/x?a=2")
+        );
+        assert!(
+            o.check_request(&rewritten("https://api.example/y"))
+                .is_err()
+        );
+        // The part before `?` is the same, but the URL is shorter than the host.
+        let o = owned("a?b.example", "/x");
+        assert!(o.check_request(&rewritten("https://a?z")).is_err());
     }
 }
