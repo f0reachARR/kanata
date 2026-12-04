@@ -32,6 +32,10 @@ macro_rules! labels {
         }
 
         impl $name {
+            /// Every value, in declaration order.
+            #[allow(dead_code, reason = "not every label set is listed")]
+            pub const ALL: &[Self] = &[$(Self::$variant,)+];
+
             pub fn as_str(self) -> &'static str {
                 match self {
                     $(Self::$variant => $text,)+

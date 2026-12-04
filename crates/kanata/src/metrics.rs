@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::log::{Decision, DnsDecision, labels};
+use crate::state::conns::OpenKind;
 
 labels! {
     /// How a secret was obtained for a request.
@@ -118,7 +119,7 @@ impl Metrics {
     pub fn render(
         &self,
         clients: usize,
-        connections: &std::collections::HashMap<&'static str, usize>,
+        connections: &std::collections::HashMap<OpenKind, usize>,
     ) -> String {
         let mut out = String::new();
         let _ = writeln!(out, "# TYPE kanata_generation gauge");
@@ -130,7 +131,7 @@ impl Metrics {
         let _ = writeln!(out, "# TYPE kanata_clients gauge");
         let _ = writeln!(out, "kanata_clients {clients}");
         let _ = writeln!(out, "# TYPE kanata_connections gauge");
-        for kind in ["http", "passthrough", "tunnel", "websocket"] {
+        for kind in OpenKind::ALL {
             let _ = writeln!(
                 out,
                 "kanata_connections{{kind=\"{kind}\"}} {}",
@@ -186,13 +187,16 @@ mod tests {
         m.secret("vault", SecretFetch::Cached, Duration::ZERO);
         m.secret("vault", SecretFetch::Failed, Duration::ZERO);
         m.dns(DnsDecision::RateLimited);
-        let out = m.render(0, &Default::default());
+        let connections = std::collections::HashMap::from([(OpenKind::WebSocket, 3)]);
+        let out = m.render(0, &connections);
         for line in [
             "kanata_requests_total{decision=\"blocked\",reason=\"not-allowed\"} 2",
             "kanata_requests_total{decision=\"allowed\",reason=\"\"} 1",
             "kanata_secret_fetches_total{source=\"vault\",result=\"cached\"} 1",
             "kanata_secret_fetches_total{source=\"vault\",result=\"failed\"} 1",
             "kanata_dns_queries_total{result=\"rate-limited\"} 1",
+            "kanata_connections{kind=\"websocket\"} 3",
+            "kanata_connections{kind=\"http\"} 0",
         ] {
             assert!(out.lines().any(|l| l == line), "{line}\n{out}");
         }

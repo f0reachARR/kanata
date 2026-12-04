@@ -16,6 +16,28 @@ struct ConnEntry {
     cancel: CancellationToken,
 }
 
+crate::log::labels! {
+    /// The kinds of open connections, as counted in the metrics.
+    pub enum OpenKind {
+        #[default]
+        Http = "http",
+        Passthrough = "passthrough",
+        Tunnel = "tunnel",
+        WebSocket = "websocket",
+    }
+}
+
+impl OpenKind {
+    fn of(conn: &OpenConnection) -> Self {
+        match conn {
+            OpenConnection::Http => Self::Http,
+            OpenConnection::Passthrough { .. } => Self::Passthrough,
+            OpenConnection::Tunnel { .. } => Self::Tunnel,
+            OpenConnection::WebSocket { .. } => Self::WebSocket,
+        }
+    }
+}
+
 /// Open connections.
 #[derive(Default)]
 pub struct Registry {
@@ -75,16 +97,10 @@ impl Registry {
         self.conns.lock().expect("lock").len()
     }
 
-    pub fn count_by_kind(&self) -> HashMap<&'static str, usize> {
+    pub fn count_by_kind(&self) -> HashMap<OpenKind, usize> {
         let mut out = HashMap::new();
         for c in self.conns.lock().expect("lock").values() {
-            let kind = match c.kind {
-                OpenConnection::Http => "http",
-                OpenConnection::Passthrough { .. } => "passthrough",
-                OpenConnection::Tunnel { .. } => "tunnel",
-                OpenConnection::WebSocket { .. } => "websocket",
-            };
-            *out.entry(kind).or_default() += 1;
+            *out.entry(OpenKind::of(&c.kind)).or_default() += 1;
         }
         out
     }
