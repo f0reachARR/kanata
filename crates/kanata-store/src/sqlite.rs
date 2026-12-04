@@ -63,6 +63,29 @@ impl From<rusqlite::Error> for Error {
     }
 }
 
+/// The `kind` column of `events`. Queries about configurations only write `'config'` in their
+/// SQL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EventKind {
+    Config,
+    Refresh,
+}
+
+impl EventKind {
+    const ALL: [Self; 2] = [Self::Config, Self::Refresh];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Config => "config",
+            Self::Refresh => "refresh",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == text)
+    }
+}
+
 fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -262,13 +285,13 @@ impl Store for SqliteStore {
     async fn post(&self, event: Event) -> Result<u64> {
         let (kind, detail) = match event {
             Event::Config => return Err(Error::Backend("use commit for configurations".into())),
-            Event::RefreshSecret(name) => ("refresh", name),
+            Event::RefreshSecret(name) => (EventKind::Refresh, name),
         };
         let latest = self.latest.clone();
         self.with(move |conn| {
             conn.execute(
                 "INSERT INTO events (kind, at, detail) VALUES (?1, ?2, ?3)",
-                params![kind, now(), detail],
+                params![kind.as_str(), now(), detail],
             )?;
             // Old non-configuration events are not needed once seen.
             conn.execute(
@@ -300,10 +323,9 @@ impl Store for SqliteStore {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows
                 .into_iter()
-                .filter_map(|(seq, kind, detail)| match kind.as_str() {
-                    "config" => Some((seq, Event::Config)),
-                    "refresh" => Some((seq, Event::RefreshSecret(detail))),
-                    _ => None,
+                .filter_map(|(seq, kind, detail)| match EventKind::parse(&kind)? {
+                    EventKind::Config => Some((seq, Event::Config)),
+                    EventKind::Refresh => Some((seq, Event::RefreshSecret(detail))),
                 })
                 .collect())
         })
