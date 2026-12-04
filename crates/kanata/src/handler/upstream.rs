@@ -252,23 +252,31 @@ pub(super) fn relay_upgrade(
         // Registered first and checked again: a configuration applied since the decision
         // closes it.
         let guard = app2.conns.register(record.client.clone(), source, kind);
-        if !app2.conns.recheck(&guard, &app2.snapshot(), now_unix()) {
-            return;
+        // Every way out is logged as finished, with why it ended early.
+        let result = async {
+            if !app2.conns.recheck(&guard, &app2.snapshot(), now_unix()) {
+                return Some("the configuration changed".to_string());
+            }
+            let both = async { (downstream.await, upstream_upgrade.await) };
+            let upgraded = tokio::select! {
+                r = both => r,
+                _ = guard.cancel.cancelled() => {
+                    return Some("closed by a configuration change".into());
+                }
+            };
+            let (down, up) = match upgraded {
+                (Ok(down), Ok(up)) => (down, up),
+                (Err(e), _) => return Some(format!("client upgrade failed: {e}")),
+                (_, Err(e)) => return Some(format!("upstream upgrade failed: {e}")),
+            };
+            let mut down = hyper_util::rt::TokioIo::new(down);
+            let mut up = hyper_util::rt::TokioIo::new(up);
+            tokio::select! {
+                r = tokio::io::copy_bidirectional(&mut down, &mut up) => r.err().map(|e| e.to_string()),
+                _ = guard.cancel.cancelled() => Some("closed by a configuration change".into()),
+            }
         }
-        let both = async { (downstream.await, upstream_upgrade.await) };
-        let upgraded = tokio::select! {
-            r = both => r,
-            _ = guard.cancel.cancelled() => return,
-        };
-        let (Ok(down), Ok(up)) = upgraded else {
-            return;
-        };
-        let mut down = hyper_util::rt::TokioIo::new(down);
-        let mut up = hyper_util::rt::TokioIo::new(up);
-        let result = tokio::select! {
-            r = tokio::io::copy_bidirectional(&mut down, &mut up) => r.err().map(|e| e.to_string()),
-            _ = guard.cancel.cancelled() => Some("closed by a configuration change".into()),
-        };
+        .await;
         record.phase = "finished";
         record.error = result;
         record.duration_ms = Some(started.elapsed().as_millis() as u64);
