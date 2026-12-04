@@ -1,6 +1,7 @@
 //! Where the admin API listens, and who is calling.
 
 use super::*;
+use crate::server::Tasks;
 
 /// Who called: the peer of the Unix socket, or the certificate of a mutual TLS caller.
 #[derive(Clone, Debug, Default)]
@@ -67,7 +68,7 @@ impl Peer {
 }
 
 /// Serves the admin API on a Unix socket readable only by the owner.
-pub async fn serve(app: Arc<App>, path: &Path) -> anyhow::Result<()> {
+pub async fn serve(app: Arc<App>, path: &Path, tasks: &mut Tasks) -> anyhow::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -90,7 +91,7 @@ pub async fn serve(app: Arc<App>, path: &Path) -> anyhow::Result<()> {
     let listener = result?;
     tracing::info!(socket = %path.display(), "serving the admin API");
     let router = routes().with_state(app);
-    tokio::spawn(async move {
+    tasks.spawn("admin API", async move {
         if let Err(error) = axum::serve(
             listener,
             router.into_make_service_with_connect_info::<Peer>(),
@@ -162,13 +163,14 @@ fn admin_tls(settings: &crate::settings::Admin) -> anyhow::Result<rustls::Server
 pub async fn serve_tls(
     app: Arc<App>,
     addr: std::net::SocketAddr,
+    tasks: &mut Tasks,
 ) -> anyhow::Result<std::net::SocketAddr> {
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(admin_tls(&app.settings.admin)?));
     let tcp = tokio::net::TcpListener::bind(addr).await?;
     let local = tcp.local_addr()?;
     let (tx, rx) = tokio::sync::mpsc::channel(64);
     let deadline = app.settings.limits.handshake_timeout.0;
-    tokio::spawn(async move {
+    tasks.spawn("admin TLS accept", async move {
         loop {
             let (stream, peer) = match tcp.accept().await {
                 Ok(accepted) => accepted,
@@ -194,7 +196,7 @@ pub async fn serve_tls(
     tracing::info!(addr = %local, "serving the admin API over mutual TLS");
     let router = routes().with_state(app);
     let listener = TlsListener { rx, local };
-    tokio::spawn(async move {
+    tasks.spawn("admin API over TLS", async move {
         if let Err(error) = axum::serve(
             listener,
             router.into_make_service_with_connect_info::<Peer>(),

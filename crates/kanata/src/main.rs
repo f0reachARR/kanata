@@ -319,8 +319,7 @@ fn nft_rules(
 
 async fn run(path: PathBuf) -> Result<()> {
     let settings = Settings::load(&path)?;
-    let running = server::start(settings).await?;
-    let app = running.app;
+    let server::Running { app, mut tasks, .. } = server::start(settings).await?;
 
     // SIGHUP reopens the logs and, in static mode, reloads the configuration file. The streams
     // are made once, so that a signal arriving during a reload is kept for the next turn.
@@ -328,6 +327,9 @@ async fn run(path: PathBuf) -> Result<()> {
     let mut hup = signal(SignalKind::hangup())?;
     let mut term = signal(SignalKind::terminate())?;
     let mut int = signal(SignalKind::interrupt())?;
+    // A task that should run as long as the proxy ended: exit with an error rather than serve
+    // stale state (or nothing) while looking ready.
+    let mut failed = None;
     loop {
         tokio::select! {
             _ = hup.recv() => {
@@ -337,6 +339,11 @@ async fn run(path: PathBuf) -> Result<()> {
             }
             _ = term.recv() => break,
             _ = int.recv() => break,
+            error = tasks.stopped() => {
+                tracing::error!("{error}; shutting down");
+                failed = Some(error);
+                break;
+            }
         }
     }
     tracing::info!("shutting down");
@@ -348,5 +355,8 @@ async fn run(path: PathBuf) -> Result<()> {
     {
         tracing::warn!("exchanges still running at shutdown");
     }
-    Ok(())
+    match failed {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }

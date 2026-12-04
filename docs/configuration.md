@@ -90,6 +90,11 @@ to = "unix:/run/chloe/ask.sock"
 also reloaded when it changes). A file that does not validate is reported and the running
 configuration is kept; at startup it stops the proxy.
 
+`SIGTERM` and `SIGINT` stop the proxy, waiting up to 10 seconds for token exchanges in progress.
+If one of the proxy's own long-running parts stops (a listener fails, or watching the store or
+the configuration file panics), the proxy shuts down the same way and exits with an error, so that
+a supervisor restarts it rather than it serving stale state.
+
 ## Resources
 
 Resource names use lower-case letters, digits, `-` and `_`, up to 63 characters. Durations, here
