@@ -8,7 +8,6 @@ use kanata_policy::eval::{self, BlockReason, Blocked, Parts, Placeholder, Plan, 
 use kanata_policy::{Config, Effective};
 use kanata_secrets::{HttpAnswer, Outcome, ResolveRequest, Value};
 
-use crate::body::ReadBody;
 use crate::log::{Audit, Injected, RequestRecord, Skipped};
 use crate::metrics::SecretFetch;
 use crate::proxy::ConnCtx;
@@ -210,10 +209,11 @@ pub(super) async fn write_values(
     };
     let mut headers = std::mem::take(&mut p.headers);
     let mut path_and_query = std::mem::take(&mut p.path_and_query);
-    let mut body_bytes: Option<Vec<u8>> = match (&p.read, p.plan.touches_body()) {
-        (Some(ReadBody::Complete(b, _)), true) => Some(b.to_vec()),
-        _ => None,
-    };
+    let mut body_bytes: Option<Vec<u8>> = p
+        .body
+        .complete()
+        .filter(|_| p.plan.touches_body())
+        .map(|b| b.to_vec());
     let signing = signed.is_some();
     if let Some((pq, h, b)) = signed {
         path_and_query = pq;

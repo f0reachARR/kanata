@@ -11,25 +11,27 @@ pub(super) async fn send(
     started: Instant,
 ) -> Response<Body> {
     let app = &ctx.app;
+    let upgrade = p.upgrade();
     let mut builder = upstream_request(
         ctx,
         &p.parts.method,
         &w.path_and_query,
         &w.headers,
-        p.upgrade,
+        upgrade,
         w.body.is_some(),
         &p.host,
     );
-    let upstream_body = match (w.body, p.read, p.passthrough) {
-        (Some(changed), _, _) => {
+    let upstream_body = match (w.body, p.body) {
+        (Some(changed), _) => {
             builder = builder.header(http::header::CONTENT_LENGTH, changed.len());
             body::full(changed)
         }
-        (None, Some(ReadBody::Complete(b, trailers)), _) => body::with_trailers(b, trailers),
-        (None, Some(ReadBody::TooLarge(prefix, rest)), _) => body::prefixed(prefix, rest),
-        (None, Some(ReadBody::Empty), _) => body::empty(),
-        (None, None, Some(incoming)) => body::incoming(incoming),
-        (None, None, None) => body::empty(),
+        (None, RequestBody::Read(ReadBody::Complete(b, trailers))) => {
+            body::with_trailers(b, trailers)
+        }
+        (None, RequestBody::Read(ReadBody::TooLarge(prefix, rest))) => body::prefixed(prefix, rest),
+        (None, RequestBody::Read(ReadBody::Empty)) => body::empty(),
+        (None, RequestBody::Unread(incoming)) => body::incoming(incoming),
     };
     // The upstream's deadline starts once the request body has been sent: a long upload is not
     // the upstream being slow.
@@ -50,7 +52,7 @@ pub(super) async fn send(
         ctx,
         &p.host,
         p.allow_private,
-        p.upgrade,
+        upgrade,
         upstream_req,
         sent_rx,
     )

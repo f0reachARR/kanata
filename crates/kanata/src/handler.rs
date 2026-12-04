@@ -46,15 +46,35 @@ struct Planned {
     path_and_query: String,
     headers: Vec<(String, Vec<u8>)>,
     parts: http::request::Parts,
-    /// The body as read for inspection, or the body to pass on as it comes.
-    read: Option<ReadBody>,
-    passthrough: Option<Incoming>,
+    body: RequestBody,
     placeholders: Arc<Vec<Placeholder>>,
     plan: Plan,
     allow_private: bool,
     /// A WebSocket upgrade, which may take the connection over.
-    upgrade: bool,
     downstream_upgrade: Option<OnUpgrade>,
+}
+
+impl Planned {
+    /// Whether the request is a WebSocket upgrade.
+    fn upgrade(&self) -> bool {
+        self.downstream_upgrade.is_some()
+    }
+}
+
+/// The request body: read for inspection, or passed on as it comes.
+enum RequestBody {
+    Read(ReadBody),
+    Unread(Incoming),
+}
+
+impl RequestBody {
+    /// The whole body, when it was read completely.
+    fn complete(&self) -> Option<&bytes::Bytes> {
+        match self {
+            Self::Read(ReadBody::Complete(b, _)) => Some(b),
+            _ => None,
+        }
+    }
 }
 
 /// The request to send, with the real values written.
@@ -142,7 +162,7 @@ pub async fn handle(ctx: Arc<ConnCtx>, req: Request<Incoming>) -> Response<Body>
     let upgrade = req.method() == http::Method::GET && is_websocket(req.headers());
     let downstream_upgrade = upgrade.then(|| hyper::upgrade::on(&mut req));
     let (parts, incoming) = req.into_parts();
-    let (read, passthrough) = match read_body(&app, &effective, incoming).await {
+    let body = match read_body(&app, &effective, incoming).await {
         Ok(r) => r,
         Err(error) => {
             record.error = Some(format!("read the request body: {error}"));
@@ -159,11 +179,11 @@ pub async fn handle(ctx: Arc<ConnCtx>, req: Request<Incoming>) -> Response<Body>
             );
         }
     };
-    let view = match &read {
-        Some(ReadBody::Empty) => BodyView::Empty,
-        Some(ReadBody::Complete(b, _)) => BodyView::Complete(b),
-        Some(ReadBody::TooLarge(..)) => BodyView::TooLarge,
-        None => BodyView::Skipped,
+    let view = match &body {
+        RequestBody::Read(ReadBody::Empty) => BodyView::Empty,
+        RequestBody::Read(ReadBody::Complete(b, _)) => BodyView::Complete(b),
+        RequestBody::Read(ReadBody::TooLarge(..)) => BodyView::TooLarge,
+        RequestBody::Unread(_) => BodyView::Skipped,
     };
     record.body_scanned = matches!(view, BodyView::Complete(_) | BodyView::Empty);
     let placeholders = if effective.slots.is_empty() {
@@ -197,12 +217,10 @@ pub async fn handle(ctx: Arc<ConnCtx>, req: Request<Incoming>) -> Response<Body>
         path_and_query,
         headers,
         parts,
-        read,
-        passthrough,
+        body,
         placeholders,
         plan,
         allow_private,
-        upgrade,
         downstream_upgrade,
     };
     forward(&ctx, planned, record, started).await
@@ -340,10 +358,7 @@ async fn forward(
             method: p.method.clone(),
             path_and_query: p.path_and_query.clone(),
             headers: p.headers.clone(),
-            body: match &p.read {
-                Some(ReadBody::Complete(b, _)) => b.to_vec(),
-                _ => Vec::new(),
-            },
+            body: p.body.complete().map(|b| b.to_vec()).unwrap_or_default(),
         };
         match rewrite_owned(ctx, record, rw.kind, owned, head_only, started).await {
             Ok((r, s)) => {
@@ -375,9 +390,9 @@ async fn read_body(
     app: &App,
     effective: &Effective,
     incoming: Incoming,
-) -> Result<(Option<ReadBody>, Option<Incoming>), body::ReadError> {
+) -> Result<RequestBody, body::ReadError> {
     if !effective.needs_body() {
-        return Ok((None, Some(incoming)));
+        return Ok(RequestBody::Unread(incoming));
     }
     let read = body::read_limited(
         incoming,
@@ -386,5 +401,5 @@ async fn read_body(
         app.settings.limits.idle_timeout.0,
     )
     .await?;
-    Ok((Some(read), None))
+    Ok(RequestBody::Read(read))
 }
