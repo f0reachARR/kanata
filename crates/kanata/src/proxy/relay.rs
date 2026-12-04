@@ -13,6 +13,22 @@ use crate::log::ConnectionRecord;
 use crate::state::{App, now_unix};
 use kanata_policy::eval::OpenConnection;
 
+/// How a connection is relayed; the check against later configurations expects the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RelayKind {
+    Passthrough,
+    Tunnel,
+}
+
+impl RelayKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Passthrough => "passthrough",
+            Self::Tunnel => "tunnel",
+        }
+    }
+}
+
 pub(super) struct RelayTarget {
     pub(super) client: Option<String>,
     pub(super) source: IpAddr,
@@ -20,7 +36,7 @@ pub(super) struct RelayTarget {
     pub(super) port: u16,
     pub(super) rule: String,
     pub(super) allow_private: bool,
-    pub(super) kind: &'static str,
+    pub(super) kind: RelayKind,
 }
 
 /// Relays a connection without looking at it (`passthrough`, `tunnel`).
@@ -33,7 +49,7 @@ pub(super) async fn relay(
     let started = Instant::now();
     let mut record = ConnectionRecord {
         phase: "open",
-        kind: target.kind,
+        kind: target.kind.as_str(),
         client: target.client.clone(),
         source: target.source.to_string(),
         generation: app.generation(),
@@ -45,16 +61,10 @@ pub(super) async fn relay(
     };
     // Registered before connecting, and checked again against the current snapshot: a
     // configuration applied since the decision (or while connecting) closes it.
-    let kind = if target.kind == "tunnel" {
-        OpenConnection::Tunnel {
-            host: target.host.clone(),
-            port: target.port,
-        }
-    } else {
-        OpenConnection::Passthrough {
-            host: target.host.clone(),
-            port: target.port,
-        }
+    let (host, port) = (target.host.clone(), target.port);
+    let kind = match target.kind {
+        RelayKind::Tunnel => OpenConnection::Tunnel { host, port },
+        RelayKind::Passthrough => OpenConnection::Passthrough { host, port },
     };
     let guard = app
         .conns

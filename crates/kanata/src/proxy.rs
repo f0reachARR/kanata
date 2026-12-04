@@ -29,7 +29,7 @@ mod sniff;
 pub use sniff::Prefixed;
 
 use http::serve_http;
-use relay::{RelayTarget, relay};
+use relay::{RelayKind, RelayTarget, relay};
 use sniff::{read_client_hello, read_more};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,7 +249,7 @@ async fn handle(
                         port,
                         rule: rule.id.clone(),
                         allow_private: rule.allow_private,
-                        kind: "tunnel",
+                        kind: RelayKind::Tunnel,
                     },
                 )
                 .await;
@@ -298,30 +298,32 @@ async fn handle(
                 .as_deref()
                 .is_some_and(|d| normalize_host(d) != name);
             if !mismatch {
-                match effective.connection(Some(&name), port) {
-                    Connection::Passthrough(rule) | Connection::Tunnel(rule) => {
-                        return relay(
-                            app.clone(),
-                            stream,
-                            Bytes::from(buf),
-                            RelayTarget {
-                                client: client.clone(),
-                                source,
-                                host: name,
-                                port,
-                                rule: rule.id.clone(),
-                                allow_private: rule.allow_private,
-                                kind: "passthrough",
-                            },
-                        )
-                        .await;
-                    }
+                let relayed = match effective.connection(Some(&name), port) {
+                    Connection::Passthrough(rule) => Some((RelayKind::Passthrough, rule)),
+                    Connection::Tunnel(rule) => Some((RelayKind::Tunnel, rule)),
                     Connection::Blocked(b) if port != 443 => {
                         app.metrics.request("blocked", Some(b.reason.as_str()));
                         app.logger.connection(record("blocked", Some(&name), &b));
                         return Ok(());
                     }
-                    _ => {}
+                    _ => None,
+                };
+                if let Some((kind, rule)) = relayed {
+                    return relay(
+                        app.clone(),
+                        stream,
+                        Bytes::from(buf),
+                        RelayTarget {
+                            client: client.clone(),
+                            source,
+                            host: name,
+                            port,
+                            rule: rule.id.clone(),
+                            allow_private: rule.allow_private,
+                            kind,
+                        },
+                    )
+                    .await;
                 }
             }
         }
