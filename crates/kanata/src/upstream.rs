@@ -336,7 +336,8 @@ impl Upstream {
 
 /// Asks an HTTP proxy to connect to an address with `CONNECT`.
 async fn connect_via_proxy(proxy: &str, addr: SocketAddr) -> std::io::Result<TcpStream> {
-    let proxy_addr = proxy.trim_start_matches("http://").trim_end_matches('/');
+    let proxy_addr = proxy.strip_prefix("http://").unwrap_or(proxy);
+    let proxy_addr = proxy_addr.strip_suffix('/').unwrap_or(proxy_addr);
     let mut stream = TcpStream::connect(proxy_addr).await?;
     let target = addr.to_string();
     stream
