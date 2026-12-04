@@ -445,7 +445,7 @@ fn chooses_secrets_by_keys() {
         .header("x-cybozu-api-token", token)
         .json(r#"{"app": 1, "app": 34}"#);
     let plan = req.run(&e).unwrap();
-    assert_eq!(plan.key_notes[0].reason, "duplicate-key");
+    assert_eq!(plan.key_notes[0].reason, KeyFailure::DuplicateKey);
     // Outside the inject rule's paths the host is not allowed either.
     let req = Req::https("a.cybozu.com", "/other").header("x-cybozu-api-token", token);
     assert_eq!(req.run(&e), Err(BlockReason::NotAllowed));

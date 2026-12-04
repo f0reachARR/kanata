@@ -254,12 +254,31 @@ pub struct PlanItem {
     pub placeholder: String,
 }
 
-/// Why a key could not be taken out.
+crate::labels! {
+    /// Why a key could not be taken out.
+    pub enum KeyFailure {
+        /// No source had a value (or the value was too long or not text).
+        Missing = "missing",
+        /// The key appears more than once.
+        DuplicateKey = "duplicate-key",
+        NoBody = "no-body",
+        /// The body is larger than the scan limit.
+        TooLarge = "too-large",
+        /// The body has a content encoding.
+        Encoded = "encoded",
+        /// The body is not of a JSON type.
+        NotJson = "not-json",
+        /// The body is not a JSON object.
+        InvalidJson = "invalid-json",
+    }
+}
+
+/// A key that could not be taken out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct KeyNote {
     pub inject: String,
     pub key: String,
-    pub reason: &'static str,
+    pub reason: KeyFailure,
 }
 
 /// Which placeholders to replace and with which secrets.
