@@ -224,6 +224,19 @@ pub fn print_report(body: &Value) -> bool {
     !errors.is_empty()
 }
 
+/// Prints the report of `/v1/validate`; true when it found no errors. Other answers (the store
+/// unavailable, a bad request) carry no report and are errors.
+fn validation_reply(reply: &Reply) -> Result<bool> {
+    match reply.status {
+        200 => Ok(!print_report(&reply.body)),
+        422 => {
+            print_report(&reply.body);
+            Ok(false)
+        }
+        status => bail!("{status}: {}", reply.body),
+    }
+}
+
 pub async fn validate(client: &AdminClient, path: &Path) -> Result<bool> {
     let config = read_config(path)?;
     let reply = client
@@ -234,11 +247,11 @@ pub async fn validate(client: &AdminClient, path: &Path) -> Result<bool> {
             Some(json!({ "config": config })),
         )
         .await?;
-    let failed = print_report(&reply.body);
-    if !failed {
+    let ok = validation_reply(&reply)?;
+    if ok {
         eprintln!("{} is valid", path.display());
     }
-    Ok(!failed)
+    Ok(ok)
 }
 
 /// Validates without a running proxy, using the settings file for proxy-wide settings.
@@ -285,7 +298,7 @@ pub async fn diff(client: &AdminClient, path: &Path) -> Result<bool> {
     let reply = client
         .request("POST", "/v1/validate", &[], Some(json!({ "config": new })))
         .await?;
-    Ok(!print_report(&reply.body))
+    validation_reply(&reply)
 }
 
 pub async fn apply(client: &AdminClient, path: &Path, dry_run: bool) -> Result<bool> {
@@ -370,7 +383,15 @@ pub async fn eval(
     let reply = client
         .request("POST", "/v1/evaluate", &[], Some(input))
         .await?;
-    print_json(&reply.body);
+    match reply.status {
+        200 => print_json(&reply.body),
+        // The configuration given with --config has errors.
+        422 => {
+            print_report(&reply.body);
+            bail!("the configuration is not valid");
+        }
+        status => bail!("{status}: {}", reply.body),
+    }
     Ok(())
 }
 
