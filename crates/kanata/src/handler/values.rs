@@ -6,7 +6,7 @@ use std::time::Instant;
 use http::Response;
 use kanata_policy::eval::{self, BlockReason, Blocked, Parts, Placeholder, Plan, PlanItem};
 use kanata_policy::{Config, Effective};
-use kanata_secrets::{HttpAnswer, Outcome, ResolveRequest, Value};
+use kanata_secrets::{FetchError, HttpAnswer, Outcome, ResolveRequest, Value};
 
 use crate::log::{Audit, Injected, RequestRecord, Skipped};
 use crate::metrics::SecretFetch;
@@ -127,8 +127,13 @@ pub(super) async fn fetch_values(
                     error: Some(error.to_string()),
                 });
                 let reason = match error {
-                    kanata_secrets::FetchError::RateLimited => BlockReason::RateLimited,
-                    _ => BlockReason::SecretUnavailable,
+                    FetchError::RateLimited => BlockReason::RateLimited,
+                    FetchError::NotFound
+                    | FetchError::Denied
+                    | FetchError::Timeout
+                    | FetchError::Busy
+                    | FetchError::UnknownSource(_)
+                    | FetchError::Failed(_) => BlockReason::SecretUnavailable,
                 };
                 failure.get_or_insert((reason, format!("{}: {error}", item.secret)));
                 values.push(None);

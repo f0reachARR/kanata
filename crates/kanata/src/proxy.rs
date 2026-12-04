@@ -266,7 +266,8 @@ async fn handle(
                 app.logger.connection(refused(dns_name.as_deref(), &b));
                 return Ok(());
             }
-            _ => {}
+            // Decided once the SNI or the request is read.
+            Connection::Http | Connection::Passthrough(_) | Connection::Blocked(_) => {}
         }
     } else if let Some(b) = &blocked
         && port != 80
@@ -313,7 +314,7 @@ async fn handle(
                         app.logger.connection(refused(Some(&name), &b));
                         return Ok(());
                     }
-                    _ => None,
+                    Connection::Http | Connection::Blocked(_) => None,
                 };
                 if let Some((kind, rule)) = relayed {
                     return relay(

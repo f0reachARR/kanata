@@ -72,7 +72,7 @@ impl RequestBody {
     fn complete(&self) -> Option<&bytes::Bytes> {
         match self {
             Self::Read(ReadBody::Complete(b, _)) => Some(b),
-            _ => None,
+            Self::Read(ReadBody::Empty | ReadBody::TooLarge(..)) | Self::Unread(_) => None,
         }
     }
 }

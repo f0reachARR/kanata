@@ -11,6 +11,7 @@ use tokio::net::TcpStream;
 
 use crate::log::{ConnectionKind, ConnectionPhase, ConnectionRecord, Decision};
 use crate::state::{App, now_unix};
+use crate::upstream::UpstreamError;
 use kanata_policy::eval::OpenConnection;
 
 /// How a connection is relayed; the check against later configurations expects the same.
@@ -91,12 +92,16 @@ pub(super) async fn relay(
         Ok(u) => u,
         Err(error) => {
             let reason = match error {
-                crate::upstream::UpstreamError::Private(_) => {
+                UpstreamError::Private(_) => {
                     record.decision = Decision::Blocked;
                     record.reason = Some(BlockReason::PrivateAddress);
                     Some(BlockReason::PrivateAddress)
                 }
-                _ => None,
+                UpstreamError::Resolve(_)
+                | UpstreamError::Connect(_)
+                | UpstreamError::Tls(_)
+                | UpstreamError::Http(_)
+                | UpstreamError::Timeout => None,
             };
             app.metrics.request(record.decision, reason.map(Into::into));
             record.error = Some(error.to_string());
