@@ -322,9 +322,12 @@ async fn run(path: PathBuf) -> Result<()> {
     let running = server::start(settings).await?;
     let app = running.app;
 
-    // SIGHUP reopens the logs and, in static mode, reloads the configuration file.
-    let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    // SIGHUP reopens the logs and, in static mode, reloads the configuration file. The streams
+    // are made once, so that a signal arriving during a reload is kept for the next turn.
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut hup = signal(SignalKind::hangup())?;
+    let mut term = signal(SignalKind::terminate())?;
+    let mut int = signal(SignalKind::interrupt())?;
     loop {
         tokio::select! {
             _ = hup.recv() => {
@@ -333,7 +336,7 @@ async fn run(path: PathBuf) -> Result<()> {
                 source::reload(&app).await;
             }
             _ = term.recv() => break,
-            _ = tokio::signal::ctrl_c() => break,
+            _ = int.recv() => break,
         }
     }
     tracing::info!("shutting down");
