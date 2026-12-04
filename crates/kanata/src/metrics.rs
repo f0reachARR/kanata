@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::log::Decision;
+use crate::log::{Decision, DnsDecision};
 
 /// Upper bounds of the latency histogram, in seconds.
 const BUCKETS: &[f64] = &[0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0];
@@ -57,7 +57,7 @@ pub struct Metrics {
     /// (source, result) → count.
     secret_fetches: Mutex<BTreeMap<(String, String), u64>>,
     secret_latency: Mutex<Histogram>,
-    dns_queries: Mutex<BTreeMap<String, u64>>,
+    dns_queries: Mutex<BTreeMap<DnsDecision, u64>>,
 }
 
 impl Metrics {
@@ -93,12 +93,12 @@ impl Metrics {
         }
     }
 
-    pub fn dns(&self, result: &str) {
+    pub fn dns(&self, result: DnsDecision) {
         *self
             .dns_queries
             .lock()
             .expect("lock")
-            .entry(result.to_string())
+            .entry(result)
             .or_default() += 1;
     }
 

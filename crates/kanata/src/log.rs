@@ -95,6 +95,22 @@ labels! {
 }
 
 labels! {
+    /// What became of a DNS query. The last two are only counted: such queries are not logged.
+    pub enum DnsDecision {
+        Answered = "answered",
+        /// No address to give (another record type, a name the client cannot reach).
+        #[default]
+        Empty = "empty",
+        /// Not from a client.
+        Refused = "refused",
+        /// Asked of the upstream resolver (`resolve` mode).
+        Forwarded = "forwarded",
+        RateLimited = "rate-limited",
+        StoreUnavailable = "store-unavailable",
+    }
+}
+
+labels! {
     /// Where a relayed connection is when it is logged.
     pub enum ConnectionPhase {
         #[default]
@@ -135,11 +151,11 @@ impl Event {
         }
     }
 
-    pub fn decision(&self) -> &str {
+    pub fn decision(&self) -> &'static str {
         match self {
             Self::Request(r) => r.decision.as_str(),
             Self::Connection(r) => r.decision.as_str(),
-            Self::Dns(r) => &r.decision,
+            Self::Dns(r) => r.decision.as_str(),
         }
     }
 }
@@ -245,8 +261,7 @@ pub struct DnsRecord {
     pub source: String,
     pub name: String,
     pub qtype: String,
-    /// `answered`, `empty` or `refused`.
-    pub decision: String,
+    pub decision: DnsDecision,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
 }

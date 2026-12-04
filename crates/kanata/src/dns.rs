@@ -24,7 +24,7 @@ use kanata_store::Store;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, UdpSocket};
 
-use crate::log::{DnsRecord, Event};
+use crate::log::{DnsDecision, DnsRecord, Event};
 use crate::state::{App, now_unix};
 
 /// Names of IPv6 assignments carry this suffix in the store (one address per name and family).
@@ -434,7 +434,7 @@ pub async fn answer(
     }
     let source = source.to_canonical();
     if !app.config_ok() {
-        app.metrics.dns("store-unavailable");
+        app.metrics.dns(DnsDecision::StoreUnavailable);
         let mut response = Message::response(request.metadata.id, request.metadata.op_code);
         response.queries = request.queries.clone();
         response.metadata.response_code = ResponseCode::ServFail;
@@ -445,7 +445,7 @@ pub async fn answer(
     let (client, effective) = match (matched.name(), matched.effective()) {
         (Some(c), Some(e)) => (c.to_string(), e.clone()),
         _ => {
-            app.metrics.dns("refused");
+            app.metrics.dns(DnsDecision::Refused);
             // Logged within the rate of one client's queries, shared by every unknown source:
             // anything that reaches the listener (with any source address, over UDP) could
             // otherwise grow the log at packet rate.
@@ -465,7 +465,7 @@ pub async fn answer(
                     .first()
                     .map(|q| q.query_type().to_string())
                     .unwrap_or_default(),
-                decision: "refused".into(),
+                decision: DnsDecision::Refused,
                 answer: None,
             })));
             return None;
@@ -476,7 +476,7 @@ pub async fn answer(
     response.metadata.recursion_available = true;
     response.queries = request.queries.clone();
     if !limiter.allow(&client, app.settings.dns.rate_per_client) {
-        app.metrics.dns("rate-limited");
+        app.metrics.dns(DnsDecision::RateLimited);
         response.metadata.response_code = ResponseCode::Refused;
         return response.to_vec().ok();
     }
@@ -496,7 +496,7 @@ pub async fn answer(
         source: source.to_string(),
         name: name.clone(),
         qtype: qtype.to_string(),
-        decision: "empty".into(),
+        decision: DnsDecision::Empty,
         answer: None,
     };
     let mut add = |ip: IpAddr, record: &mut DnsRecord| {
@@ -507,7 +507,7 @@ pub async fn answer(
         response
             .answers
             .push(Record::from_rdata(question.name().clone(), ttl, rdata));
-        record.decision = "answered".into();
+        record.decision = DnsDecision::Answered;
         record.answer = Some(ip.to_string());
     };
     match app.settings.dns.mode {
@@ -536,8 +536,8 @@ pub async fn answer(
                 && matches!(qtype, RecordType::A | RecordType::AAAA | RecordType::CNAME)
                 && let Some(upstream) = app.settings.dns.upstream
             {
-                app.metrics.dns("forwarded");
-                record.decision = "forwarded".into();
+                app.metrics.dns(DnsDecision::Forwarded);
+                record.decision = DnsDecision::Forwarded;
                 app.logger.log(Event::Dns(Box::new(record)));
                 return match forward(upstream, query).await {
                     Ok(answer) => Some(answer),
@@ -558,7 +558,7 @@ pub async fn answer(
         }
         DnsMode::Off => return None,
     }
-    app.metrics.dns(&record.decision);
+    app.metrics.dns(record.decision);
     app.logger.log(Event::Dns(Box::new(record)));
     response.to_vec().ok()
 }
