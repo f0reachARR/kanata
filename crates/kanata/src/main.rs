@@ -178,6 +178,8 @@ fn main() -> Result<()> {
             anyhow::bail!("--admin-url needs --admin-ca, --admin-cert and --admin-key")
         }
     };
+    // A path segment of the admin API.
+    let segment = kanata_policy::path::encode_component;
     let ok = runtime.block_on(async {
         match cli.command {
             Command::Run { settings } => run(settings).await.map(|_| true),
@@ -209,7 +211,7 @@ fn main() -> Result<()> {
             .await
             .map(|_| true),
             Command::Effective { client: c } => {
-                cli::show(&admin()?, &format!("/v1/clients/{c}/effective"))
+                cli::show(&admin()?, &format!("/v1/clients/{}/effective", segment(&c)))
                     .await
                     .map(|_| true)
             }
@@ -234,7 +236,7 @@ fn main() -> Result<()> {
                 action: Some(SecretsAction::Refresh { name }),
             } => cli::post(
                 &admin()?,
-                &format!("/v1/secrets/{name}/refresh"),
+                &format!("/v1/secrets/{}/refresh", segment(&name)),
                 serde_json::json!({}),
             )
             .await
