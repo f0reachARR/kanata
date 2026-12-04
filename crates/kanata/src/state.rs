@@ -78,7 +78,6 @@ pub struct App {
     pub source_errors: Mutex<Vec<(String, String)>>,
 }
 impl App {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         settings: Settings,
         store: Arc<dyn Store>,

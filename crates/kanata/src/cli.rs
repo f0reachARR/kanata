@@ -333,7 +333,6 @@ pub async fn apply(client: &AdminClient, path: &Path, dry_run: bool) -> Result<b
 }
 
 /// Builds an evaluation request from a URL.
-#[allow(clippy::too_many_arguments)]
 pub async fn eval(
     client: &AdminClient,
     who: (Option<String>, Option<String>),
