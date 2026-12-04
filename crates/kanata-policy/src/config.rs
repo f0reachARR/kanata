@@ -731,6 +731,22 @@ profile = "p"
         assert_eq!(parse_rfc3339("2000-03-01T00:00:00.5Z"), Some(951_868_800));
         assert!(parse_rfc3339("2000-13-01T00:00:00Z").is_none());
         assert!(parse_rfc3339("yesterday").is_none());
+        assert_eq!(
+            parse_rfc3339("2000-02-29T00:00:00.25-01:30"),
+            Some(951_787_800)
+        );
+        // Signs inside the offset, offsets and days out of range.
+        for text in [
+            "1970-01-01T00:00:00+-5:00",
+            "1970-01-01T00:00:00++5:00",
+            "1970-01-01T00:00:00+99:99",
+            "1970-01-01T00:00:00+05:60",
+            "2001-02-29T00:00:00Z",
+            "2000-02-31T00:00:00Z",
+            "2000-04-31T00:00:00Z",
+        ] {
+            assert!(parse_rfc3339(text).is_none(), "{text}");
+        }
     }
 }
 
