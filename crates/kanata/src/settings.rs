@@ -318,6 +318,15 @@ impl Settings {
         if self.dns.mode == DnsMode::Resolve && self.dns.upstream.is_none() {
             anyhow::bail!("dns.mode = \"resolve\" needs dns.upstream");
         }
+        // The first and last addresses are not given out: at least two must remain.
+        if !matches!(self.dns.range, IpNet::V4(r) if r.prefix_len() <= 30) {
+            anyhow::bail!("dns.range must be an IPv4 range of /30 or larger");
+        }
+        if let Some(range6) = self.dns.range6
+            && !matches!(range6, IpNet::V6(r) if r.prefix_len() <= 126)
+        {
+            anyhow::bail!("dns.range6 must be an IPv6 range of /126 or larger");
+        }
         Ok(())
     }
 
@@ -371,6 +380,27 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// fake-ip ranges of the right family, with addresses to give out.
+    #[test]
+    fn checks_fake_ip_ranges() {
+        let check = |dns: &str| {
+            toml::from_str::<Settings>(&format!("state_dir = \"/x\"\n[dns]\n{dns}"))
+                .unwrap()
+                .check()
+        };
+        assert!(check("range = \"10.0.0.0/30\"").is_ok());
+        assert!(check("range6 = \"fd00::/64\"").is_ok());
+        for bad in [
+            "range = \"fd00::/64\"",
+            "range = \"10.0.0.1/32\"",
+            "range = \"10.0.0.0/31\"",
+            "range6 = \"10.0.0.0/8\"",
+            "range6 = \"fd00::1/128\"",
+        ] {
+            assert!(check(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn parses_settings() {

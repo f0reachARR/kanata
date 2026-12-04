@@ -40,8 +40,8 @@ metrics = "127.0.0.1:9090"         # /healthz, /readyz, /metrics
 [dns]
 mode = "fake-ip"            # "fake-ip", "resolve" or "off" (default)
 listen = ["10.250.0.1:53"]
-range = "198.18.0.0/15"     # fake-ip addresses for IPv4
-# range6 = "fd00:198::/64"  # AAAA is answered only with an IPv6 range
+range = "198.18.0.0/15"     # fake-ip addresses for IPv4 (/30 or larger)
+# range6 = "fd00:198::/64"  # AAAA is answered only with an IPv6 range (/126 or larger)
 ttl = 60
 max_per_client = 4096       # addresses per client and family; the least recently used is reused (0: no limit)
 rate_per_client = 100.0     # queries per second
