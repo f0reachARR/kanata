@@ -371,7 +371,7 @@ impl<'a> ClientMatch<'a> {
     pub fn effective(&self) -> Option<&Arc<Effective>> {
         match self {
             Self::Client(c) => Some(&c.effective),
-            _ => None,
+            Self::Expired(_) | Self::Unknown => None,
         }
     }
 }
@@ -411,7 +411,8 @@ impl Snapshot {
         match self.client_for(source, now_unix) {
             ClientMatch::Client(c) if Some(c.name.as_str()) == client => Ok(&c.effective),
             ClientMatch::Expired(_) => Err(BlockReason::ClientExpired),
-            _ => Err(BlockReason::ClientUnknown),
+            // Another client's address, or no client's.
+            ClientMatch::Client(_) | ClientMatch::Unknown => Err(BlockReason::ClientUnknown),
         }
     }
 

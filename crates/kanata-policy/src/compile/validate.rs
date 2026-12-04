@@ -123,7 +123,8 @@ fn validate_source(
                 );
             }
         }
-        _ => {}
+        SourceType::AwsSsm | SourceType::AwsSecretsmanager | SourceType::File | SourceType::Env => {
+        }
     }
 }
 
@@ -161,7 +162,12 @@ fn validate_secret(
         SourceType::Env if !has_prefix(&settings.env_refs, &secret.reference) => {
             report.error(env_not_allowed(&res, &secret.reference));
         }
-        _ => {}
+        SourceType::File
+        | SourceType::Env
+        | SourceType::AwsSsm
+        | SourceType::AwsSecretsmanager
+        | SourceType::OnePasswordConnect
+        | SourceType::Grpc => {}
     }
     if secret.field.is_some() && source.kind != SourceType::AwsSecretsmanager {
         report.error(

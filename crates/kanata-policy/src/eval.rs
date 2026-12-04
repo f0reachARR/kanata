@@ -72,7 +72,20 @@ impl BlockReason {
             | Self::StoreUnavailable
             | Self::RewriteBusy => 503,
             Self::RewriteFailed => 502,
-            _ => 403,
+            Self::NotAllowed
+            | Self::PathDenied
+            | Self::BadPath
+            | Self::NoSni
+            | Self::SniHostMismatch
+            | Self::PlaceholderToUnboundHost
+            | Self::Unsignable
+            | Self::ClientUnknown
+            | Self::ClientExpired
+            | Self::PrivateAddress
+            | Self::DnsHostMismatch
+            | Self::DirectIp
+            | Self::UnscannableBody
+            | Self::RewriteRequired => 403,
         }
     }
 }

@@ -33,7 +33,7 @@ impl<'r> Scan<'r> {
     fn readable_body(&self) -> Option<&'r [u8]> {
         match self.body {
             Body::Complete(b) if !self.encoded => Some(b),
-            _ => None,
+            Body::Complete(_) | Body::Empty | Body::TooLarge | Body::Skipped => None,
         }
     }
 }
@@ -216,7 +216,7 @@ impl Effective {
             Body::Complete(_) if scan.encoded && rw.kind == RewriteKind::Exchange => {
                 return refuse();
             }
-            _ => {}
+            Body::Complete(_) | Body::Empty => {}
         }
         let index = self
             .rewrites
