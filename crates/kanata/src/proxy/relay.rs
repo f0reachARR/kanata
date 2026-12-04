@@ -9,7 +9,7 @@ use bytes::Bytes;
 use kanata_policy::eval::BlockReason;
 use tokio::net::TcpStream;
 
-use crate::log::{ConnectionPhase, ConnectionRecord, Decision};
+use crate::log::{ConnectionKind, ConnectionPhase, ConnectionRecord, Decision};
 use crate::state::{App, now_unix};
 use kanata_policy::eval::OpenConnection;
 
@@ -20,11 +20,11 @@ pub(super) enum RelayKind {
     Tunnel,
 }
 
-impl RelayKind {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Passthrough => "passthrough",
-            Self::Tunnel => "tunnel",
+impl From<RelayKind> for ConnectionKind {
+    fn from(kind: RelayKind) -> Self {
+        match kind {
+            RelayKind::Passthrough => Self::Passthrough,
+            RelayKind::Tunnel => Self::Tunnel,
         }
     }
 }
@@ -49,7 +49,7 @@ pub(super) async fn relay(
     let started = Instant::now();
     let mut record = ConnectionRecord {
         phase: ConnectionPhase::Open,
-        kind: target.kind.as_str(),
+        kind: target.kind.into(),
         client: target.client.clone(),
         source: target.source.to_string(),
         generation: app.generation(),

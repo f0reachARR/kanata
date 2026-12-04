@@ -17,7 +17,7 @@ use kanata_policy::host::normalize_host;
 use kanata_policy::{ClientMatch, Effective};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::log::{ConnectionPhase, ConnectionRecord, Decision};
+use crate::log::{ConnectionKind, ConnectionPhase, ConnectionRecord, Decision};
 use crate::settings::Interception;
 use crate::state::{App, now_unix};
 use crate::upstream::Pool;
@@ -222,9 +222,10 @@ async fn handle(
         outage,
     } = admit(&app, source, &dst).await;
 
-    let record = |kind: &'static str, host: Option<&str>, blocked: &Blocked| ConnectionRecord {
+    // A connection refused before anything is read.
+    let refused = |host: Option<&str>, blocked: &Blocked| ConnectionRecord {
         phase: ConnectionPhase::Open,
-        kind,
+        kind: ConnectionKind::Blocked,
         client: client.clone(),
         source: source.to_string(),
         generation: app.generation(),
@@ -262,8 +263,7 @@ async fn handle(
             Connection::Blocked(b) if port != 80 && port != 443 => {
                 app.metrics
                     .request(Decision::Blocked, Some(b.reason.as_str()));
-                app.logger
-                    .connection(record("blocked", dns_name.as_deref(), &b));
+                app.logger.connection(refused(dns_name.as_deref(), &b));
                 return Ok(());
             }
             _ => {}
@@ -276,8 +276,7 @@ async fn handle(
         // Nothing can be answered on other ports.
         app.metrics
             .request(Decision::Blocked, Some(b.reason.as_str()));
-        app.logger
-            .connection(record("blocked", dns_name.as_deref(), b));
+        app.logger.connection(refused(dns_name.as_deref(), b));
         return Ok(());
     }
 
@@ -311,7 +310,7 @@ async fn handle(
                     Connection::Blocked(b) if port != 443 => {
                         app.metrics
                             .request(Decision::Blocked, Some(b.reason.as_str()));
-                        app.logger.connection(record("blocked", Some(&name), &b));
+                        app.logger.connection(refused(Some(&name), &b));
                         return Ok(());
                     }
                     _ => None,

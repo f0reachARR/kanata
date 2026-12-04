@@ -82,6 +82,19 @@ labels! {
 }
 
 labels! {
+    /// What a connection record is about.
+    pub enum ConnectionKind {
+        /// TLS relayed without decrypting, chosen by SNI.
+        #[default]
+        Passthrough = "passthrough",
+        /// Bytes relayed as is, chosen by the fake-ip name.
+        Tunnel = "tunnel",
+        /// Refused before reading anything (no HTTP to answer on).
+        Blocked = "blocked",
+    }
+}
+
+labels! {
     /// Where a relayed connection is when it is logged.
     pub enum ConnectionPhase {
         #[default]
@@ -202,8 +215,7 @@ pub struct RequestRecord {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ConnectionRecord {
     pub phase: ConnectionPhase,
-    /// `passthrough`, `tunnel` or `blocked`.
-    pub kind: &'static str,
+    pub kind: ConnectionKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client: Option<String>,
     pub source: String,
@@ -509,10 +521,12 @@ mod tests {
             ts: String::new(),
             event: Event::Connection(Box::new(ConnectionRecord {
                 phase: ConnectionPhase::Close,
+                kind: ConnectionKind::Tunnel,
                 ..Default::default()
             })),
         };
         assert_eq!(json(&connection)["phase"], "close");
+        assert_eq!(json(&connection)["kind"], "tunnel");
     }
 
     #[test]
