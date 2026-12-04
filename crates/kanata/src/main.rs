@@ -162,14 +162,18 @@ fn main() -> Result<()> {
         )
         .init();
     let runtime = tokio::runtime::Runtime::new()?;
-    let client = match (
-        &cli.admin_url,
-        &cli.admin_ca,
-        &cli.admin_cert,
-        &cli.admin_key,
-    ) {
-        (None, ..) => cli::AdminClient::new(cli.socket.clone()),
-        (Some(url), Some(ca), Some(cert), Some(key)) => cli::AdminClient::tls(url, ca, cert, key)?,
+    // Made only by the commands that talk to the admin API: `run` or `schema` must not fail on
+    // admin settings in the environment.
+    let (socket, admin_url, admin_ca, admin_cert, admin_key) = (
+        cli.socket,
+        cli.admin_url,
+        cli.admin_ca,
+        cli.admin_cert,
+        cli.admin_key,
+    );
+    let admin = || match (&admin_url, &admin_ca, &admin_cert, &admin_key) {
+        (None, ..) => Ok(cli::AdminClient::new(socket.clone())),
+        (Some(url), Some(ca), Some(cert), Some(key)) => cli::AdminClient::tls(url, ca, cert, key),
         (Some(_), ..) => {
             anyhow::bail!("--admin-url needs --admin-ca, --admin-cert and --admin-key")
         }
@@ -182,9 +186,9 @@ fn main() -> Result<()> {
                 offline: true,
                 settings,
             } => cli::validate_offline(&file, settings.as_deref()),
-            Command::Validate { file, .. } => cli::validate(&client, &file).await,
-            Command::Diff { file } => cli::diff(&client, &file).await,
-            Command::Apply { file, dry_run } => cli::apply(&client, &file, dry_run).await,
+            Command::Validate { file, .. } => cli::validate(&admin()?, &file).await,
+            Command::Diff { file } => cli::diff(&admin()?, &file).await,
+            Command::Apply { file, dry_run } => cli::apply(&admin()?, &file, dry_run).await,
             Command::Eval {
                 url,
                 client: c,
@@ -194,7 +198,7 @@ fn main() -> Result<()> {
                 body,
                 config,
             } => cli::eval(
-                &client,
+                &admin()?,
                 (c, source),
                 &method,
                 &url,
@@ -205,7 +209,7 @@ fn main() -> Result<()> {
             .await
             .map(|_| true),
             Command::Effective { client: c } => {
-                cli::show(&client, &format!("/v1/clients/{c}/effective"))
+                cli::show(&admin()?, &format!("/v1/clients/{c}/effective"))
                     .await
                     .map(|_| true)
             }
@@ -221,29 +225,31 @@ fn main() -> Result<()> {
                     ("limit", Some(limit.to_string())),
                     ("follow", follow.then(|| "true".to_string())),
                 ]);
-                client.stream(&format!("/v1/logs{q}")).await.map(|_| true)
+                admin()?.stream(&format!("/v1/logs{q}")).await.map(|_| true)
             }
             Command::Secrets { action: None } => {
-                cli::show(&client, "/v1/secrets").await.map(|_| true)
+                cli::show(&admin()?, "/v1/secrets").await.map(|_| true)
             }
             Command::Secrets {
                 action: Some(SecretsAction::Refresh { name }),
             } => cli::post(
-                &client,
+                &admin()?,
                 &format!("/v1/secrets/{name}/refresh"),
                 serde_json::json!({}),
             )
             .await
             .map(|_| true),
             Command::Placeholders { client: c } => cli::show(
-                &client,
+                &admin()?,
                 &format!("/v1/placeholders{}", cli::query(&[("client", c)])),
             )
             .await
             .map(|_| true),
-            Command::History { limit } => cli::show(&client, &format!("/v1/history?limit={limit}"))
-                .await
-                .map(|_| true),
+            Command::History { limit } => {
+                cli::show(&admin()?, &format!("/v1/history?limit={limit}"))
+                    .await
+                    .map(|_| true)
+            }
             Command::Openapi => {
                 println!(
                     "{}",
@@ -267,7 +273,7 @@ fn main() -> Result<()> {
                 allow_input,
             } => nft_rules(&settings, source, interface, routes, policy, allow_input),
             Command::Rollback { generation } => cli::post(
-                &client,
+                &admin()?,
                 "/v1/rollback",
                 serde_json::json!({ "generation": generation }),
             )
