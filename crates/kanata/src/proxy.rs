@@ -17,7 +17,7 @@ use kanata_policy::host::normalize_host;
 use kanata_policy::{ClientMatch, Effective};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::log::ConnectionRecord;
+use crate::log::{ConnectionPhase, ConnectionRecord};
 use crate::settings::Interception;
 use crate::state::{App, now_unix};
 use crate::upstream::Pool;
@@ -223,7 +223,7 @@ async fn handle(
     } = admit(&app, source, &dst).await;
 
     let record = |kind: &'static str, host: Option<&str>, blocked: &Blocked| ConnectionRecord {
-        phase: "open",
+        phase: ConnectionPhase::Open,
         kind,
         client: client.clone(),
         source: source.to_string(),

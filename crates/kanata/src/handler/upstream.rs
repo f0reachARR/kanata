@@ -86,7 +86,7 @@ pub(super) async fn send(
         );
     }
 
-    record.phase = "started";
+    record.phase = RequestPhase::Started;
     app.logger.request(record.clone());
     let (parts, incoming) = response.into_parts();
     let mut out = Response::from_parts(
@@ -231,7 +231,7 @@ pub(super) fn relay_upgrade(
     started: Instant,
 ) -> Response<Body> {
     let app = &ctx.app;
-    record.phase = "started";
+    record.phase = RequestPhase::Started;
     record.upgrade = response
         .headers()
         .get(http::header::UPGRADE)
@@ -277,7 +277,7 @@ pub(super) fn relay_upgrade(
             }
         }
         .await;
-        record.phase = "finished";
+        record.phase = RequestPhase::Finished;
         record.error = result;
         record.duration_ms = Some(started.elapsed().as_millis() as u64);
         app2.logger.request(record);

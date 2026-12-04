@@ -14,7 +14,7 @@ use kanata_policy::{Config, Effective, Snapshot};
 use kanata_secrets::HttpAnswer;
 
 use crate::body::{self, ReadBody};
-use crate::log::RequestRecord;
+use crate::log::{RequestPhase, RequestRecord};
 use crate::proxy::ConnCtx;
 use crate::rewrite;
 use crate::state::{App, now_unix};
@@ -287,7 +287,7 @@ fn request_record(
     path_and_query: &str,
 ) -> RequestRecord {
     RequestRecord {
-        phase: "blocked",
+        phase: RequestPhase::Blocked,
         client: ctx.client.clone(),
         source: ctx.source.to_string(),
         generation,

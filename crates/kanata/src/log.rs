@@ -12,8 +12,66 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use tokio::sync::broadcast;
+
+/// An enum of the values a log field (or metric label) takes, each with its text: `as_str` and
+/// the serialized form come from the one list.
+macro_rules! labels {
+    (
+        $(#[$meta:meta])*
+        pub enum $name:ident {
+            $($(#[$vmeta:meta])* $variant:ident = $text:literal,)+
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+        pub enum $name {
+            $($(#[$vmeta])* $variant,)+
+        }
+
+        impl $name {
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $text,)+
+                }
+            }
+        }
+
+        impl Serialize for $name {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                s.serialize_str(self.as_str())
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+    };
+}
+
+labels! {
+    /// Where a request is when it is logged.
+    pub enum RequestPhase {
+        /// Refused before reaching the upstream (or answered by the proxy itself).
+        #[default]
+        Blocked = "blocked",
+        /// The response head is on its way to the client; its body is still to come.
+        Started = "started",
+        Finished = "finished",
+    }
+}
+
+labels! {
+    /// Where a relayed connection is when it is logged.
+    pub enum ConnectionPhase {
+        #[default]
+        Open = "open",
+        Close = "close",
+    }
+}
 
 /// One line of the request log.
 #[derive(Debug, Clone, Serialize)]
@@ -80,8 +138,7 @@ pub struct Injected {
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct RequestRecord {
-    /// `blocked`, `started` or `finished`.
-    pub phase: &'static str,
+    pub phase: RequestPhase,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client: Option<String>,
     pub source: String,
@@ -128,8 +185,7 @@ pub struct RequestRecord {
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ConnectionRecord {
-    /// `open` or `close`.
-    pub phase: &'static str,
+    pub phase: ConnectionPhase,
     /// `passthrough`, `tunnel` or `blocked`.
     pub kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -415,6 +471,30 @@ mod tests {
         assert_eq!(json["reason"], "no token for this app");
         let json = serde_json::to_value(Injected::default()).unwrap();
         assert!(json.get("reason").is_none());
+    }
+
+    /// The enums are written as the same text as before.
+    #[test]
+    fn writes_labels_as_text() {
+        let json = |r: &Record| serde_json::to_value(r).unwrap();
+        let request = Record {
+            seq: 1,
+            ts: String::new(),
+            event: Event::Request(Box::new(RequestRecord {
+                phase: RequestPhase::Finished,
+                ..Default::default()
+            })),
+        };
+        assert_eq!(json(&request)["phase"], "finished");
+        let connection = Record {
+            seq: 2,
+            ts: String::new(),
+            event: Event::Connection(Box::new(ConnectionRecord {
+                phase: ConnectionPhase::Close,
+                ..Default::default()
+            })),
+        };
+        assert_eq!(json(&connection)["phase"], "close");
     }
 
     #[test]

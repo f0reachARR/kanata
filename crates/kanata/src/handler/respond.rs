@@ -8,7 +8,7 @@ use kanata_policy::eval::{BlockReason, Blocked};
 use kanata_secrets::HttpAnswer;
 
 use crate::body;
-use crate::log::RequestRecord;
+use crate::log::{RequestPhase, RequestRecord};
 use crate::proxy::ConnCtx;
 use crate::rewrite::{self, BROKER_DROPPED, HOP_BY_HOP};
 use crate::upstream::Body;
@@ -47,7 +47,7 @@ pub(super) fn rewritten(
     head_only: bool,
     started: Instant,
 ) -> Response<Body> {
-    record.phase = "finished";
+    record.phase = RequestPhase::Finished;
     record.status = Some(answer.status);
     record.duration_ms = Some(started.elapsed().as_millis() as u64);
     ctx.app.metrics.request("rewritten", None);
@@ -85,7 +85,7 @@ pub(super) fn answered(
     head_only: bool,
     started: Instant,
 ) -> Response<Body> {
-    record.phase = "finished";
+    record.phase = RequestPhase::Finished;
     record.decision = "answered".into();
     record.status = Some(answer.status);
     record.duration_ms = Some(started.elapsed().as_millis() as u64);
@@ -116,7 +116,7 @@ pub(super) fn refuse_with_status(
     status: u16,
 ) -> Response<Body> {
     let app = &ctx.app;
-    record.phase = "blocked";
+    record.phase = RequestPhase::Blocked;
     record.decision = "blocked".into();
     record.reason = Some(blocked.reason.as_str().into());
     if blocked.rule.is_some() {
@@ -157,7 +157,7 @@ pub(super) fn error_response(
     message: &str,
     started: Instant,
 ) -> Response<Body> {
-    record.phase = "finished";
+    record.phase = RequestPhase::Finished;
     record.status = Some(status);
     record.duration_ms = Some(started.elapsed().as_millis() as u64);
     ctx.app.metrics.request(&record.decision, Some("error"));

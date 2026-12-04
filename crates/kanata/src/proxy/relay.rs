@@ -9,7 +9,7 @@ use bytes::Bytes;
 use kanata_policy::eval::BlockReason;
 use tokio::net::TcpStream;
 
-use crate::log::ConnectionRecord;
+use crate::log::{ConnectionPhase, ConnectionRecord};
 use crate::state::{App, now_unix};
 use kanata_policy::eval::OpenConnection;
 
@@ -48,7 +48,7 @@ pub(super) async fn relay(
 ) -> Result<()> {
     let started = Instant::now();
     let mut record = ConnectionRecord {
-        phase: "open",
+        phase: ConnectionPhase::Open,
         kind: target.kind.as_str(),
         client: target.client.clone(),
         source: target.source.to_string(),
@@ -123,7 +123,7 @@ pub(super) async fn relay(
         },
         _ = guard.cancel.cancelled() => (Some("closed by a configuration change".into()), None),
     };
-    record.phase = "close";
+    record.phase = ConnectionPhase::Close;
     if let Some((up, down)) = bytes {
         record.sent_bytes = Some(sent + up);
         record.received_bytes = Some(down);
