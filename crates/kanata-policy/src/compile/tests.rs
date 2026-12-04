@@ -193,6 +193,12 @@ profile = "p"
             "value = \"rt-{id}\"",
             "invalid-slot",
         ),
+        // The empty name stands for a slot without fields.
+        (
+            "refresh_token = \"rt-{id}\"",
+            "\"\" = \"rt-{id}\"",
+            "invalid-slot",
+        ),
         ("rt-{id}", "rt", "invalid-placeholder"),
         // Only brokers answer with fields.
         (

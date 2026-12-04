@@ -92,8 +92,10 @@ fn validate_slot(res: &str, slot_name: &str, slot: &Slot, report: &mut Report) {
             .resource(&slot_res),
         );
     }
-    for (field, _) in slot.formats() {
-        if !field.is_empty() && (!valid_name(field) || field == "value") {
+    // The declared names: the empty name stands for a slot without fields elsewhere, and must
+    // not be declared.
+    for field in slot.fields.keys() {
+        if !valid_name(field) || field == "value" {
             report.error(
                 Issue::new(
                     "invalid-slot",
