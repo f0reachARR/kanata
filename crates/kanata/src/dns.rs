@@ -539,7 +539,13 @@ pub async fn answer(
                 app.metrics.dns("forwarded");
                 record.decision = "forwarded".into();
                 app.logger.log(Event::Dns(Box::new(record)));
-                return forward(upstream, query).await;
+                return match forward(upstream, query).await {
+                    Ok(answer) => Some(answer),
+                    Err(error) => {
+                        tracing::warn!(%upstream, "DNS forwarding failed: {error}");
+                        None
+                    }
+                };
             }
             if let Some(proxy) = app.settings.dns.answer
                 && matches!(
@@ -557,24 +563,23 @@ pub async fn answer(
     response.to_vec().ok()
 }
 
-/// Asks the upstream resolver and returns its answer as is.
-async fn forward(upstream: SocketAddr, query: &[u8]) -> Option<Vec<u8>> {
-    let bind: SocketAddr = if upstream.is_ipv4() {
-        "0.0.0.0:0"
+/// Asks the upstream resolver and returns its answer as is. The socket is connected, so that
+/// only the resolver's datagrams are read.
+async fn forward(upstream: SocketAddr, query: &[u8]) -> std::io::Result<Vec<u8>> {
+    let bind = if upstream.is_ipv4() {
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
     } else {
-        "[::]:0"
-    }
-    .parse()
-    .ok()?;
-    let socket = UdpSocket::bind(bind).await.ok()?;
-    socket.send_to(query, upstream).await.ok()?;
+        SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+    };
+    let socket = UdpSocket::bind(bind).await?;
+    socket.connect(upstream).await?;
+    socket.send(query).await?;
     let mut buf = vec![0u8; 4096];
-    let (n, _) = tokio::time::timeout(Duration::from_secs(3), socket.recv_from(&mut buf))
+    let n = tokio::time::timeout(Duration::from_secs(3), socket.recv(&mut buf))
         .await
-        .ok()?
-        .ok()?;
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "no answer in 3s"))??;
     buf.truncate(n);
-    Some(buf)
+    Ok(buf)
 }
 
 pub async fn serve_udp(app: Arc<App>, socket: UdpSocket) {
@@ -653,6 +658,24 @@ pub async fn serve_tcp(app: Arc<App>, listener: TcpListener) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the resolver's answer is taken, not a datagram from anyone else.
+    #[tokio::test]
+    async fn forwards_to_the_resolver_only() {
+        let resolver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = resolver.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (n, from) = resolver.recv_from(&mut buf).await.unwrap();
+            // Someone else answers first.
+            let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            other.send_to(b"spoofed", from).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            resolver.send_to(&buf[..n], from).await.unwrap();
+        });
+        assert_eq!(forward(addr, b"query").await.unwrap(), b"query");
+        task.await.unwrap();
+    }
 
     #[test]
     fn picks_addresses_inside_the_range() {
