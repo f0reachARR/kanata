@@ -8,6 +8,7 @@ pub mod compile;
 pub mod config;
 pub mod host;
 pub mod issue;
+pub mod labels;
 pub mod path;
 #[cfg(test)]
 pub(crate) mod testutil;

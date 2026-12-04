@@ -11,6 +11,7 @@ use crate::state::conns::OpenKind;
 
 labels! {
     /// How a secret was obtained for a request.
+    #[derive(Default)]
     pub enum SecretFetch {
         #[default]
         Fetched = "fetched",

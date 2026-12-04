@@ -16,50 +16,11 @@ use kanata_policy::eval::BlockReason;
 use serde::Serialize;
 use tokio::sync::broadcast;
 
-/// An enum of the values a log field (or metric label) takes, each with its text: `as_str` and
-/// the serialized form come from the one list.
-macro_rules! labels {
-    (
-        $(#[$meta:meta])*
-        pub enum $name:ident {
-            $($(#[$vmeta:meta])* $variant:ident = $text:literal,)+
-        }
-    ) => {
-        $(#[$meta])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-        pub enum $name {
-            $($(#[$vmeta])* $variant,)+
-        }
-
-        impl $name {
-            /// Every value, in declaration order.
-            #[allow(dead_code, reason = "not every label set is listed")]
-            pub const ALL: &[Self] = &[$(Self::$variant,)+];
-
-            pub fn as_str(self) -> &'static str {
-                match self {
-                    $(Self::$variant => $text,)+
-                }
-            }
-        }
-
-        impl ::serde::Serialize for $name {
-            fn serialize<S: ::serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-                s.serialize_str(self.as_str())
-            }
-        }
-
-        impl std::fmt::Display for $name {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str(self.as_str())
-            }
-        }
-    };
-}
-pub(crate) use labels;
+pub(crate) use kanata_policy::labels;
 
 labels! {
     /// Why an inject rule injected nothing.
+    #[derive(Default)]
     pub enum Skipped {
         /// The source has no value for the client.
         #[default]
@@ -71,6 +32,7 @@ labels! {
 
 labels! {
     /// Where a request is when it is logged.
+    #[derive(Default)]
     pub enum RequestPhase {
         /// Refused before reaching the upstream (or answered by the proxy itself).
         #[default]
@@ -83,6 +45,7 @@ labels! {
 
 labels! {
     /// What became of a request or connection.
+    #[derive(Default)]
     pub enum Decision {
         #[default]
         Allowed = "allowed",
@@ -100,6 +63,7 @@ labels! {
 
 labels! {
     /// What a connection record is about.
+    #[derive(Default)]
     pub enum ConnectionKind {
         /// TLS relayed without decrypting, chosen by SNI.
         #[default]
@@ -113,6 +77,7 @@ labels! {
 
 labels! {
     /// What became of a DNS query. The last two are only counted: such queries are not logged.
+    #[derive(Default)]
     pub enum DnsDecision {
         Answered = "answered",
         /// No address to give (another record type, a name the client cannot reach).
@@ -129,6 +94,7 @@ labels! {
 
 labels! {
     /// Where a relayed connection is when it is logged.
+    #[derive(Default)]
     pub enum ConnectionPhase {
         #[default]
         Open = "open",

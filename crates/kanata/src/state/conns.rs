@@ -18,6 +18,7 @@ struct ConnEntry {
 
 crate::log::labels! {
     /// The kinds of open connections, as counted in the metrics.
+    #[derive(Default)]
     pub enum OpenKind {
         #[default]
         Http = "http",
