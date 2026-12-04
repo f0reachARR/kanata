@@ -170,8 +170,14 @@ pub async fn serve_tls(
     let deadline = app.settings.limits.handshake_timeout.0;
     tokio::spawn(async move {
         loop {
-            let Ok((stream, peer)) = tcp.accept().await else {
-                continue;
+            let (stream, peer) = match tcp.accept().await {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    // Out of file descriptors, for one: wait rather than spin.
+                    tracing::warn!("admin accept failed: {error}");
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    continue;
+                }
             };
             let (acceptor, tx) = (acceptor.clone(), tx.clone());
             tokio::spawn(async move {

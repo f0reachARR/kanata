@@ -608,14 +608,20 @@ pub async fn serve_udp(app: Arc<App>, socket: UdpSocket) {
 pub async fn serve_tcp(app: Arc<App>, listener: TcpListener) {
     let limiter = Arc::new(RateLimiter::default());
     loop {
-        let Ok((mut stream, peer)) = listener.accept().await else {
-            continue;
+        let (mut stream, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                // Out of file descriptors, for one: wait rather than spin.
+                tracing::warn!("DNS accept failed: {error}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
         };
         let (app, limiter) = (app.clone(), limiter.clone());
         tokio::spawn(async move {
             loop {
                 // Idle or slow connections are closed.
-                let limit = std::time::Duration::from_secs(10);
+                let limit = Duration::from_secs(10);
                 let Ok(Ok(len)) = tokio::time::timeout(limit, stream.read_u16()).await else {
                     return;
                 };
