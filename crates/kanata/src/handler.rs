@@ -263,7 +263,17 @@ async fn answer_early(
         return Err(crate::internal::handle(ctx, req, record, started).await);
     }
     if let Some(blocked) = &ctx.blocked {
-        return Err(refuse(ctx, record, blocked.clone(), None, started));
+        let transient = blocked.reason == BlockReason::StoreUnavailable;
+        let mut response = refuse(ctx, record, blocked.clone(), None, started);
+        // The store failed while admitting the connection (looking up a fake address, say): a
+        // new connection may succeed, so this one is not kept for later requests.
+        if transient && req.version() < http::Version::HTTP_2 {
+            response.headers_mut().insert(
+                http::header::CONNECTION,
+                http::HeaderValue::from_static("close"),
+            );
+        }
+        return Err(response);
     }
     Ok((req, record))
 }
