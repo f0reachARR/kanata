@@ -28,14 +28,14 @@ pub(super) async fn validate(
 ) -> Answer {
     let base = app.base().await.map_err(unavailable)?;
     let empty = Config::default();
-    let current = base.config.as_deref().unwrap_or(&empty);
+    let current = base.config().map_or(&empty, |c| &**c);
     let config = match (input.config, input.kind, input.name) {
         (Some(config), None, None) => {
             serde_json::from_value::<Config>(config).map_err(|e| invalid(e.to_string()))?
         }
         (None, Some(kind), Some(name)) => {
             kind_ok(&kind)?;
-            if base.config.is_none() {
+            if base.config().is_none() {
                 return Err(error(
                     StatusCode::CONFLICT,
                     "the stored configuration cannot be read; validate a whole configuration",

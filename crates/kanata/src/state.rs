@@ -30,7 +30,7 @@ mod commit;
 pub mod conns;
 pub mod placeholders;
 
-pub use commit::{Base, CommitError, CommitResult};
+pub use commit::{Base, BaseConfig, CommitError, CommitResult};
 
 use conns::Registry;
 use placeholders::Placeholders;

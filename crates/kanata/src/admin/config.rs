@@ -5,8 +5,8 @@ use super::*;
 /// The configuration to read and change: the one in use, or the store's while that is not usable.
 async fn base_config(app: &App) -> Result<(u64, Arc<Config>), Response> {
     let base = app.base().await.map_err(unavailable)?;
-    match base.config {
-        Some(c) => Ok((base.generation, c)),
+    match base.config() {
+        Some(c) => Ok((base.generation, c.clone())),
         None => Err(with_etag(
             error(
                 StatusCode::CONFLICT,
