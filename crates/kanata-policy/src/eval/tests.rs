@@ -1107,3 +1107,147 @@ fn inject_candidates_fit_without_placeholders() {
         ["maps/inject/0"]
     );
 }
+
+const ROUTES: &str = r#"
+api_version = "v1"
+[secret_sources.env]
+type = "env"
+[secrets.reg]
+source = "env"
+ref = "KANATA_REG"
+[secrets.cache]
+source = "env"
+ref = "KANATA_CACHE"
+[rulesets.r]
+[[rulesets.r.rules]]
+name = "via-cache"
+hosts = ["registry.example"]
+methods = ["GET", "HEAD"]
+action = "allow"
+route = { to = "https://cache.internal/registry", allow_private = true }
+[[rulesets.r.rules]]
+name = "files"
+hosts = ["files.example"]
+paths = ["/a/*"]
+action = "allow"
+route = { to = "https://cache.internal/files" }
+[[rulesets.r.rules]]
+hosts = ["files.example"]
+action = "allow"
+[rulesets.r.slots.token]
+placeholder = "reg-{id}"
+[[rulesets.r.inject]]
+slot = "token"
+hosts = ["registry.example"]
+header = "authorization"
+[rulesets.c.slots.key]
+placeholder = "cache-{id}"
+[[rulesets.c.inject]]
+slot = "key"
+hosts = ["cache.internal"]
+paths = ["/registry/**"]
+header = "x-cache-key"
+mode = "set"
+allow = false
+[profiles.p]
+rulesets = ["r", "c"]
+secrets = { "r.token" = "reg", "c.key" = "cache" }
+[[clients]]
+name = "c"
+source = "10.0.0.0/24"
+profile = "p"
+"#;
+
+fn route_placeholders() -> Vec<Placeholder> {
+    [
+        ("r.token", "reg-AAAAAAAAAAAAAAAA"),
+        ("c.key", "cache-BBBBBBBBBBBBBBBB"),
+    ]
+    .into_iter()
+    .map(|(slot, value)| Placeholder {
+        slot: slot.into(),
+        field: String::new(),
+        value: value.into(),
+    })
+    .collect()
+}
+
+fn run_routed(e: &Effective, req: &Req) -> Result<Plan, BlockReason> {
+    let head = req.head();
+    let verdict = e.check(&head).map_err(|b| b.reason)?;
+    e.plan(&head, &verdict, req.body(), &route_placeholders())
+        .map_err(|b| b.reason)
+}
+
+#[test]
+fn routes_send_requests_to_their_target() {
+    let e = testutil::effective(ROUTES, &settings(), "c");
+    let req = Req::https("registry.example", "/pkg?v=1");
+    let head = req.head();
+    let verdict = e.check(&head).unwrap();
+    assert_eq!(verdict.rule_id(), Some("r/rules/via-cache"));
+    // The address checked is the target's, as the route says.
+    assert!(verdict.allow_private());
+    let to = verdict.destination(&head);
+    assert_eq!(
+        (
+            to.host.as_str(),
+            to.port,
+            to.tls,
+            to.path_and_query.as_ref()
+        ),
+        ("cache.internal", 443, true, "/registry/pkg?v=1")
+    );
+    // Injection is decided for the target: the cache's own key, not the registry's token.
+    let plan = run_routed(&e, &req).unwrap();
+    let secrets: Vec<&str> = plan.items.iter().map(|i| i.secret.as_str()).collect();
+    assert_eq!(secrets, ["cache"]);
+    // The registry's placeholder is not bound to the target.
+    let req = Req::https("registry.example", "/pkg")
+        .header("authorization", "Bearer reg-AAAAAAAAAAAAAAAA");
+    assert_eq!(
+        run_routed(&e, &req).unwrap_err(),
+        BlockReason::PlaceholderToUnboundHost
+    );
+}
+
+#[test]
+fn requests_the_route_does_not_match_go_to_their_host() {
+    let e = testutil::effective(ROUTES, &settings(), "c");
+    // POST is allowed by the inject rule's derived rule, which has no route.
+    let req = Req::https("registry.example", "/pkg")
+        .method("POST")
+        .header("authorization", "Bearer reg-AAAAAAAAAAAAAAAA");
+    let head = req.head();
+    let verdict = e.check(&head).unwrap();
+    assert!(verdict.route.is_none());
+    assert!(!verdict.allow_private());
+    let plan = run_routed(&e, &req).unwrap();
+    let secrets: Vec<&str> = plan.items.iter().map(|i| i.secret.as_str()).collect();
+    assert_eq!(secrets, ["reg"]);
+}
+
+#[test]
+fn readings_routed_differently_are_refused() {
+    let e = testutil::effective(ROUTES, &settings(), "c");
+    let route = |path: &str| {
+        let req = Req::https("files.example", path);
+        e.check(&req.head())
+            .map(|v| v.route.map(|r| r.host.clone()))
+            .map_err(|b| b.reason)
+    };
+    assert_eq!(route("/a/b"), Ok(Some("cache.internal".into())));
+    assert_eq!(route("/c"), Ok(None));
+    // `/a/b` as a separator is routed, one segment `a/b` is not.
+    assert_eq!(route("/a%2Fb"), Err(BlockReason::BadPath));
+}
+
+#[test]
+fn trace_is_blocked_when_the_target_gets_injections() {
+    let e = testutil::effective(ROUTES, &settings(), "c");
+    let req = Req::https("files.example", "/a/b").method("TRACE");
+    assert_eq!(
+        e.check(&req.head()).map(|_| ()).map_err(|b| b.reason),
+        Err(BlockReason::NotAllowed)
+    );
+}

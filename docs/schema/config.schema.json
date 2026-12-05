@@ -343,6 +343,17 @@
               "type": "null"
             }
           ]
+        },
+        "route": {
+          "description": "Send the requests this allow rule matches to another URL (the rule needs a `name`).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Route"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false,
@@ -377,6 +388,24 @@
       "enum": [
         "allow",
         "block"
+      ]
+    },
+    "Route": {
+      "description": "Where a route sends requests: the request's path and query are appended to `to`.",
+      "type": "object",
+      "properties": {
+        "to": {
+          "description": "`https://host[:port][/prefix]` (or `http://`).",
+          "type": "string"
+        },
+        "allow_private": {
+          "description": "The target may be a private address (and ranges in `private.allow`).",
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "to"
       ]
     },
     "InjectRule": {

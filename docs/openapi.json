@@ -1307,6 +1307,17 @@
                 "type": "null"
               }
             ]
+          },
+          "route": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Route"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Send the requests this allow rule matches to another URL (the rule needs a `name`)."
           }
         },
         "required": [
@@ -1342,6 +1353,24 @@
           "allow",
           "block"
         ]
+      },
+      "Route": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "to": {
+            "type": "string",
+            "description": "`https://host[:port][/prefix]` (or `http://`)."
+          },
+          "allow_private": {
+            "type": "boolean",
+            "description": "The target may be a private address (and ranges in `private.allow`)."
+          }
+        },
+        "required": [
+          "to"
+        ],
+        "description": "Where a route sends requests: the request's path and query are appended to `to`."
       },
       "InjectRule": {
         "type": "object",
@@ -1810,6 +1839,7 @@
           "invalid-path",
           "invalid-placeholder",
           "invalid-port",
+          "invalid-route",
           "invalid-slot",
           "invalid-slot-key",
           "invalid-status",
@@ -1821,6 +1851,7 @@
           "rewrite-in-monitor",
           "rewrite-kind-overlap",
           "rewrite-shadowed",
+          "route-rewrite-overlap",
           "rewrite-shared-target",
           "rule-shadowed",
           "secret-unreadable",

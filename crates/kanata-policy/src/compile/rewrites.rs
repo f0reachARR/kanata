@@ -14,6 +14,7 @@ pub(super) fn check_rewrites(
     for (j, rw) in rewrites.iter().enumerate() {
         check_assignment(rw, config, report, scope);
         check_connection_rules(rw, effective, report, scope);
+        check_routes(rw, effective, report, scope);
         check_earlier_rewrites(rw, &rewrites[..j], report, scope);
     }
     check_shared_targets(effective, config, report, scope);
@@ -102,6 +103,32 @@ fn check_connection_rules(
                         rule.action.as_str(),
                         rule.id,
                         rw.id
+                    ),
+                )
+                .rule(&rule.id)
+                .related(&rw.id),
+            ));
+        }
+    }
+}
+
+/// A route would send owned requests elsewhere instead of to the broker.
+fn check_routes(
+    rw: &CompiledRewrite,
+    effective: &Effective,
+    report: &mut Report,
+    scope: &dyn Fn(Issue) -> Issue,
+) {
+    for rule in effective.rules.iter().filter(|r| r.route.is_some()) {
+        if lists_overlap(&rule.hosts, &rw.hosts)
+            && path::pattern_sets_may_intersect(&rule.path_patterns, &rw.path_patterns)
+        {
+            report.error(scope(
+                Issue::new(
+                    IssueCode::RouteRewriteOverlap,
+                    format!(
+                        "rule {} has a route and may match requests owned by rewrite rule {}",
+                        rule.id, rw.id
                     ),
                 )
                 .rule(&rule.id)

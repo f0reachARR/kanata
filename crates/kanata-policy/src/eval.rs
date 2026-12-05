@@ -21,6 +21,7 @@ use crate::config::{
 };
 use crate::host::normalize_host;
 use crate::path;
+use crate::route::CompiledRoute;
 mod apply;
 mod open;
 mod plan;
@@ -150,6 +151,8 @@ pub struct Verdict<'e> {
     pub monitored: Option<Blocked>,
     /// The rewrite rule that owns the request: it goes to the broker, never as it is.
     pub rewrite: Option<&'e CompiledRewrite>,
+    /// Where the request is sent instead of the host it names.
+    pub route: Option<&'e CompiledRoute>,
     /// Whether internal addresses may be reached: only when the rules of every reading of the
     /// path allow it, which may be more than `rule` says.
     allow_private: bool,
@@ -163,6 +166,35 @@ impl Verdict<'_> {
     pub fn allow_private(&self) -> bool {
         self.allow_private
     }
+
+    /// The destination as planning and injection see it: the route's target for a routed
+    /// request, the request itself otherwise.
+    pub fn destination<'h>(&self, head: &Head<'h>) -> Destination<'h> {
+        match self.route {
+            Some(route) => Destination {
+                host: route.host.clone(),
+                port: route.port,
+                tls: route.tls,
+                path_and_query: std::borrow::Cow::Owned(route.path_and_query(head.path_and_query)),
+            },
+            None => Destination {
+                host: normalize_host(head.host),
+                port: head.port,
+                tls: head.tls,
+                path_and_query: std::borrow::Cow::Borrowed(head.path_and_query),
+            },
+        }
+    }
+}
+
+/// Where a request is sent: its host, port, whether over TLS, and its path and query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Destination<'h> {
+    /// Normalized.
+    pub host: String,
+    pub port: u16,
+    pub tls: bool,
+    pub path_and_query: std::borrow::Cow<'h, str>,
 }
 
 /// The request body as read for inspection.
@@ -399,6 +431,9 @@ impl Effective {
             Err(Blocked::new(BlockReason::NotAllowed));
         // Readings may be allowed by different rules: internal addresses only if all allow them.
         let mut allow_private = true;
+        // The route of the first allowed reading; every reading must have the same.
+        let mut route: Option<Option<&CompiledRule>> = None;
+        let mut routes_differ = false;
         for (i, path) in readings.iter().enumerate() {
             let this = match self
                 .rules
@@ -412,6 +447,13 @@ impl Effective {
                 // A tunnel on this port would have been relayed before reaching HTTP.
                 Some(r) => {
                     allow_private &= r.allow_private;
+                    let this_route = r.route.as_ref().map(|_| r);
+                    match route {
+                        None => route = Some(this_route),
+                        Some(first) => {
+                            routes_differ |= first.map(|f| &f.id) != this_route.map(|t| &t.id);
+                        }
+                    }
                     Ok(r)
                 }
             };
@@ -429,8 +471,30 @@ impl Effective {
                 }),
             };
         }
+        // Readings sent to different places would be read differently by each target.
+        if routes_differ && let Ok(rule) = decided {
+            return Err(Blocked::by(BlockReason::BadPath, &rule.id));
+        }
+        let route = route.flatten().and_then(|r| r.route.as_ref());
+        // The address reached is the target's.
+        if let Some(route) = route {
+            allow_private = route.allow_private;
+            // TRACE would echo what is injected for the target.
+            if method == "TRACE"
+                && let Some(inject) = self
+                    .injects
+                    .iter()
+                    .find(|i| crate::host::host_matches(&route.host, &i.hosts))
+            {
+                return Err(Blocked::by(BlockReason::NotAllowed, &inject.id));
+            }
+        }
         if let Some(rw) = owner.rule() {
             let refuse = || Err(Blocked::by(BlockReason::RewriteRequired, &rw.id));
+            // Validation keeps routes off owned requests; never send one elsewhere.
+            if route.is_some() {
+                return refuse();
+            }
             // Monitor mode would neither rewrite nor inject consistently.
             if self.mode == ProfileMode::Monitor {
                 return refuse();
@@ -452,6 +516,7 @@ impl Effective {
                 rule: Some(rule),
                 monitored: None,
                 rewrite: Some(rw),
+                route: None,
                 allow_private,
             });
         }
@@ -460,6 +525,7 @@ impl Effective {
                 rule: Some(rule),
                 monitored: None,
                 rewrite: None,
+                route,
                 allow_private,
             }),
             // Monitor relaxes the rules for ports 80 and 443 only; other ports stay enforced.
@@ -468,6 +534,7 @@ impl Effective {
                     rule: None,
                     monitored: Some(blocked),
                     rewrite: None,
+                    route: None,
                     allow_private: false,
                 })
             }

@@ -16,6 +16,7 @@ use crate::eval::BlockReason;
 use crate::host::{list_covers, lists_overlap, valid_host_pattern};
 use crate::issue::{Issue, IssueCode, Report};
 use crate::path;
+use crate::route::CompiledRoute;
 
 mod diff;
 mod effective;
@@ -91,6 +92,9 @@ pub struct CompiledRule {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub allow_private: bool,
     pub on_unscannable: OnUnscannable,
+    /// Where the requests are sent instead of the host they name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route: Option<CompiledRoute>,
     /// Hidden by an earlier rule: it never matches.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub shadowed: bool,

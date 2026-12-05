@@ -347,6 +347,20 @@ pub struct Rule {
     pub allow_private: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_unscannable: Option<OnUnscannable>,
+    /// Send the requests this allow rule matches to another URL (the rule needs a `name`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<Route>,
+}
+
+/// Where a route sends requests: the request's path and query are appended to `to`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Route {
+    /// `https://host[:port][/prefix]` (or `http://`).
+    pub to: String,
+    /// The target may be a private address (and ranges in `private.allow`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_private: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

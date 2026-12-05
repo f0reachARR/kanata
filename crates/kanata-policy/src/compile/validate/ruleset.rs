@@ -241,6 +241,30 @@ fn validate_rule(res: &str, id: &str, rule: &Rule, settings: &Settings, report: 
             ));
         }
     }
+    if let Some(route) = &rule.route {
+        let route_err = |message: String, report: &mut Report| {
+            report.error(rule_issue(res, id, IssueCode::InvalidRoute, message));
+        };
+        if rule.action != Action::Allow {
+            route_err("only allow rules can have a route".into(), report);
+        }
+        if rule.name.is_none() {
+            route_err(
+                "a rule with a route needs a name: its id must not change when rules move".into(),
+                report,
+            );
+        }
+        if rule.allow_private {
+            route_err(
+                "the address checked is the route's target: write allow_private in the route"
+                    .into(),
+                report,
+            );
+        }
+        if let Err(problem) = crate::route::CompiledRoute::parse(route) {
+            route_err(format!("route target {:?} {problem}", route.to), report);
+        }
+    }
     if rule.on_unscannable.is_some() && rule.action != Action::Allow {
         report.error(rule_issue(
             res,

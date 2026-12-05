@@ -6,8 +6,11 @@ use super::*;
 struct Scan<'r> {
     head: &'r Head<'r>,
     body: Body<'r>,
-    /// Normalized.
+    /// Where the request is sent (a route's target for a routed request): injection and
+    /// placeholder binding are decided for it. The host is normalized.
     host: String,
+    port: u16,
+    tls: bool,
     readings: Vec<Vec<String>>,
     /// Upper-case.
     method: String,
@@ -17,14 +20,17 @@ struct Scan<'r> {
 }
 
 impl<'r> Scan<'r> {
-    fn new(head: &'r Head<'r>, body: Body<'r>) -> Self {
+    fn new(head: &'r Head<'r>, verdict: &Verdict<'_>, body: Body<'r>) -> Self {
+        let to = verdict.destination(head);
         Scan {
             head,
             body,
-            host: normalize_host(head.host),
-            readings: path::readings(head.path_and_query).unwrap_or_default(),
+            readings: path::readings(&to.path_and_query).unwrap_or_default(),
+            query: path::query_pairs(&to.path_and_query),
+            host: to.host,
+            port: to.port,
+            tls: to.tls,
             method: head.method.to_ascii_uppercase(),
-            query: path::query_pairs(head.path_and_query),
             encoded: header(head.headers, "content-encoding").is_some(),
         }
     }
@@ -58,7 +64,7 @@ impl Effective {
         body: Body<'_>,
         placeholders: &[Placeholder],
     ) -> Result<Plan, Blocked> {
-        let scan = Scan::new(head, body);
+        let scan = Scan::new(head, verdict, body);
         self.check_placeholders(&scan, verdict, placeholders)?;
         // A body that cannot be inspected, from a client that holds placeholders.
         let unscannable =
@@ -85,8 +91,8 @@ impl Effective {
             // Injected only when every reading of the path fits the rule.
             if !inject.matches_all(
                 &scan.host,
-                head.port,
-                head.tls,
+                scan.port,
+                scan.tls,
                 &scan.method,
                 &scan.readings,
                 scan.query.as_deref(),

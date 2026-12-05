@@ -135,6 +135,11 @@ fn compile_rule(rs_name: &str, index: usize, rule: &Rule) -> CompiledRule {
         action: rule.action,
         allow_private: rule.allow_private,
         on_unscannable: rule.on_unscannable.unwrap_or_default(),
+        // Validated before compiling.
+        route: rule
+            .route
+            .as_ref()
+            .and_then(|r| CompiledRoute::parse(r).ok()),
         shadowed: false,
         path_patterns: rule.paths.iter().map(|p| path::pattern(p)).collect(),
     }
@@ -209,6 +214,7 @@ fn derived_allow(
         action: Action::Allow,
         allow_private,
         on_unscannable: OnUnscannable::Allow,
+        route: None,
         shadowed: false,
         path_patterns: paths.1.to_vec(),
     }

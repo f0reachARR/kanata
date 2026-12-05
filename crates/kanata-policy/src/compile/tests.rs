@@ -744,3 +744,76 @@ fn removing_a_nested_range_from_a_kept_client_warns() {
     diff_warnings(&old.config, &new.config, &mut report);
     assert!(report.warnings.is_empty(), "{:?}", report.warnings);
 }
+
+/// Compiling fails with an error of `code`.
+fn fails_with(text: &str, code: &str) {
+    let (snapshot, report) = compile_toml(text);
+    assert!(snapshot.is_none());
+    assert!(
+        codes(&report.errors).contains(&code),
+        "{code}: {:?}",
+        report.errors
+    );
+}
+
+const ROUTE: &str = r#"
+api_version = "v1"
+[rulesets.r]
+[[rulesets.r.rules]]
+name = "via-cache"
+hosts = ["registry.example"]
+action = "allow"
+route = { to = "https://cache.internal/registry", allow_private = true }
+[profiles.p]
+rulesets = ["r"]
+[[clients]]
+name = "c"
+source = "10.0.0.1"
+profile = "p"
+"#;
+
+#[test]
+fn compiles_routes() {
+    let (snap, _) = ok(ROUTE);
+    let rule = &snap.client("c").unwrap().effective.rules[0];
+    let route = rule.route.as_ref().unwrap();
+    assert_eq!((route.host.as_str(), route.port), ("cache.internal", 443));
+    assert!(route.allow_private);
+}
+
+#[test]
+fn refuses_invalid_routes() {
+    let route = "route = { to = \"https://cache.internal/registry\", allow_private = true }";
+    for (from, to) in [
+        // Only allow rules are routed.
+        ("action = \"allow\"", "action = \"deny\""),
+        // The id goes to assertions: it must not be an index.
+        ("name = \"via-cache\"\n", ""),
+        // The address checked is the target's.
+        (
+            route,
+            "route = { to = \"https://cache.internal\" }\nallow_private = true",
+        ),
+        (route, "route = { to = \"ftp://cache.internal\" }"),
+        (route, "route = { to = \"https://cache.internal/a/../b\" }"),
+    ] {
+        fails_with(&ROUTE.replace(from, to), "invalid-route");
+    }
+}
+
+#[test]
+fn refuses_routes_on_rewrite_hosts() {
+    fails_with(
+        &REWRITE.replace(
+            "[[rulesets.claude.inject]]",
+            "[[rulesets.claude.rules]]\nname = \"elsewhere\"\nhosts = [\"idp.example\"]\naction = \"allow\"\nroute = { to = \"https://cache.internal\" }\n[[rulesets.claude.inject]]",
+        ),
+        "route-rewrite-overlap",
+    );
+    // Other paths of the host are not owned.
+    let (snap, _) = compile_toml(&REWRITE.replace(
+        "[[rulesets.claude.inject]]",
+        "[[rulesets.claude.rules]]\nname = \"elsewhere\"\nhosts = [\"idp.example\"]\npaths = [\"/static/**\"]\naction = \"allow\"\nroute = { to = \"https://cache.internal\" }\n[[rulesets.claude.inject]]",
+    ));
+    assert!(snap.is_some());
+}
