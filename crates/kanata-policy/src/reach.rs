@@ -228,15 +228,17 @@ pub fn reach_growth(old: Option<&Snapshot>, new: &Snapshot) -> Vec<ReachGrowth> 
             .map(|c| c.effective.reach());
         let after = client.effective.reach();
         for secret in after.secrets {
+            // A destination a deny covered was not reached before: lifting the deny grows the
+            // reach.
             let known: Vec<&Destination> = before
                 .as_ref()
                 .and_then(|b| b.secrets.iter().find(|s| s.secret == secret.secret))
-                .map(|s| s.destinations.iter().collect())
+                .map(|s| s.destinations.iter().filter(|d| !d.denied).collect())
                 .unwrap_or_default();
             let added: Vec<Destination> = secret
                 .destinations
                 .into_iter()
-                .filter(|d| !known.iter().any(|k| k.same_place(d)))
+                .filter(|d| !d.denied && !known.iter().any(|k| k.same_place(d)))
                 .collect();
             if !added.is_empty() {
                 out.push(ReachGrowth {
@@ -276,6 +278,9 @@ ref = "KANATA_GH"
 [secrets.s]
 source = "b"
 ref = "claude"
+[secrets.reg]
+source = "env"
+ref = "KANATA_REG"
 [rulesets.kintone.slots.token]
 placeholder = "kintone-{id}"
 [[rulesets.kintone.inject]]
@@ -310,12 +315,20 @@ paths = ["/oauth/token"]
 name = "via-cache"
 hosts = ["registry.example"]
 route = { to = "https://cache.internal/registry" }
+[rulesets.cache.slots.reg]
+placeholder = "reg-{id}"
+[[rulesets.cache.inject]]
+slot = "reg"
+hosts = ["registry.example"]
+header = "authorization"
+via_routes = true
 [profiles.p]
 rulesets = ["kintone", "github", "claude", "cache"]
 [profiles.p.secrets]
 "kintone.token" = [{ when = { app = "12" }, secret = "k12" }, { secret = "kdef" }]
 "github.token" = "gh"
 "claude.session" = "s"
+"cache.reg" = "reg"
 [[clients]]
 name = "c"
 source = "10.0.0.0/24"
@@ -336,7 +349,7 @@ profile = "p"
         let e = testutil::effective(CONFIG, &settings(), "c");
         let reach = e.reach();
         let names: Vec<&str> = reach.secrets.iter().map(|s| s.secret.as_str()).collect();
-        assert_eq!(names, ["gh", "k12", "kdef", "s"]);
+        assert_eq!(names, ["gh", "k12", "kdef", "reg", "s"]);
         let gh = &reach.secrets[0].destinations;
         assert_eq!(gh.len(), 2);
         assert_eq!(gh[0].hosts, ["api.github.com"]);
@@ -345,7 +358,14 @@ profile = "p"
         assert!(gh[1].plaintext && gh[1].denied);
         let k12 = &reach.secrets[1].destinations[0];
         assert_eq!(k12.when["app"], "12");
-        assert_eq!(reach.secrets[3].destinations[0].via, Via::Rewrite);
+        // Carried through the route to its target.
+        assert!(
+            reach.secrets[3]
+                .destinations
+                .iter()
+                .any(|d| d.via == Via::Route && d.hosts == ["cache.internal"])
+        );
+        assert_eq!(reach.secrets[4].destinations[0].via, Via::Rewrite);
         assert_eq!(reach.routes[0].to, "https://cache.internal/registry");
     }
 
@@ -367,6 +387,17 @@ profile = "p"
             ("c", "gh")
         );
         assert_eq!(growth[0].added[0].hosts, ["api.github.com", "github.com"]);
+        // Lifting the deny that covered a destination grows the reach.
+        let undenied = testutil::snapshot(
+            &CONFIG.replace(
+                "[[rulesets.github.deny]]\nhosts = [\"uploads.github.com\"]\n",
+                "",
+            ),
+            &settings(),
+        );
+        let growth = reach_growth(Some(&old), &undenied);
+        assert_eq!(growth.len(), 1);
+        assert_eq!(growth[0].added[0].hosts, ["uploads.github.com"]);
     }
 
     /// A host and a path that fit patterns.
@@ -392,6 +423,7 @@ profile = "p"
         let placeholders: Vec<Placeholder> = [
             ("kintone.token", "kintone-AAAAAAAAAAAAAAAA"),
             ("github.token", "ghp_BBBBBBBBBBBBBBBB"),
+            ("cache.reg", "reg-CCCCCCCCCCCCCCCC"),
         ]
         .into_iter()
         .map(|(slot, value)| Placeholder {
@@ -401,6 +433,7 @@ profile = "p"
         })
         .collect();
         let mut planned = 0;
+        let mut routed = 0;
         for inject in &e.injects {
             for host in inject.hosts.iter().map(|h| example_host(h)) {
                 for (&port, tls) in inject.ports.iter().zip([true, false]) {
@@ -434,6 +467,11 @@ profile = "p"
                         let Ok(plan) = e.plan(&head, &verdict, Body::Empty, &placeholders) else {
                             continue;
                         };
+                        // Where the request is sent (a route's target for a routed request).
+                        let to = verdict.destination(&head);
+                        if verdict.route.is_some() && !plan.items.is_empty() {
+                            routed += 1;
+                        }
                         for item in &plan.items {
                             planned += 1;
                             let secret = reach
@@ -443,12 +481,14 @@ profile = "p"
                                 .unwrap_or_else(|| panic!("{} has no reach", item.secret));
                             assert!(
                                 secret.destinations.iter().any(|d| {
-                                    crate::host::host_matches(&host, &d.hosts)
-                                        && d.ports.contains(&port)
-                                        && (tls || d.plaintext)
+                                    crate::host::host_matches(&to.host, &d.hosts)
+                                        && d.ports.contains(&to.port)
+                                        && (to.tls || d.plaintext)
                                 }),
-                                "{} written to {host}:{port} outside its reach",
-                                item.secret
+                                "{} written to {}:{} outside its reach",
+                                item.secret,
+                                to.host,
+                                to.port
                             );
                         }
                     }
@@ -456,5 +496,6 @@ profile = "p"
             }
         }
         assert!(planned > 0);
+        assert!(routed > 0, "no routed request was planned");
     }
 }
