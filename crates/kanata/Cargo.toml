@@ -30,6 +30,7 @@ kanata-store.workspace = true
 nix = { version = "0.32.0", features = ["socket", "net", "signal", "user", "hostname", "fs"] }
 rand = "0.9"
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem", "crypto", "x509-parser"] }
+ring = "0.17.14"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }

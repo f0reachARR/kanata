@@ -41,6 +41,10 @@ pub(super) fn forwarded_headers(
         if lower == "host" {
             continue;
         }
+        // Only kanata states who sent a request.
+        if lower == crate::assertion::HEADER {
+            continue;
+        }
         let (Ok(n), Ok(v)) = (
             HeaderName::from_bytes(name.as_bytes()),
             HeaderValue::from_bytes(value),

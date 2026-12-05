@@ -331,6 +331,11 @@ fn evaluation(
     out
 }
 
+/// `GET /v1/assertion-keys`: the public keys route targets verify assertions with (a JWKS).
+pub(super) async fn assertion_keys(State(app): State<Arc<App>>) -> Answer {
+    Ok(Json(app.assertions.jwks().clone()).into_response())
+}
+
 /// `GET /v1/clients/{name}/reach`: where each of the client's secrets may be written.
 pub(super) async fn reach(State(app): State<Arc<App>>, UrlPath(name): UrlPath<String>) -> Answer {
     let snapshot = app.snapshot();

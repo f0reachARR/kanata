@@ -12,6 +12,9 @@ pub struct CompiledRoute {
     pub to: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub allow_private: bool,
+    /// Requests carry a signed assertion.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub assertion: bool,
     /// `https://` (TLS to the target) or `http://`.
     #[serde(skip)]
     pub tls: bool,
@@ -71,9 +74,15 @@ impl CompiledRoute {
                     .into(),
             );
         }
+        if route.assertion && !tls {
+            return Err(
+                "must be https:// to carry assertions (they would be readable on the way)".into(),
+            );
+        }
         Ok(Self {
             to: route.to.clone(),
             allow_private: route.allow_private,
+            assertion: route.assertion,
             tls,
             host: host.to_ascii_lowercase(),
             port,
@@ -122,6 +131,7 @@ mod tests {
         CompiledRoute::parse(&Route {
             to: to.into(),
             allow_private: false,
+            assertion: false,
         })
     }
 
@@ -144,6 +154,17 @@ mod tests {
         );
         assert_eq!(r.path_and_query("/x"), "/x");
         assert_eq!(r.authority(), "10.0.0.5:8080");
+    }
+
+    #[test]
+    fn assertions_need_tls() {
+        let route = |to: &str| Route {
+            to: to.into(),
+            allow_private: false,
+            assertion: true,
+        };
+        assert!(CompiledRoute::parse(&route("https://cache.internal")).is_ok());
+        assert!(CompiledRoute::parse(&route("http://cache.internal")).is_err());
     }
 
     #[test]

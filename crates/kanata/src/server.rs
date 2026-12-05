@@ -81,7 +81,12 @@ pub async fn start(settings: Settings) -> Result<Running> {
             store.clone(),
         ))
     });
-    let app = App::new(settings, store, ca, logger, upstream, fake_ip);
+    let assertions = Arc::new(crate::assertion::Assertions::load(
+        &settings.assertion,
+        &settings.state_dir,
+        &settings.internal_host,
+    )?);
+    let app = App::new(settings, store, ca, logger, upstream, fake_ip, assertions);
     app.load().await?;
     app.purge_former_default_clients().await?;
     let mut tasks = Tasks::default();

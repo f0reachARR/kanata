@@ -528,6 +528,24 @@
         }
       }
     },
+    "/v1/assertion-keys": {
+      "get": {
+        "summary": "The public keys route targets verify assertions with",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "`keys`"
+                }
+              }
+            },
+            "description": "A JWKS (Ed25519 keys)."
+          }
+        }
+      }
+    },
     "/v1/clients/{name}/reach": {
       "parameters": [
         {
@@ -1401,6 +1419,10 @@
           "allow_private": {
             "type": "boolean",
             "description": "The target may be a private address (and ranges in `private.allow`)."
+          },
+          "assertion": {
+            "type": "boolean",
+            "description": "Add a signed assertion (`x-kanata-assertion`) naming the client and what was injected\n(needs an `https://` target)."
           }
         },
         "required": [

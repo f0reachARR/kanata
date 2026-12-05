@@ -78,7 +78,7 @@ allow_private = true
 [[rulesets.routes.allow]]
 name = "via-cache"
 hosts = ["registry.test"]
-route = { to = "https://localhost/cache", allow_private = true }
+route = { to = "https://localhost/cache", allow_private = true, assertion = true }
 [[rulesets.routes.allow]]
 name = "plain"
 hosts = ["plain.test"]
@@ -275,6 +275,74 @@ async fn sends_routed_requests_to_their_target() {
     .await;
     assert_eq!(reply.status, 200, "{:?}", reply.body);
     assert_eq!(reply.body["headers"]["x-carry"], REAL);
+
+    // The assertion names the client, the route and the URL sent; a scope only when kanata
+    // injected something.
+    let keys = kanata::assertion::Assertions::load(
+        &Default::default(),
+        &env.dir.path().join("state"),
+        "proxy.internal",
+    )
+    .unwrap();
+    let verify = |reply: &common::Reply, path: &str| {
+        let token = reply.body["headers"]["x-kanata-assertion"]
+            .as_str()
+            .unwrap();
+        kanata::assertion::verify(
+            keys.jwks(),
+            token,
+            &kanata::assertion::Expect {
+                aud: "routes/allow/via-cache",
+                htm: "GET",
+                htu: &format!("https://localhost/cache{path}"),
+                now: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64,
+            },
+        )
+        .unwrap()
+    };
+    let claims = verify(&reply, "/pkg");
+    assert_eq!(claims.sub, "me");
+    assert_eq!(claims.origin, "https://registry.test");
+    assert!(claims.scope.is_some());
+    let reply = send(
+        env.https(),
+        Some(&ca),
+        "registry.test",
+        "GET",
+        "/pkg?x=1",
+        &[("x-kanata-assertion", "forged")],
+        "",
+    )
+    .await;
+    assert!(verify(&reply, "/pkg").scope.is_none());
+
+    // A client never sends its own assertion, routed or not.
+    let reply = send(
+        env.http(),
+        None,
+        "plain.test",
+        "GET",
+        "/echo",
+        &[("x-kanata-assertion", "forged")],
+        "",
+    )
+    .await;
+    assert!(reply.body["headers"].get("x-kanata-assertion").is_none());
+    let reply = send(
+        env.https(),
+        Some(&ca),
+        "localhost",
+        "GET",
+        "/echo",
+        &[("x-kanata-assertion", "forged")],
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    assert!(reply.body["headers"].get("x-kanata-assertion").is_none());
 
     // An upgrade is not forwarded through a route: the target gets a plain request.
     let reply = send(

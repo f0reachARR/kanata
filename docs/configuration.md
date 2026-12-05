@@ -53,6 +53,12 @@ rate_per_client = 100.0     # queries per second, over all DNS listeners
 # key = "/etc/kanata/ca.key"
 # publish = ["/etc/kanata/old-ca.pem"]  # also served by /ca.pem while moving to a new CA
 
+[assertion]
+# issuer = "proxy.internal"                     # `iss` of assertions (default: internal_host)
+# key = "/etc/kanata/assertion.key"            # Ed25519, PKCS#8 PEM; generated in state_dir when omitted
+# scope_key = "/etc/kanata/assertion-scope.key" # base64, 32 bytes or more; generated when omitted
+# publish = ["/etc/kanata/old-assertion.jwk"]  # public keys still published while rotating
+
 [upstream]
 # proxy = "http://proxy.corp:3128"     # names are still resolved and checked by kanata
 # ca = ["/etc/ssl/corp-ca.pem"]        # extra CAs trusted for upstream TLS
@@ -252,6 +258,7 @@ route = { to = "https://cache.internal/registry", allow_private = true }
 | --- | --- |
 | `to` | `https://host[:port][/prefix]` or `http://...`: a name or an IPv4 address, and a prefix of letters, digits, `-`, `_`, `.` and `~` segments. The request's path and query are appended to the prefix |
 | `allow_private` | The target may be a private address (and ranges in `private.allow`). The rule's own `allow_private` is refused: the address checked is the target's |
+| `assertion` | Add a signed assertion (`x-kanata-assertion`) naming the client, the route and what was injected, for the target to verify ([assertion.md](assertion.md)). Needs an `https://` target |
 
 The rule is matched against the request as the client sent it. A routed request goes to the
 target with the target's name in `host` and, over `https://`, a certificate verified for that

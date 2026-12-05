@@ -52,6 +52,7 @@ applying; a stale `If-Match` fails with 412 as it would without it. In `static` 
 | `POST /v1/rollback` | `{"generation": n}`: apply a past configuration as a new generation |
 | `GET /v1/nodes` | The generation each proxy sharing the store applied |
 | `GET /v1/capabilities` | API versions and features |
+| `GET /v1/assertion-keys` | The public keys route targets verify assertions with (a JWKS; `kanata assertion-keys`) |
 | `GET /v1/schema` | The JSON Schema of the configuration |
 | `GET /v1/openapi.json` | The OpenAPI description of this API |
 

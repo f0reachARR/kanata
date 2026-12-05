@@ -1,7 +1,7 @@
 # Design: stacked rules, routes to a cache, and assertions
 
-Status: proposal. Steps 1 to 4 of the plan (routes without assertions, stacked rules, secret
-reach, `via_routes`) are implemented, as [configuration.md](../configuration.md) and [api.md](../api.md)
+Status: proposal. Steps 1 to 5 of the plan (routes, stacked rules, secret reach, `via_routes`,
+assertions) are implemented, as [configuration.md](../configuration.md) and [api.md](../api.md)
 describe; the rest is not. Existing
 configurations and the broker protocol need not stay compatible: rules, rewrite kinds and broker
 messages may be replaced. The user documentation ([configuration.md](../configuration.md),
@@ -122,6 +122,9 @@ x-kanata-assertion: <JWS, alg EdDSA (Ed25519), typ "kanata-assertion+jwt">
   cache server's to judge.
 - An `x-kanata-assertion` header sent by the client is removed.
 - The assertion is built from types that cannot hold real values.
+- Implemented differences: `htu` has no query (an injected value may be in it), scopes of
+  broker-sourced secrets include the client and keys, and `assertion = true` needs an `https://`
+  target. The specification is [assertion.md](../assertion.md).
 - Keys: generated in `state_dir` like the CA, or given in the settings. The cache server is a
   route target, not a client, so it cannot reach the proxy's own host names (`internal_host` is
   served only to clients). Public keys are given as a JWKS by the admin API

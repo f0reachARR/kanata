@@ -53,6 +53,10 @@ struct Planned {
     placeholders: Arc<Vec<Placeholder>>,
     plan: Plan,
     allow_private: bool,
+    /// For a routed request: the routed rule and its route.
+    route: Option<(String, kanata_policy::route::CompiledRoute)>,
+    /// Where the client sent the request: scheme, host and port.
+    origin: String,
     /// A WebSocket upgrade, which may take the connection over.
     downstream_upgrade: Option<OnUpgrade>,
 }
@@ -90,6 +94,8 @@ struct Written {
     /// A sign rule's request as the broker wants it sent: failures from here on are the
     /// rewrite's.
     signing: bool,
+    /// The assertion for a routed request whose route asks for one.
+    assertion: Option<String>,
 }
 
 pub async fn handle(ctx: Arc<ConnCtx>, req: Request<Incoming>) -> Response<Body> {
@@ -214,6 +220,10 @@ pub async fn handle(ctx: Arc<ConnCtx>, req: Request<Incoming>) -> Response<Body>
         Err(blocked) => return refuse(&ctx, record, blocked, effective.hint.as_deref(), started),
     };
     let allow_private = verdict.allow_private();
+    let route = verdict
+        .route
+        .and_then(|r| verdict.rule.map(|rule| (rule.id.clone(), r.clone())));
+    let origin = origin(&host, ctx.port, ctx.tls);
     let to = verdict.destination(&head);
     if verdict.route.is_some() {
         record.routed_to = Some(format!("{}:{}", to.host, to.port));
@@ -235,6 +245,8 @@ pub async fn handle(ctx: Arc<ConnCtx>, req: Request<Incoming>) -> Response<Body>
         placeholders,
         plan,
         allow_private,
+        route,
+        origin,
         downstream_upgrade,
     };
     forward(&ctx, planned, record, started).await
@@ -367,14 +379,68 @@ async fn forward(
         .iter()
         .map(|n| format!("{}:{}:{}", n.inject, n.key, n.reason))
         .collect();
-    let written = match write_values(ctx, &mut p, signed, record, head_only, started).await {
+    let mut written = match write_values(ctx, &mut p, signed, record, head_only, started).await {
         Ok((r, w)) => {
             record = r;
             w
         }
         Err(response) => return response,
     };
+    written.assertion = assertion(ctx, &p, &record, &written);
     send(ctx, p, written, record, started).await
+}
+
+/// `scheme://host[:port]` of where the client sent a request.
+fn origin(host: &str, port: u16, tls: bool) -> String {
+    let scheme = if tls { "https" } else { "http" };
+    if port == if tls { 443 } else { 80 } {
+        format!("{scheme}://{host}")
+    } else {
+        format!("{scheme}://{host}:{port}")
+    }
+}
+
+/// The assertion of a routed request whose route asks for one, from what was actually written:
+/// the secrets whose values were injected (by name; broker values also by client and keys),
+/// and the URL sent without its query, which may hold an injected value.
+fn assertion(ctx: &ConnCtx, p: &Planned, record: &RequestRecord, w: &Written) -> Option<String> {
+    let (rule, route) = p.route.as_ref().filter(|(_, r)| r.assertion)?;
+    let config = &p.snapshot.config;
+    let parts: Vec<crate::assertion::ScopePart<'_>> = p
+        .plan
+        .items
+        .iter()
+        .zip(&record.injected)
+        .filter(|(_, injected)| injected.skipped.is_none())
+        .map(|(item, _)| {
+            let per_client = config.secrets.get(&item.secret).is_some_and(|s| {
+                config
+                    .secret_sources
+                    .get(&s.source)
+                    .is_some_and(|src| src.kind == kanata_policy::config::SourceType::Grpc)
+            });
+            crate::assertion::ScopePart {
+                secret: &item.secret,
+                per_client: per_client.then_some((p.client.as_str(), &item.keys)),
+            }
+        })
+        .collect();
+    let assertions = &ctx.app.assertions;
+    let now = now_unix();
+    let path = w.path_and_query.split('?').next().unwrap_or("/");
+    let claims = crate::assertion::Claims {
+        iss: assertions.issuer().to_string(),
+        aud: rule.clone(),
+        sub: p.client.clone(),
+        origin: p.origin.clone(),
+        scope: assertions.scope(rule, &parts),
+        htm: p.method.clone(),
+        htu: format!("https://{}{path}", route.authority()),
+        iat: now,
+        exp: now + crate::assertion::LIFETIME,
+        jti: assertions.jti(),
+    };
+    Some(assertions.sign(&claims))
 }
 
 /// The body is read up to the limit when it has to be inspected; otherwise it is passed on as

@@ -61,6 +61,8 @@ pub struct Settings {
     #[serde(default)]
     pub ca: Ca,
     #[serde(default)]
+    pub assertion: Assertion,
+    #[serde(default)]
     pub upstream: Upstream,
     #[serde(default)]
     pub private: Private,
@@ -189,6 +191,21 @@ pub struct Ca {
     pub cert: Option<PathBuf>,
     pub key: Option<PathBuf>,
     /// Other CA certificates still published by `/ca.pem` (while moving to a new CA).
+    pub publish: Vec<PathBuf>,
+}
+
+/// Assertions added to routed requests (`route.assertion`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Assertion {
+    /// `iss` of the assertions (default: `internal_host`). Proxies sharing a cache may share it.
+    pub issuer: Option<String>,
+    /// The Ed25519 signing key (PKCS#8 PEM). Generated in the state directory when omitted.
+    pub key: Option<PathBuf>,
+    /// The key scopes are computed with (at least 32 bytes, base64). Generated in the state
+    /// directory when omitted; proxies sharing a cache share it.
+    pub scope_key: Option<PathBuf>,
+    /// Public keys (JWK or JWKS files) published besides the current one, while rotating.
     pub publish: Vec<PathBuf>,
 }
 

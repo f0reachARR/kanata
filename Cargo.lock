@@ -1590,6 +1590,7 @@ dependencies = [
  "nix",
  "rand 0.9.5",
  "rcgen",
+ "ring",
  "rustls 0.23.46",
  "schemars",
  "serde",

@@ -20,6 +20,9 @@ pub(super) async fn send(
         w.body.is_some(),
         (&p.host, p.port, p.tls),
     );
+    if let Some(assertion) = &w.assertion {
+        builder = builder.header(crate::assertion::HEADER, assertion);
+    }
     let upstream_body = match (w.body, p.body) {
         (Some(changed), _) => {
             builder = builder.header(http::header::CONTENT_LENGTH, changed.len());

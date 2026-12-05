@@ -89,6 +89,8 @@ enum Command {
     Effective { client: String },
     /// Show where each of a client's secrets may be written, and its routes.
     Reach { client: String },
+    /// Print the public keys route targets verify assertions with (a JWKS).
+    AssertionKeys,
     /// Show recent requests.
     Logs {
         #[arg(long)]
@@ -222,6 +224,9 @@ fn main() -> Result<()> {
                     .await
                     .map(|_| true)
             }
+            Command::AssertionKeys => cli::show(&admin()?, "/v1/assertion-keys")
+                .await
+                .map(|_| true),
             Command::Logs {
                 client: c,
                 decision,

@@ -269,6 +269,7 @@ pub(super) async fn write_values(
             body: body_bytes,
             reflections,
             signing,
+            assertion: None,
         },
     ))
 }

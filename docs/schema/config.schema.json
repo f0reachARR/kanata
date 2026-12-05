@@ -398,6 +398,10 @@
         "allow_private": {
           "description": "The target may be a private address (and ranges in `private.allow`).",
           "type": "boolean"
+        },
+        "assertion": {
+          "description": "Add a signed assertion (`x-kanata-assertion`) naming the client and what was injected\n(needs an `https://` target).",
+          "type": "boolean"
         }
       },
       "additionalProperties": false,

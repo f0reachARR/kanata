@@ -452,6 +452,10 @@ pub struct Route {
     /// The target may be a private address (and ranges in `private.allow`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_private: bool,
+    /// Add a signed assertion (`x-kanata-assertion`) naming the client and what was injected
+    /// (needs an `https://` target).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub assertion: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -233,6 +233,13 @@ pub fn document() -> Value {
         }),
     );
     path(
+        "/v1/assertion-keys",
+        json!({ "get": {
+            "summary": "The public keys route targets verify assertions with",
+            "responses": { "200": ok("A JWKS (Ed25519 keys).", object("`keys`")) },
+        }}),
+    );
+    path(
         "/v1/clients/{name}/reach",
         json!({
             "parameters": [param("name", "path", "The client (or `~<address>`).", json!({ "type": "string" }))],
