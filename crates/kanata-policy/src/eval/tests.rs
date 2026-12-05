@@ -686,6 +686,39 @@ profile = "p"
     assert_eq!(plan("/set/a%2Fb"), Ok(0));
 }
 
+/// Readings allowed by different rules reach internal addresses only if every rule allows it,
+/// whichever rule the verdict names.
+#[test]
+fn encoded_slashes_take_the_stricter_allow_private() {
+    let text = r#"
+api_version = "v1"
+[rulesets.r]
+[[rulesets.r.rules]]
+hosts = ["p.example"]
+paths = ["/x/*"]
+action = "allow"
+allow_private = true
+on_unscannable = "block"
+[[rulesets.r.rules]]
+hosts = ["p.example"]
+action = "allow"
+[profiles.p]
+rulesets = ["r"]
+[[clients]]
+name = "c"
+source = "10.0.0.0/24"
+profile = "p"
+"#;
+    let e = testutil::effective(text, &settings(), "c");
+    let private = |path: &str| {
+        let req = Req::https("p.example", path);
+        e.check(&req.head()).unwrap().allow_private()
+    };
+    assert!(private("/x/y"));
+    // `/x/y` as a separator, one segment `x/y` otherwise: the second rule allows that one.
+    assert!(!private("/x%2Fy"));
+}
+
 /// A slot with fields: each inject rule replaces its own field's placeholder, and a field's
 /// placeholder is bound only where an inject rule of that field goes.
 #[test]

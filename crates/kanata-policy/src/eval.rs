@@ -150,6 +150,9 @@ pub struct Verdict<'e> {
     pub monitored: Option<Blocked>,
     /// The rewrite rule that owns the request: it goes to the broker, never as it is.
     pub rewrite: Option<&'e CompiledRewrite>,
+    /// Whether internal addresses may be reached: only when the rules of every reading of the
+    /// path allow it, which may be more than `rule` says.
+    allow_private: bool,
 }
 
 impl Verdict<'_> {
@@ -158,7 +161,7 @@ impl Verdict<'_> {
     }
 
     pub fn allow_private(&self) -> bool {
-        self.rule.is_some_and(|r| r.allow_private)
+        self.allow_private
     }
 }
 
@@ -394,6 +397,8 @@ impl Effective {
         // any reading, then no allow in some reading.
         let mut decided: Result<&CompiledRule, Blocked> =
             Err(Blocked::new(BlockReason::NotAllowed));
+        // Readings may be allowed by different rules: internal addresses only if all allow them.
+        let mut allow_private = true;
         for (i, path) in readings.iter().enumerate() {
             let this = match self
                 .rules
@@ -405,7 +410,10 @@ impl Effective {
                     Err(Blocked::by(BlockReason::PathDenied, &r.id))
                 }
                 // A tunnel on this port would have been relayed before reaching HTTP.
-                Some(r) => Ok(r),
+                Some(r) => {
+                    allow_private &= r.allow_private;
+                    Ok(r)
+                }
             };
             decided = match (i, decided, this) {
                 (0, _, this) => this,
@@ -444,6 +452,7 @@ impl Effective {
                 rule: Some(rule),
                 monitored: None,
                 rewrite: Some(rw),
+                allow_private,
             });
         }
         match (decided, self.mode) {
@@ -451,6 +460,7 @@ impl Effective {
                 rule: Some(rule),
                 monitored: None,
                 rewrite: None,
+                allow_private,
             }),
             // Monitor relaxes the rules for ports 80 and 443 only; other ports stay enforced.
             (Err(blocked), ProfileMode::Monitor) if head.port == 80 || head.port == 443 => {
@@ -458,6 +468,7 @@ impl Effective {
                     rule: None,
                     monitored: Some(blocked),
                     rewrite: None,
+                    allow_private: false,
                 })
             }
             (Err(blocked), _) => Err(blocked),
