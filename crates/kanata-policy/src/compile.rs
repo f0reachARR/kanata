@@ -70,8 +70,15 @@ const FORBIDDEN_HEADERS: &[&str] = &[
     "content-length",
 ];
 
-/// Headers allow rules may not set or remove: framing, routing and what only kanata writes.
-const PROTECTED_HEADERS: &[&str] = &["x-proxy-client", "x-kanata-assertion", "forwarded", "via"];
+/// Headers allow rules may not set or remove: framing, routing, what only kanata writes, and
+/// `content-encoding`, which decides whether kanata can read the body it checks.
+const PROTECTED_HEADERS: &[&str] = &[
+    "x-proxy-client",
+    "x-kanata-assertion",
+    "forwarded",
+    "via",
+    "content-encoding",
+];
 
 /// Whether a header value is a constant that is safe to send (visible ASCII, spaces and tabs).
 fn valid_header_value(value: &str) -> bool {
