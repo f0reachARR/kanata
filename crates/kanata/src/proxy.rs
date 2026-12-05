@@ -301,38 +301,48 @@ async fn handle(
             && let (Some(effective), Some(name)) = (&effective, &sni)
         {
             let name = normalize_host(name);
-            let mismatch = dns_name
-                .as_deref()
-                .is_some_and(|d| normalize_host(d) != name);
-            if !mismatch {
-                let relayed = match effective.connection(Some(&name), port) {
-                    Connection::Passthrough(rule) => Some((RelayKind::Passthrough, rule)),
-                    Connection::Tunnel(rule) => Some((RelayKind::Tunnel, rule)),
-                    Connection::Blocked(b) if port != 443 => {
-                        app.metrics
-                            .request(Decision::Blocked, Some(b.reason.into()));
-                        app.logger.connection(refused(Some(&name), &b));
-                        return Ok(());
-                    }
-                    Connection::Http | Connection::Blocked(_) => None,
-                };
-                if let Some((kind, rule)) = relayed {
-                    return relay(
-                        app.clone(),
-                        stream,
-                        Bytes::from(buf),
-                        RelayTarget {
-                            client: client.clone(),
-                            source,
-                            host: name,
-                            port,
-                            rule: rule.id.clone(),
-                            allow_private: rule.allow_private,
-                            kind,
-                        },
-                    )
-                    .await;
+            // The SNI names another host than the one the fake address was given for. No request
+            // could pass on this connection (Host must match both), so it is closed without
+            // decrypting, on every port. The record keeps both names for the operator.
+            if let Some(dns) = dns_name.as_deref()
+                && normalize_host(dns) != name
+            {
+                let b = Blocked::new(BlockReason::DnsHostMismatch);
+                app.metrics
+                    .request(Decision::Blocked, Some(b.reason.into()));
+                app.logger.connection(ConnectionRecord {
+                    sni: Some(name),
+                    ..refused(Some(dns), &b)
+                });
+                return Ok(());
+            }
+            let relayed = match effective.connection(Some(&name), port) {
+                Connection::Passthrough(rule) => Some((RelayKind::Passthrough, rule)),
+                Connection::Tunnel(rule) => Some((RelayKind::Tunnel, rule)),
+                Connection::Blocked(b) if port != 443 => {
+                    app.metrics
+                        .request(Decision::Blocked, Some(b.reason.into()));
+                    app.logger.connection(refused(Some(&name), &b));
+                    return Ok(());
                 }
+                Connection::Http | Connection::Blocked(_) => None,
+            };
+            if let Some((kind, rule)) = relayed {
+                return relay(
+                    app.clone(),
+                    stream,
+                    Bytes::from(buf),
+                    RelayTarget {
+                        client: client.clone(),
+                        source,
+                        host: name,
+                        port,
+                        rule: rule.id.clone(),
+                        allow_private: rule.allow_private,
+                        kind,
+                    },
+                )
+                .await;
             }
         }
     }

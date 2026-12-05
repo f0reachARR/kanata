@@ -131,3 +131,8 @@ Blocked requests are answered with this JSON and the header `x-kanata-reason`:
 Besides `allowed`, `monitored` and `blocked`, request records have the decisions `rewritten`
 (owned by a rewrite rule and handled by the broker) and `answered` (a broker answered instead of
 giving a value).
+
+Connections refused without an answer over HTTP are logged as connection records with the kind
+`blocked`: ports other than 80 and 443 have no HTTP to answer on, and a TLS connection whose SNI
+names another host than the fake-ip name (`dns-host-mismatch`) is closed after the ClientHello
+on every port, with the fake-ip name as `host` and the SNI as `sni`.

@@ -136,6 +136,38 @@ audit = "{{dir}}/audit.jsonl"
     let reply = common::send(at, None, "other.example", "GET", "/", &[], "").await;
     assert_eq!(reply.body["reason"], "dns-host-mismatch");
 
+    // TLS naming another host in the SNI: closed after the ClientHello, with both names logged.
+    let tcp = tokio::net::TcpStream::connect((web, running.https[0].port()))
+        .await
+        .unwrap();
+    let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(rustls::RootCertStore::empty())
+    .with_no_client_auth();
+    let handshake = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
+        .connect("other.example".try_into().unwrap(), tcp)
+        .await;
+    let error = handshake.expect_err("the handshake must not complete");
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::UnexpectedEof,
+        "closed, not answered: {error}"
+    );
+    let log = std::fs::read_to_string(dir.path().join("requests.jsonl")).unwrap();
+    let record = log
+        .lines()
+        .find(|l| l.contains("\"sni\":\"other.example\""))
+        .unwrap_or_else(|| panic!("no record of the mismatch:\n{log}"));
+    assert!(record.contains("\"kind\":\"blocked\""), "{record}");
+    assert!(record.contains("\"host\":\"web.example\""), "{record}");
+    assert!(
+        record.contains("\"reason\":\"dns-host-mismatch\""),
+        "{record}"
+    );
+
     // An address of the range that was never given out.
     let unknown = SocketAddr::new("127.100.200.200".parse().unwrap(), running.http[0].port());
     let reply = common::send(unknown, None, "web.example", "GET", "/", &[], "").await;

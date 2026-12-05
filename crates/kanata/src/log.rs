@@ -70,7 +70,7 @@ labels! {
         Passthrough = "passthrough",
         /// Bytes relayed as is, chosen by the fake-ip name.
         Tunnel = "tunnel",
-        /// Refused before reading anything (no HTTP to answer on).
+        /// Refused and closed without answering over HTTP.
         Blocked = "blocked",
     }
 }
@@ -221,6 +221,9 @@ pub struct ConnectionRecord {
     pub generation: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// The SNI, when it is not the host (a `dns-host-mismatch`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sni: Option<String>,
     pub port: u16,
     pub decision: Decision,
     #[serde(skip_serializing_if = "Option::is_none")]
