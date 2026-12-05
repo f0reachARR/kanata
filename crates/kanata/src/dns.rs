@@ -480,7 +480,9 @@ pub async fn answer(
         response.metadata.response_code = ResponseCode::Refused;
         return response.to_vec().ok();
     }
-    let Some(question) = request.queries.first() else {
+    // Exactly one question: only that name is checked, and in resolve mode the query is
+    // forwarded as it came, so another question would reach upstream unchecked.
+    let [question] = request.queries.as_slice() else {
         response.metadata.response_code = ResponseCode::FormErr;
         return response.to_vec().ok();
     };

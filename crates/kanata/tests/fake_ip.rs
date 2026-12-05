@@ -7,7 +7,7 @@ mod common;
 
 use std::net::{IpAddr, SocketAddr};
 
-use hickory_proto::op::{Message, MessageType, OpCode, Query};
+use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{Name, RData, RecordType};
 use kanata::server;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -141,6 +141,21 @@ audit = "{{dir}}/audit.jsonl"
     assert!(empty.answers.is_empty());
     let https = resolve(dns, "ssh.example.", RecordType::HTTPS).await;
     assert!(https.answers.is_empty());
+
+    // Only queries with exactly one question are answered (a second name would go unchecked).
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut query = Message::new(8, MessageType::Query, OpCode::Query);
+    for name in ["web.example.", "data.attacker.example."] {
+        query
+            .queries
+            .push(Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
+    }
+    socket.send_to(&query.to_vec().unwrap(), dns).await.unwrap();
+    let mut buf = vec![0u8; 1500];
+    let (n, _) = socket.recv_from(&mut buf).await.unwrap();
+    let reply = Message::from_vec(&buf[..n]).unwrap();
+    assert_eq!(reply.metadata.response_code, ResponseCode::FormErr);
+    assert!(reply.answers.is_empty());
 
     // A tunnel: bytes are relayed as is to the name behind the fake address.
     let mut conn = tokio::net::TcpStream::connect((ssh, running.https[0].port()))
