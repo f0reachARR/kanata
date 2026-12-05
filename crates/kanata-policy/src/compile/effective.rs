@@ -255,6 +255,7 @@ fn compile_inject(
             })
             .collect(),
         plaintext: rule.plaintext,
+        via_routes: rule.via_routes,
         refresh_on_status: rule.refresh_on_status.clone(),
         assignment: assignment.to_vec(),
         path_patterns: rule.paths.iter().map(|p| path::pattern(p)).collect(),
@@ -348,7 +349,7 @@ pub(super) fn check_effective(
             check_connection_overlaps(rules, j, report, &scope);
         }
         if rule.action == Action::Allow {
-            warn_overridden(rules, j, report, &scope);
+            warn_overridden(effective, j, report, &scope);
             warn_route_conflicts(rules, j, report, &scope);
         }
     }
@@ -401,12 +402,21 @@ fn check_connection_overlaps(
 /// An allow (`rules[j]`) that never takes effect: a deny always overrides it, or, for a derived
 /// rule, a routed allow sends its requests elsewhere, where its inject rule does not apply.
 fn warn_overridden(
-    rules: &[CompiledRule],
+    effective: &Effective,
     j: usize,
     report: &mut Report,
     scope: &dyn Fn(Issue) -> Issue,
 ) {
+    let rules = &effective.rules;
     let rule = &rules[j];
+    // Inject rules with `via_routes` also inject into routed requests.
+    let carried = rule.is_derived()
+        && rule.derived_from.iter().all(|id| {
+            effective
+                .injects
+                .iter()
+                .any(|i| &i.id == id && i.via_routes)
+        });
     let deny = rules
         .iter()
         .find(|d| d.action == Action::Deny && d.unless.is_none() && rule.covered_by(d));
@@ -432,7 +442,7 @@ fn warn_overridden(
             ),
             d,
         ),
-        (None, true) if rule.route.is_none() => match routed() {
+        (None, true) if rule.route.is_none() && !carried => match routed() {
             Some(a) => (
                 IssueCode::DerivedRuleRouted,
                 format!(

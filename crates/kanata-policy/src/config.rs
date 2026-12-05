@@ -529,6 +529,10 @@ pub struct InjectRule {
     /// Also inject over plain HTTP.
     #[serde(default, skip_serializing_if = "is_false")]
     pub plaintext: bool,
+    /// Also inject into routed requests that fit this rule as the client sent them: the value
+    /// goes to the route's target (over TLS unless `plaintext`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub via_routes: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_private: bool,
     /// Drop the cached value when the upstream answers one of these statuses.

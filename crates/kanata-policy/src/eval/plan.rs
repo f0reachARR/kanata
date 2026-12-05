@@ -12,6 +12,9 @@ struct Scan<'r> {
     port: u16,
     tls: bool,
     readings: Vec<Vec<String>>,
+    /// For a routed request, the request as the client sent it (host normalized), which inject
+    /// rules with `via_routes` are matched against, and whether the target is reached over TLS.
+    sent: Option<Sent>,
     /// Upper-case.
     method: String,
     query: Option<Vec<(String, String)>>,
@@ -19,12 +22,69 @@ struct Scan<'r> {
     encoded: bool,
 }
 
+/// A routed request as the client sent it.
+struct Sent {
+    host: String,
+    readings: Vec<Vec<String>>,
+    query: Option<Vec<(String, String)>>,
+    target_tls: bool,
+}
+
 impl<'r> Scan<'r> {
+    /// Whether an inject rule applies: it fits where the request is sent, or, with `via_routes`,
+    /// it fits the routed request as sent and the target is reached over TLS (or the rule allows
+    /// plain HTTP).
+    fn inject_fits(&self, inject: &CompiledInject) -> bool {
+        inject.matches_all(
+            &self.host,
+            self.port,
+            self.tls,
+            &self.method,
+            &self.readings,
+            self.query.as_deref(),
+        ) || self.carries(inject)
+            && inject.matches_all(
+                &self.sent.as_ref().expect("carries").host,
+                self.head.port,
+                self.head.tls,
+                &self.method,
+                &self.sent.as_ref().expect("carries").readings,
+                self.sent.as_ref().expect("carries").query.as_deref(),
+            )
+    }
+
+    /// Whether the request is routed and an inject rule carries its value through the route.
+    fn carries(&self, inject: &CompiledInject) -> bool {
+        inject.via_routes
+            && self
+                .sent
+                .as_ref()
+                .is_some_and(|s| s.target_tls || inject.plaintext)
+    }
+
+    /// Whether a placeholder of the inject rule's slot may be in this request: the rule names
+    /// where it is sent, or carries it through the route from the host the client named.
+    fn binds(&self, inject: &CompiledInject) -> bool {
+        crate::host::host_matches(&self.host, &inject.hosts)
+            || self.carries(inject)
+                && crate::host::host_matches(
+                    &self.sent.as_ref().expect("carries").host,
+                    &inject.hosts,
+                )
+    }
+
     fn new(head: &'r Head<'r>, verdict: &Verdict<'_>, body: Body<'r>) -> Self {
         let to = verdict.destination(head);
+        let sent = verdict.route.map(|route| Sent {
+            host: normalize_host(head.host),
+            readings: path::readings(head.path_and_query).unwrap_or_default(),
+            query: path::query_pairs(head.path_and_query),
+            target_tls: route.tls,
+        });
         Scan {
             head,
             body,
+            sent,
             readings: path::readings(&to.path_and_query).unwrap_or_default(),
             query: path::query_pairs(&to.path_and_query),
             host: to.host,
@@ -88,14 +148,7 @@ impl Effective {
         let mut claims = Claims::default();
         for (inject_index, inject) in self.injects.iter().enumerate() {
             // Injected only when every reading of the path fits the rule.
-            if !inject.matches_all(
-                &scan.host,
-                scan.port,
-                scan.tls,
-                &scan.method,
-                &scan.readings,
-                scan.query.as_deref(),
-            ) {
+            if !scan.inject_fits(inject) {
                 continue;
             }
             let Some(slot) = self.slots.iter().find(|s| s.key == inject.slot) else {
@@ -193,11 +246,10 @@ impl Effective {
             // The owner's slot is bound to the requests it owns, every field of it.
             let owned = verdict.rewrite.is_some_and(|rw| rw.slot == ph.slot) && self.is_current(ph);
             let bound = owned
-                || self.injects.iter().any(|i| {
-                    i.slot == ph.slot
-                        && i.field == ph.field
-                        && crate::host::host_matches(&scan.host, &i.hosts)
-                });
+                || self
+                    .injects
+                    .iter()
+                    .any(|i| i.slot == ph.slot && i.field == ph.field && scan.binds(i));
             if !bound {
                 let rule = self
                     .injects

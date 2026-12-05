@@ -1,7 +1,7 @@
 # Design: stacked rules, routes to a cache, and assertions
 
-Status: proposal. Steps 1 to 3 of the plan (routes without assertions, stacked rules, secret
-reach) are implemented, as [configuration.md](../configuration.md) and [api.md](../api.md)
+Status: proposal. Steps 1 to 4 of the plan (routes without assertions, stacked rules, secret
+reach, `via_routes`) are implemented, as [configuration.md](../configuration.md) and [api.md](../api.md)
 describe; the rest is not. Existing
 configurations and the broker protocol need not stay compatible: rules, rewrite kinds and broker
 messages may be replaced. The user documentation ([configuration.md](../configuration.md),

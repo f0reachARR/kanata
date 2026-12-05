@@ -684,6 +684,10 @@
           "description": "Also inject over plain HTTP.",
           "type": "boolean"
         },
+        "via_routes": {
+          "description": "Also inject into routed requests that fit this rule as the client sent them: the value\ngoes to the route's target (over TLS unless `plaintext`).",
+          "type": "boolean"
+        },
         "allow_private": {
           "type": "boolean"
         },

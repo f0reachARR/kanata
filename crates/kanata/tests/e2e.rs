@@ -88,12 +88,21 @@ name = "public-only"
 hosts = ["public.test"]
 route = { to = "https://localhost/cache" }
 
+[rulesets.carry.slots.key]
+placeholder = "carry-{id}"
+[[rulesets.carry.inject]]
+slot = "key"
+hosts = ["registry.test"]
+header = "x-carry"
+via_routes = true
+
 [profiles.p]
-rulesets = ["guard", "api", "broken", "routes"]
+rulesets = ["guard", "api", "broken", "routes", "carry"]
 hint = "ask for {host}"
 [profiles.p.secrets]
 "api.key" = "key"
 "broken.key" = "missing"
+"carry.key" = "key"
 
 [[clients]]
 name = "me"
@@ -251,6 +260,21 @@ async fn sends_routed_requests_to_their_target() {
     .await;
     assert_eq!(reply.status, 200, "{:?}", reply.body);
     assert_eq!(reply.body["headers"]["x-api-key"], REAL);
+
+    // An inject rule for the host the client named, with `via_routes`, goes to the target.
+    let carry = env.placeholder("carry.key").await;
+    let reply = send(
+        env.https(),
+        Some(&ca),
+        "registry.test",
+        "GET",
+        "/pkg",
+        &[("x-carry", &carry)],
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    assert_eq!(reply.body["headers"]["x-carry"], REAL);
 
     // An upgrade is not forwarded through a route: the target gets a plain request.
     let reply = send(

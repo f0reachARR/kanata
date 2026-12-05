@@ -257,7 +257,11 @@ The rule is matched against the request as the client sent it. A routed request 
 target with the target's name in `host` and, over `https://`, a certificate verified for that
 name. Injection and placeholders are decided for the target: an inject rule applies when its
 hosts, ports and paths fit the target and the path sent (prefix included), and a placeholder whose
-inject rules do not name the target is blocked (`placeholder-to-unbound-host`). An inject rule
+inject rules do not name the target is blocked (`placeholder-to-unbound-host`). An inject rule with
+`via_routes = true` also applies when it fits the request as the client sent it (its host, port
+and path), so that the origin's credentials reach the target, for example a cache that fetches
+from the origin with them; only over TLS to the target, unless the rule has `plaintext = true`.
+Keys taken from `host` are the target's. An inject rule
 naming the target also allows clients to reach the target directly, unless it has `allow = false`.
 A path that does not start with `/` is refused (`bad-path`). WebSocket upgrades are not forwarded
 through a route: the target gets a plain request. Request records name the target in `routed_to`.
@@ -289,6 +293,7 @@ requests.
 | `keys` | Named keys taken out of the request to choose the secret (below) |
 | `allow` | `false` stops the derived allow rule |
 | `plaintext` | `true` also injects over plain HTTP |
+| `via_routes` | `true` also injects into routed requests that fit the rule as the client sent them: the value goes to the route's target (below) |
 | `allow_private` | Copied to the derived rule |
 | `refresh_on_status` | Drop the cached value when the upstream answers these statuses (at most every 30s; for `grpc` sources only the client's value, and the interval is per client) |
 

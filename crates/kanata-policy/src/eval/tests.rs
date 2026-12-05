@@ -1384,3 +1384,46 @@ fn unclear_routes_are_refused_in_monitor_mode() {
         Some(BlockReason::PathDenied)
     );
 }
+
+#[test]
+fn via_routes_carries_values_to_tls_targets_only() {
+    let text = ROUTES.replace(
+        "hosts = [\"registry.example\"]\nheader = \"authorization\"",
+        "hosts = [\"registry.example\"]\nheader = \"authorization\"\nvia_routes = true",
+    );
+    let e = testutil::effective(&text, &settings(), "c");
+    // Routed to an https target: the registry's token goes with it.
+    let req = Req::https("registry.example", "/pkg")
+        .header("authorization", "Bearer reg-AAAAAAAAAAAAAAAA");
+    let plan = run_routed(&e, &req).unwrap();
+    let mut secrets: Vec<&str> = plan.items.iter().map(|i| i.secret.as_str()).collect();
+    secrets.sort();
+    assert_eq!(secrets, ["cache", "reg"]);
+    // The reach names the target.
+    let reach = e.reach();
+    let reg = reach.secrets.iter().find(|s| s.secret == "reg").unwrap();
+    assert!(
+        reg.destinations
+            .iter()
+            .any(|d| d.via == crate::reach::Via::Route && d.hosts == ["cache.internal"])
+    );
+
+    // An http target without `plaintext`: neither injected nor allowed to carry the placeholder.
+    let plain = text.replace(
+        "https://cache.internal/registry",
+        "http://cache.internal/registry",
+    );
+    let e = testutil::effective(&plain, &settings(), "c");
+    assert_eq!(
+        run_routed(&e, &req).unwrap_err(),
+        BlockReason::PlaceholderToUnboundHost
+    );
+    let bare = Req::https("registry.example", "/pkg");
+    assert!(
+        run_routed(&e, &bare)
+            .unwrap()
+            .items
+            .iter()
+            .all(|i| i.secret != "reg")
+    );
+}

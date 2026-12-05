@@ -143,6 +143,36 @@ impl Effective {
                     },
                 );
             }
+            if !inject.via_routes {
+                continue;
+            }
+            // Routed requests the inject rule may fit as sent carry the value to the target.
+            for rule in self.rules.iter() {
+                let Some(route) = &rule.route else { continue };
+                let fits = crate::host::lists_overlap(&rule.hosts, &inject.hosts)
+                    && rule.ports.iter().any(|p| inject.ports.contains(p))
+                    && path::pattern_sets_may_intersect(&rule.path_patterns, &inject.path_patterns);
+                if !fits || !(route.tls || inject.plaintext) {
+                    continue;
+                }
+                for entry in &inject.assignment {
+                    add(
+                        entry,
+                        Destination {
+                            via: Via::Route,
+                            rule: format!("{} -> {}", inject.id, rule.id),
+                            slot: inject.slot.clone(),
+                            hosts: vec![route.host.clone()],
+                            ports: vec![route.port],
+                            methods: vec![],
+                            paths: vec![],
+                            plaintext: !route.tls,
+                            when: BTreeMap::new(),
+                            denied: false,
+                        },
+                    );
+                }
+            }
         }
         for rw in &self.rewrites {
             let is_denied = denied(&rw.hosts, &[443], &[], &rw.path_patterns);

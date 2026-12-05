@@ -254,6 +254,8 @@ pub struct CompiledInject {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub keys: Vec<(String, Vec<KeySource>)>,
     pub plaintext: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub via_routes: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub refresh_on_status: Vec<u16>,
     pub assignment: Vec<AssignmentEntry>,
