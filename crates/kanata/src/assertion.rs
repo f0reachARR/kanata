@@ -40,9 +40,14 @@ pub struct Claims {
     pub sub: String,
     /// Where the client sent the request: scheme, host and port.
     pub origin: String,
-    /// When kanata injected values: an opaque id of what it injected.
+    /// When kanata carried credentials for the origin through the route (`via_routes`): an
+    /// opaque id of what it carried.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
+    /// Where those credentials are in the request (`header:<name>`, `query:<name>`,
+    /// `body:<name>`): what the scope covers. Anything else is the client's own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inj: Vec<String>,
     /// The method.
     pub htm: String,
     /// The URL sent to the target, without its query.
@@ -417,6 +422,7 @@ mod tests {
                     per_client: None,
                 }],
             ),
+            inj: vec!["header:authorization".into()],
             htm: "GET".into(),
             htu: "https://cache.internal/registry/pkg/a".into(),
             iat: 1_800_000_000,

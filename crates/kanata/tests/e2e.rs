@@ -307,6 +307,21 @@ async fn sends_routed_requests_to_their_target() {
     assert_eq!(claims.sub, "me");
     assert_eq!(claims.origin, "https://registry.test");
     assert!(claims.scope.is_some());
+    assert_eq!(claims.inj, ["header:x-carry"]);
+    // A value injected for the target itself is not the origin's: no scope.
+    let reply = send(
+        env.https(),
+        Some(&ca),
+        "registry.test",
+        "GET",
+        "/pkg",
+        &[("x-api-key", &ph)],
+        "",
+    )
+    .await;
+    assert_eq!(reply.body["headers"]["x-api-key"], REAL);
+    let claims = verify(&reply, "/pkg");
+    assert!(claims.scope.is_none() && claims.inj.is_empty());
     let reply = send(
         env.https(),
         Some(&ca),

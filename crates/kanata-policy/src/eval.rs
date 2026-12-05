@@ -362,6 +362,10 @@ pub struct PlanItem {
     pub target: Target,
     #[serde(skip)]
     pub placeholder: String,
+    /// Written because the inject rule carries its value through the route (`via_routes`),
+    /// not because it names the route's target.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub carried: bool,
 }
 
 /// Which rewrite rule owns a request.

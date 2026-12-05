@@ -296,6 +296,7 @@ mod tests {
             key_names: vec![],
             target: Target::Header { index: 0 },
             placeholder: "ph".into(),
+            carried: false,
         }
     }
 

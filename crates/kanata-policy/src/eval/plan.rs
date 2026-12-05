@@ -31,18 +31,20 @@ struct Sent {
 }
 
 impl<'r> Scan<'r> {
-    /// Whether an inject rule applies: it fits where the request is sent, or, with `via_routes`,
-    /// it fits the routed request as sent and the target is reached over TLS (or the rule allows
-    /// plain HTTP).
-    fn inject_fits(&self, inject: &CompiledInject) -> bool {
-        inject.matches_all(
+    /// Whether an inject rule applies, and how: `Some(false)` when it fits where the request is
+    /// sent; `Some(true)` when, with `via_routes`, it fits the routed request as sent and the
+    /// target is reached over TLS (or the rule allows plain HTTP).
+    fn inject_fits(&self, inject: &CompiledInject) -> Option<bool> {
+        let direct = inject.matches_all(
             &self.host,
             self.port,
             self.tls,
             &self.method,
             &self.readings,
             self.query.as_deref(),
-        ) || self.carries(inject)
+        );
+        let carried = !direct
+            && self.carries(inject)
             && inject.matches_all(
                 &self.sent.as_ref().expect("carries").host,
                 self.head.port,
@@ -50,7 +52,8 @@ impl<'r> Scan<'r> {
                 &self.method,
                 &self.sent.as_ref().expect("carries").readings,
                 self.sent.as_ref().expect("carries").query.as_deref(),
-            )
+            );
+        (direct || carried).then_some(carried)
     }
 
     /// Whether the request is routed and an inject rule carries its value through the route.
@@ -148,9 +151,9 @@ impl Effective {
         let mut claims = Claims::default();
         for (inject_index, inject) in self.injects.iter().enumerate() {
             // Injected only when every reading of the path fits the rule.
-            if !scan.inject_fits(inject) {
+            let Some(carried) = scan.inject_fits(inject) else {
                 continue;
-            }
+            };
             let Some(slot) = self.slots.iter().find(|s| s.key == inject.slot) else {
                 continue;
             };
@@ -193,6 +196,7 @@ impl Effective {
                     key_names: inject.keys.iter().map(|(k, _)| k.clone()).collect(),
                     target,
                     placeholder: placeholder.unwrap_or_default().to_string(),
+                    carried,
                 });
             }
         }

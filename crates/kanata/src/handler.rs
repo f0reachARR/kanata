@@ -401,18 +401,39 @@ fn origin(host: &str, port: u16, tls: bool) -> String {
 }
 
 /// The assertion of a routed request whose route asks for one, from what was actually written:
-/// the secrets whose values were injected (by name; broker values also by client and keys),
-/// and the URL sent without its query, which may hold an injected value.
+/// the origin's credentials carried through the route (by secret name; broker values also by
+/// client and keys) and where they are, and the URL sent without its query, which may hold an
+/// injected value. Values written for the target itself are between kanata and the target.
 fn assertion(ctx: &ConnCtx, p: &Planned, record: &RequestRecord, w: &Written) -> Option<String> {
     let (rule, route) = p.route.as_ref().filter(|(_, r)| r.assertion)?;
     let config = &p.snapshot.config;
-    let parts: Vec<crate::assertion::ScopePart<'_>> = p
+    let carried: Vec<&eval::PlanItem> = p
         .plan
         .items
         .iter()
         .zip(&record.injected)
-        .filter(|(_, injected)| injected.skipped.is_none())
-        .map(|(item, _)| {
+        .filter(|(item, injected)| item.carried && injected.skipped.is_none())
+        .map(|(item, _)| item)
+        .collect();
+    let mut inj: Vec<String> = carried
+        .iter()
+        .map(|item| match &item.target {
+            eval::Target::Header { index } => format!(
+                "header:{}",
+                w.headers.get(*index).map_or("", |(n, _)| n.as_str())
+            ),
+            eval::Target::SetHeader { name } => format!("header:{name}"),
+            eval::Target::Query { param } => format!("query:{param}"),
+            eval::Target::BodyForm { param } | eval::Target::BodyJson { param } => {
+                format!("body:{param}")
+            }
+        })
+        .collect();
+    inj.sort();
+    inj.dedup();
+    let parts: Vec<crate::assertion::ScopePart<'_>> = carried
+        .iter()
+        .map(|item| {
             let per_client = config.secrets.get(&item.secret).is_some_and(|s| {
                 config
                     .secret_sources
@@ -434,6 +455,7 @@ fn assertion(ctx: &ConnCtx, p: &Planned, record: &RequestRecord, w: &Written) ->
         sub: p.client.clone(),
         origin: p.origin.clone(),
         scope: assertions.scope(rule, &parts),
+        inj,
         htm: p.method.clone(),
         htu: format!("https://{}{path}", route.authority()),
         iat: now,

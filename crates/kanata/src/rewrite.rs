@@ -156,7 +156,11 @@ impl Owned {
             headers: self
                 .headers
                 .iter()
-                .filter(|(n, _)| !HOP_BY_HOP.contains(&n.as_str()) && n != "host")
+                .filter(|(n, _)| {
+                    !HOP_BY_HOP.contains(&n.as_str())
+                        && n != "host"
+                        && n != crate::assertion::HEADER
+                })
                 .cloned()
                 .collect(),
             body: self.body.clone(),

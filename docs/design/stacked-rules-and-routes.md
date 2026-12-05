@@ -122,9 +122,10 @@ x-kanata-assertion: <JWS, alg EdDSA (Ed25519), typ "kanata-assertion+jwt">
   cache server's to judge.
 - An `x-kanata-assertion` header sent by the client is removed.
 - The assertion is built from types that cannot hold real values.
-- Implemented differences: `htu` has no query (an injected value may be in it), scopes of
-  broker-sourced secrets include the client and keys, and `assertion = true` needs an `https://`
-  target. The specification is [assertion.md](../assertion.md).
+- Implemented differences: `htu` has no query (an injected value may be in it); `scope` covers
+  only origin credentials carried by `via_routes` (not values written for the target itself),
+  and `inj` names where they are; scopes of broker-sourced secrets include the client and keys;
+  `assertion = true` needs an `https://` target. The specification is [assertion.md](../assertion.md).
 - Keys: generated in `state_dir` like the CA, or given in the settings. The cache server is a
   route target, not a client, so it cannot reach the proxy's own host names (`internal_host` is
   served only to clients). Public keys are given as a JWKS by the admin API
