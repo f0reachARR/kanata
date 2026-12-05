@@ -192,37 +192,31 @@ impl FakeIp {
             0 => usable,
             n => n.min(usable),
         } as usize;
-        // The store enforces the limit when inserting; when the client is full (possibly because
-        // of a concurrent query), its least recently used address is reused and the state is
-        // read again if another query took that one first.
-        for _ in 0..8 {
-            let existing = self.store.fake_ips(client).await?;
-            if let Some(ip) = existing.iter().find(|f| f.name == stored).map(|f| f.addr) {
-                self.remember(client, &stored, ip);
-                return Ok(ip);
-            }
-            let family: Vec<&kanata_store::FakeIp> =
-                existing.iter().filter(|f| f.addr.is_ipv6() == v6).collect();
-            if family.len() >= limit {
-                if let Some(ip) = self.reclaim(client, &family, &stored, now).await? {
-                    return Ok(ip);
-                }
-                continue;
-            }
+        // Assignments of a client are made one at a time (see `assign`), so what is read here
+        // still holds when writing; the store's conditional writes only guard that.
+        let existing = self.store.fake_ips(client).await?;
+        if let Some(ip) = existing.iter().find(|f| f.name == stored).map(|f| f.addr) {
+            self.remember(client, &stored, ip);
+            return Ok(ip);
+        }
+        let family: Vec<&kanata_store::FakeIp> =
+            existing.iter().filter(|f| f.addr.is_ipv6() == v6).collect();
+        if family.len() < limit {
             match self
                 .assign_free(client, &stored, &range, &family, limit, now)
                 .await?
             {
                 Assigned::Ip(ip) => return Ok(ip),
-                Assigned::Full => continue,
-                Assigned::NoFreeAddress => {
-                    if let Some(ip) = self.reclaim(client, &family, &stored, now).await? {
-                        return Ok(ip);
-                    }
-                }
+                Assigned::Full => anyhow::bail!("assignments changed meanwhile for {name}"),
+                // Every address of the range is taken: reuse one as when full.
+                Assigned::NoFreeAddress => {}
             }
         }
-        anyhow::bail!("no free address for {name}")
+        // Full: the least recently used address is reused.
+        match self.reclaim(client, &family, &stored, now).await? {
+            Some(ip) => Ok(ip),
+            None => anyhow::bail!("no free address for {name}"),
+        }
     }
 
     /// Assigns a free address of the range.
@@ -399,8 +393,12 @@ impl RateLimiter {
         let now = Instant::now();
         let burst = rate * 2.0;
         let mut buckets = self.buckets.lock().expect("lock");
-        if buckets.len() > 100_000 {
-            buckets.clear();
+        // Keys are client names; removed clients leave theirs behind. A bucket that has refilled
+        // is the same as none, so those are dropped once there are many.
+        if buckets.len() > 10_000 {
+            buckets.retain(|_, (tokens, at)| {
+                *tokens + now.duration_since(*at).as_secs_f64() * rate < burst
+            });
         }
         let (tokens, at) = buckets.entry(client.to_string()).or_insert((burst, now));
         *tokens = (*tokens + now.duration_since(*at).as_secs_f64() * rate).min(burst);
