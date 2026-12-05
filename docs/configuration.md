@@ -259,8 +259,9 @@ Changes and responses are constants. They apply when their rule matches the requ
 sent it in every reading of its path (with `%2F`); rules never match the changed request. Changes
 apply in rule order (rulesets in profile order, then rules), before placeholders are checked and
 values injected: removals first, then each value set replaces every header of that name. They may
-not touch `host`, hop-by-hop and framing headers, `forwarded`, `via`, `x-proxy-client`,
-`x-kanata-assertion`, or a header an inject rule of the client writes (`forbidden-header`).
+not touch `host`, hop-by-hop and framing headers, `content-encoding` (it decides whether kanata
+can read the body it checks), `forwarded`, `via`, `x-proxy-client`, `x-kanata-assertion`, or a
+header an inject rule of the client writes (`forbidden-header`).
 
 A response answers the request without reading its body or sending anything (recorded with the
 decision `responded`); status 200 to 599. A rule with `respond` has neither `route` nor `headers`,
