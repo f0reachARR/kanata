@@ -9,8 +9,8 @@ crate::labels! {
         AssignmentShadowed = "assignment-shadowed",
         ConnectionRuleOverlap = "connection-rule-overlap",
         ConnectionRuleWithHttpConditions = "connection-rule-with-http-conditions",
-        DerivedRuleShadowed = "derived-rule-shadowed",
-        DerivedRuleWidens = "derived-rule-widens",
+        DerivedRuleDenied = "derived-rule-denied",
+        DerivedRuleRouted = "derived-rule-routed",
         DuplicateName = "duplicate-name",
         DuplicateRuleset = "duplicate-ruleset",
         DuplicateSource = "duplicate-source",
@@ -37,9 +37,10 @@ crate::labels! {
         RewriteInMonitor = "rewrite-in-monitor",
         RewriteKindOverlap = "rewrite-kind-overlap",
         RewriteShadowed = "rewrite-shadowed",
-        RouteRewriteOverlap = "route-rewrite-overlap",
         RewriteSharedTarget = "rewrite-shared-target",
-        RuleShadowed = "rule-shadowed",
+        RouteConflict = "route-conflict",
+        RouteRewriteOverlap = "route-rewrite-overlap",
+        RuleIneffective = "rule-ineffective",
         SecretUnreadable = "secret-unreadable",
         SlotFieldsSource = "slot-fields-source",
         SourceUnavailable = "source-unavailable",
@@ -74,7 +75,7 @@ pub struct Issue {
     /// Profiles affected.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub profiles: Vec<String>,
-    /// Extra structured data (for `derived-rule-widens`, the methods and paths that widen).
+    /// Extra structured data, for issues that have some.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<serde_json::Value>,
 }

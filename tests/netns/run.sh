@@ -44,10 +44,9 @@ cat >"$WORK/config.toml" <<TOML
 api_version = "v1"
 
 [rulesets.web]
-[[rulesets.web.rules]]
+[[rulesets.web.allow]]
 hosts = ["$HOST"]
 paths = ["/config.json"]
-action = "allow"
 
 [profiles.p]
 rulesets = ["web"]

@@ -27,25 +27,22 @@ source = "env"
 ref = "KANATA_FIXED"
 
 [rulesets.guard]
-[[rulesets.guard.rules]]
+[[rulesets.guard.deny]]
 name = "github-no-delete"
 hosts = ["api.github.com"]
 methods = ["DELETE"]
-action = "deny"
-[[rulesets.guard.rules]]
+[[rulesets.guard.allow]]
 hosts = ["api.github.com", "example.org"]
-action = "allow"
-[[rulesets.guard.rules]]
+[[rulesets.guard.allow]]
 hosts = ["upload.example.org"]
-action = "allow"
 on_unscannable = "block"
-[[rulesets.guard.rules]]
+[[rulesets.guard.relay]]
 hosts = ["*.docker.io"]
-action = "passthrough"
-[[rulesets.guard.rules]]
+mode = "passthrough"
+[[rulesets.guard.relay]]
 hosts = ["github.com"]
 ports = [22]
-action = "tunnel"
+mode = "tunnel"
 
 [rulesets.anthropic.slots.api_key]
 placeholder = "sk-ant-{id}"
@@ -117,10 +114,9 @@ rulesets = ["guard", "anthropic", "github", "kintone", "maps", "fixed", "body"]
   { when = { app = "34" }, secret = "k34" },
 ]
 [rulesets.alt]
-[[rulesets.alt.rules]]
+[[rulesets.alt.allow]]
 hosts = ["a.example"]
 ports = [8080]
-action = "allow"
 
 [profiles.watch]
 rulesets = ["guard", "alt"]
@@ -619,17 +615,14 @@ type = "env"
 source = "env"
 ref = "KANATA_K"
 [rulesets.r]
-[[rulesets.r.rules]]
+[[rulesets.r.deny]]
 hosts = ["deny.example"]
 paths = ["/admin/**"]
-action = "deny"
-[[rulesets.r.rules]]
+[[rulesets.r.allow]]
 hosts = ["deny.example", "npm.example", "inject.example"]
-action = "allow"
-[[rulesets.r.rules]]
+[[rulesets.r.allow]]
 hosts = ["only.example"]
 paths = ["/public/*", "/api/projects/**/issues"]
-action = "allow"
 [rulesets.r.slots.k]
 placeholder = "k-{id}"
 [[rulesets.r.inject]]
@@ -693,15 +686,13 @@ fn encoded_slashes_take_the_stricter_allow_private() {
     let text = r#"
 api_version = "v1"
 [rulesets.r]
-[[rulesets.r.rules]]
+[[rulesets.r.allow]]
 hosts = ["p.example"]
 paths = ["/x/*"]
-action = "allow"
 allow_private = true
 on_unscannable = "block"
-[[rulesets.r.rules]]
+[[rulesets.r.allow]]
 hosts = ["p.example"]
-action = "allow"
 [profiles.p]
 rulesets = ["r"]
 [[clients]]
@@ -812,10 +803,9 @@ slot = "session"
 field = "access_token"
 hosts = ["api.example", "idp.example"]
 header = "authorization"
-[[rulesets.claude.rules]]
+[[rulesets.claude.allow]]
 hosts = ["idp.example"]
 ports = [443, 8443]
-action = "allow"
 [profiles.p]
 rulesets = ["claude"]
 secrets = { "claude.session" = "s" }
@@ -949,9 +939,8 @@ kind = "sign"
 slot = "session"
 hosts = ["git.example"]
 paths = ["/projects/*/issues"]
-[[rulesets.claude.rules]]
+[[rulesets.claude.allow]]
 hosts = ["git.example"]
-action = "allow"
 [[rulesets.claude.inject]]"#,
         1,
     );
@@ -1119,21 +1108,18 @@ ref = "KANATA_REG"
 source = "env"
 ref = "KANATA_CACHE"
 [rulesets.r]
-[[rulesets.r.rules]]
+[[rulesets.r.allow]]
 name = "via-cache"
 hosts = ["registry.example"]
 methods = ["GET", "HEAD"]
-action = "allow"
 route = { to = "https://cache.internal/registry", allow_private = true }
-[[rulesets.r.rules]]
+[[rulesets.r.allow]]
 name = "files"
 hosts = ["files.example"]
 paths = ["/a/*"]
-action = "allow"
 route = { to = "https://cache.internal/files" }
-[[rulesets.r.rules]]
+[[rulesets.r.allow]]
 hosts = ["files.example"]
-action = "allow"
 [rulesets.r.slots.token]
 placeholder = "reg-{id}"
 [[rulesets.r.inject]]
@@ -1185,7 +1171,7 @@ fn routes_send_requests_to_their_target() {
     let req = Req::https("registry.example", "/pkg?v=1");
     let head = req.head();
     let verdict = e.check(&head).unwrap();
-    assert_eq!(verdict.rule_id(), Some("r/rules/via-cache"));
+    assert_eq!(verdict.rule_id(), Some("r/allow/via-cache"));
     // The address checked is the target's, as the route says.
     assert!(verdict.allow_private());
     let to = verdict.destination(&head);
@@ -1259,5 +1245,142 @@ fn trace_is_blocked_when_the_target_gets_injections() {
     assert_eq!(
         e.check(&req.head()).map(|_| ()).map_err(|b| b.reason),
         Err(BlockReason::NotAllowed)
+    );
+}
+
+const STACKED: &str = r#"
+api_version = "v1"
+[rulesets.open]
+[[rulesets.open.allow]]
+hosts = ["api.example"]
+[[rulesets.open.allow]]
+hosts = ["files.example"]
+[[rulesets.open.allow]]
+name = "a"
+hosts = ["mirror.example"]
+paths = ["/a/**"]
+route = { to = "https://cache-a.internal" }
+[[rulesets.open.allow]]
+name = "b"
+hosts = ["mirror.example"]
+paths = ["/a/b/**"]
+route = { to = "https://cache-b.internal" }
+[[rulesets.open.allow]]
+hosts = ["mirror.example"]
+[[rulesets.open.allow]]
+hosts = ["p.example"]
+paths = ["/internal/**"]
+allow_private = true
+[[rulesets.open.allow]]
+hosts = ["p.example"]
+[rulesets.guard]
+[[rulesets.guard.deny]]
+hosts = ["api.example"]
+methods = ["DELETE"]
+[[rulesets.guard.deny]]
+hosts = ["api.example"]
+paths = ["/admin/**"]
+unless = { methods = ["GET"] }
+[[rulesets.guard.restrict]]
+hosts = ["files.example"]
+methods = ["GET", "HEAD"]
+paths = ["/pub/**"]
+[profiles.p]
+rulesets = ["open", "guard"]
+[[clients]]
+name = "c"
+source = "10.0.0.0/24"
+profile = "p"
+"#;
+
+fn stacked(method: &str, host: &str, path: &str) -> Result<Option<String>, BlockReason> {
+    let e = testutil::effective(STACKED, &settings(), "c");
+    let req = Req::https(host, path).method(method);
+    e.check(&req.head())
+        .map(|v| v.route.map(|r| r.host.clone()))
+        .map_err(|b| b.reason)
+}
+
+#[test]
+fn denies_win_wherever_they_are_written() {
+    // The allow comes from a ruleset before the deny's.
+    assert_eq!(stacked("GET", "api.example", "/x"), Ok(None));
+    assert_eq!(
+        stacked("DELETE", "api.example", "/x"),
+        Err(BlockReason::PathDenied)
+    );
+    // `unless` leaves reads of the admin paths alone.
+    assert_eq!(stacked("GET", "api.example", "/admin/users"), Ok(None));
+    assert_eq!(
+        stacked("POST", "api.example", "/admin/users"),
+        Err(BlockReason::PathDenied)
+    );
+}
+
+#[test]
+fn restrict_denies_what_it_does_not_name() {
+    assert_eq!(stacked("GET", "files.example", "/pub/a"), Ok(None));
+    assert_eq!(
+        stacked("POST", "files.example", "/pub/a"),
+        Err(BlockReason::PathDenied)
+    );
+    assert_eq!(
+        stacked("GET", "files.example", "/private"),
+        Err(BlockReason::PathDenied)
+    );
+}
+
+#[test]
+fn routes_combine_with_allows_without_one() {
+    // An allow without a route does not compete with a routed one.
+    assert_eq!(
+        stacked("GET", "mirror.example", "/a/x"),
+        Ok(Some("cache-a.internal".into()))
+    );
+    assert_eq!(stacked("GET", "mirror.example", "/c"), Ok(None));
+    // Two routes to different targets.
+    assert_eq!(
+        stacked("GET", "mirror.example", "/a/b/c"),
+        Err(BlockReason::RouteConflict)
+    );
+}
+
+#[test]
+fn any_matching_allow_grants_internal_addresses() {
+    let e = testutil::effective(STACKED, &settings(), "c");
+    let private = |path: &str| {
+        e.check(&Req::https("p.example", path).head())
+            .unwrap()
+            .allow_private()
+    };
+    assert!(private("/internal/x"));
+    assert!(!private("/other"));
+    // Every reading must be granted: `internal%2Fx` is one segment, not under `/internal/`.
+    assert!(!private("/internal%2Fx"));
+}
+
+#[test]
+fn unclear_routes_are_refused_in_monitor_mode() {
+    let text = STACKED.replace(
+        "rulesets = [\"open\", \"guard\"]",
+        "rulesets = [\"open\", \"guard\"]\nmode = \"monitor\"",
+    );
+    let e = testutil::effective(&text, &settings(), "c");
+    let check = |path: &str| {
+        e.check(&Req::https("mirror.example", path).head())
+            .map(|v| v.monitored.map(|m| m.reason))
+            .map_err(|b| b.reason)
+    };
+    assert_eq!(check("/a/b/c"), Err(BlockReason::RouteConflict));
+    // `/a%2Fx`: routed as a separator, not as one segment.
+    assert_eq!(check("/a%2Fx"), Err(BlockReason::BadPath));
+    // What the rules merely block is let through, as monitor mode does.
+    let blocked = Req::https("api.example", "/x").method("DELETE");
+    assert_eq!(
+        e.check(&blocked.head())
+            .unwrap()
+            .monitored
+            .map(|m| m.reason),
+        Some(BlockReason::PathDenied)
     );
 }

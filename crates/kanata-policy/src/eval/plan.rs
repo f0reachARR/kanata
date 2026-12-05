@@ -71,8 +71,7 @@ impl Effective {
             matches!(body, Body::TooLarge) || (scan.encoded && !matches!(body, Body::Empty));
         if unscannable
             && !placeholders.is_empty()
-            && let Some(rule) = verdict.rule
-            && rule.on_unscannable == OnUnscannable::Block
+            && let Some(rule) = verdict.unscannable
         {
             return Err(Blocked::by(BlockReason::UnscannableBody, &rule.id));
         }

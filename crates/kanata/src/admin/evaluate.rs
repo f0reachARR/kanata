@@ -274,6 +274,12 @@ fn evaluation(
     if let Some(rule) = verdict.rule {
         out["rule"] = serde_json::to_value(rule).unwrap_or_default();
     }
+    out["matched"] = verdict
+        .matched
+        .iter()
+        .map(|r| r.id.as_str())
+        .collect::<Vec<_>>()
+        .into();
     // A routed request is sent to the route's target, and injection is decided for it.
     let to = verdict.destination(&head);
     if let Some(route) = verdict.route {
@@ -352,16 +358,14 @@ type = "env"
 source = "env"
 ref = "KANATA_K"
 [rulesets.r]
-[[rulesets.r.rules]]
+[[rulesets.r.allow]]
 hosts = ["a.example"]
 paths = ["/api/**"]
-action = "allow"
-[[rulesets.r.rules]]
+[[rulesets.r.relay]]
 hosts = ["p.example"]
-action = "passthrough"
-[[rulesets.r.rules]]
+mode = "passthrough"
+[[rulesets.r.allow]]
 hosts = ["b.example"]
-action = "allow"
 [rulesets.r.slots.key]
 placeholder = "k-{id}"
 [[rulesets.r.inject]]
@@ -412,10 +416,10 @@ profile = "p"
         let out = evaluate(json!({ "host": "P.example." }));
         assert_eq!(
             out["connection"],
-            json!({ "kind": "passthrough", "rule": "r/rules/1" })
+            json!({ "kind": "passthrough", "rule": "r/relay/0" })
         );
         assert_eq!(out["decision"], "allowed");
-        assert_eq!(out["rule"]["id"], "r/rules/1");
+        assert_eq!(out["rule"]["id"], "r/relay/0");
         let out = evaluate(json!({ "host": "a.example", "port": 8080 }));
         assert_eq!(out["connection"]["kind"], "blocked");
         assert_eq!(out["decision"], "blocked");
@@ -432,7 +436,7 @@ profile = "p"
         }));
         assert_eq!(out["decision"], "allowed", "{out}");
         assert_eq!(out["connection"]["kind"], "http");
-        assert_eq!(out["rule"]["id"], "r/rules/0");
+        assert_eq!(out["rule"]["id"], "r/allow/0");
         assert_eq!(out["candidates"], json!(["r/inject/0"]));
         assert_eq!(out["plan"]["items"][0]["secret"], "k");
         assert_eq!(out["keys"], json!({ "r/inject/0": {} }));

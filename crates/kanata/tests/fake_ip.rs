@@ -16,14 +16,13 @@ const CONFIG: &str = r#"
 api_version = "v1"
 
 [rulesets.r]
-[[rulesets.r.rules]]
+[[rulesets.r.relay]]
 hosts = ["ssh.example"]
 ports = [443]
-action = "tunnel"
 allow_private = true
-[[rulesets.r.rules]]
+mode = "tunnel"
+[[rulesets.r.allow]]
 hosts = ["web.example", "other.example"]
-action = "allow"
 allow_private = true
 
 [profiles.p]

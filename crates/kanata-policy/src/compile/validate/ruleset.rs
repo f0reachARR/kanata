@@ -16,21 +16,7 @@ pub(super) fn validate_ruleset(
     for (slot_name, slot) in &ruleset.slots {
         validate_slot(&res, slot_name, slot, report);
     }
-    let mut rule_names = BTreeSet::new();
-    for (index, rule) in ruleset.rules.iter().enumerate() {
-        let id = rule_id(name, "rules", rule.name.as_deref(), index);
-        if let Some(rule_name) = &rule.name {
-            check_rule_name(
-                &res,
-                &id,
-                rule_name,
-                &mut rule_names,
-                "two rules have the same name",
-                report,
-            );
-        }
-        validate_rule(&res, &id, rule, settings, report);
-    }
+    validate_rules(name, &res, ruleset, settings, report);
     let mut rewrite_names = BTreeSet::new();
     for rule in &ruleset.rewrite {
         validate_rewrite(name, &res, ruleset, rule, &mut rewrite_names, report);
@@ -201,77 +187,157 @@ fn check_conditions(
     }
 }
 
-/// A manual rule.
-fn validate_rule(res: &str, id: &str, rule: &Rule, settings: &Settings, report: &mut Report) {
-    check_conditions(
-        res,
-        id,
-        &rule.hosts,
-        &rule.methods,
-        &rule.paths,
-        &rule.ports,
-        report,
-    );
-    if rule.action.is_connection_level() && (!rule.methods.is_empty() || !rule.paths.is_empty()) {
-        report.error(rule_issue(
-            res,
-            id,
-            IssueCode::ConnectionRuleWithHttpConditions,
-            format!(
-                "a {} rule is not decrypted and cannot have methods or paths",
-                rule.action.as_str()
-            ),
-        ));
-    }
-    if rule.action == Action::Tunnel {
-        if settings.dns_mode != DnsMode::FakeIp {
-            report.error(rule_issue(
+/// The manual rules of a ruleset: names unique per table, conditions, and what each kind needs.
+fn validate_rules(
+    name: &str,
+    res: &str,
+    ruleset: &Ruleset,
+    settings: &Settings,
+    report: &mut Report,
+) {
+    let check_name = |names: &mut BTreeSet<String>,
+                      kind: &str,
+                      id: &str,
+                      rule_name: Option<&String>,
+                      report: &mut Report| {
+        if let Some(rule_name) = rule_name {
+            check_rule_name(
                 res,
                 id,
-                IssueCode::TunnelNeedsFakeIp,
-                "tunnel rules need dns.mode = \"fake-ip\"",
-            ));
-        }
-        if !settings.interception && rule_ports(rule).iter().any(|p| *p != 80 && *p != 443) {
-            report.error(rule_issue(
-                res,
-                id,
-                IssueCode::TunnelNeedsInterception,
-                "tunnel rules on ports other than 80 and 443 need redirect or tproxy interception",
-            ));
-        }
-    }
-    if let Some(route) = &rule.route {
-        let route_err = |message: String, report: &mut Report| {
-            report.error(rule_issue(res, id, IssueCode::InvalidRoute, message));
-        };
-        if rule.action != Action::Allow {
-            route_err("only allow rules can have a route".into(), report);
-        }
-        if rule.name.is_none() {
-            route_err(
-                "a rule with a route needs a name: its id must not change when rules move".into(),
+                rule_name,
+                names,
+                &format!("two {kind} rules have the same name"),
                 report,
             );
         }
-        if rule.allow_private {
-            route_err(
-                "the address checked is the route's target: write allow_private in the route"
-                    .into(),
+    };
+    let mut names = BTreeSet::new();
+    for (index, rule) in ruleset.allow.iter().enumerate() {
+        let id = rule_id(name, "allow", rule.name.as_deref(), index);
+        check_name(&mut names, "allow", &id, rule.name.as_ref(), report);
+        check_conditions(
+            res,
+            &id,
+            &rule.hosts,
+            &rule.methods,
+            &rule.paths,
+            &rule.ports,
+            report,
+        );
+        if let Some(route) = &rule.route {
+            validate_route(res, &id, rule, route, report);
+        }
+    }
+    let mut names = BTreeSet::new();
+    for (index, rule) in ruleset.deny.iter().enumerate() {
+        let id = rule_id(name, "deny", rule.name.as_deref(), index);
+        check_name(&mut names, "deny", &id, rule.name.as_ref(), report);
+        check_conditions(
+            res,
+            &id,
+            &rule.hosts,
+            &rule.methods,
+            &rule.paths,
+            &rule.ports,
+            report,
+        );
+        if let Some(unless) = &rule.unless {
+            if unless.methods.is_empty() && unless.paths.is_empty() {
+                report.error(rule_issue(
+                    res,
+                    &id,
+                    IssueCode::InvalidField,
+                    "unless needs methods or paths (an empty one would leave every request alone)",
+                ));
+            }
+            check_conditions(
+                res,
+                &id,
+                &rule.hosts,
+                &unless.methods,
+                &unless.paths,
+                &[],
                 report,
             );
         }
-        if let Err(problem) = crate::route::CompiledRoute::parse(route) {
-            route_err(format!("route target {:?} {problem}", route.to), report);
+    }
+    let mut names = BTreeSet::new();
+    for (index, rule) in ruleset.restrict.iter().enumerate() {
+        let id = rule_id(name, "restrict", rule.name.as_deref(), index);
+        check_name(&mut names, "restrict", &id, rule.name.as_ref(), report);
+        check_conditions(
+            res,
+            &id,
+            &rule.hosts,
+            &rule.methods,
+            &rule.paths,
+            &rule.ports,
+            report,
+        );
+        if rule.methods.is_empty() && rule.paths.is_empty() {
+            report.error(rule_issue(
+                res,
+                &id,
+                IssueCode::InvalidField,
+                "a restrict rule names the methods or paths allowed on its hosts",
+            ));
         }
     }
-    if rule.on_unscannable.is_some() && rule.action != Action::Allow {
-        report.error(rule_issue(
-            res,
-            id,
-            IssueCode::InvalidField,
-            "on_unscannable is only for allow rules",
-        ));
+    let mut names = BTreeSet::new();
+    for (index, rule) in ruleset.relay.iter().enumerate() {
+        let id = rule_id(name, "relay", rule.name.as_deref(), index);
+        check_name(&mut names, "relay", &id, rule.name.as_ref(), report);
+        check_conditions(res, &id, &rule.hosts, &[], &[], &rule.ports, report);
+        if rule.mode == crate::config::RelayMode::Tunnel {
+            if settings.dns_mode != DnsMode::FakeIp {
+                report.error(rule_issue(
+                    res,
+                    &id,
+                    IssueCode::TunnelNeedsFakeIp,
+                    "tunnel relays need dns.mode = \"fake-ip\"",
+                ));
+            }
+            if !settings.interception
+                && rule_ports(&rule.ports)
+                    .iter()
+                    .any(|p| *p != 80 && *p != 443)
+            {
+                report.error(rule_issue(
+                    res,
+                    &id,
+                    IssueCode::TunnelNeedsInterception,
+                    "tunnel relays on ports other than 80 and 443 need redirect or tproxy interception",
+                ));
+            }
+        }
+    }
+}
+
+/// The route of an allow rule.
+fn validate_route(
+    res: &str,
+    id: &str,
+    rule: &crate::config::AllowRule,
+    route: &crate::config::Route,
+    report: &mut Report,
+) {
+    let route_err = |message: String, report: &mut Report| {
+        report.error(rule_issue(res, id, IssueCode::InvalidRoute, message));
+    };
+    if rule.name.is_none() {
+        route_err(
+            "a rule with a route needs a name: its id must not change when rules move".into(),
+            report,
+        );
+    }
+    if rule.allow_private {
+        route_err(
+            "the address checked is the route's target: write allow_private in the route".into(),
+            report,
+        );
+    }
+    if let Err(problem) = crate::route::CompiledRoute::parse(route) {
+        route_err(format!("route target {:?} {problem}", route.to), report);
     }
 }
 

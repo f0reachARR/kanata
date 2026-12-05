@@ -61,6 +61,8 @@ crate::labels! {
         RewriteFailed = "rewrite-failed",
         /// Too many exchanges of the same client and secret waiting.
         RewriteBusy = "rewrite-busy",
+        /// Allows with different routes match the request.
+        RouteConflict = "route-conflict",
     }
 }
 
@@ -86,6 +88,7 @@ impl BlockReason {
             | Self::DnsHostMismatch
             | Self::DirectIp
             | Self::UnscannableBody
+            | Self::RouteConflict
             | Self::RewriteRequired => 403,
         }
     }
@@ -142,17 +145,106 @@ pub struct Head<'a> {
     pub headers: &'a [(String, Vec<u8>)],
 }
 
+/// How one reading of a request's path is decided.
+enum Reading<'e> {
+    /// A deny or restrict rule blocks it.
+    Denied(&'e CompiledRule),
+    NotAllowed,
+    /// The allows (and relays) that match, never empty.
+    Allowed(Vec<&'e CompiledRule>),
+}
+
+/// An allowed request, over all readings of its path.
+struct Decision<'e> {
+    rule: &'e CompiledRule,
+    matched: Vec<&'e CompiledRule>,
+    route: Option<&'e CompiledRoute>,
+    allow_private: bool,
+    unscannable: Option<&'e CompiledRule>,
+}
+
+/// The route of one reading: the routed allows must agree; allows without a route do not
+/// count against one.
+fn reading_route<'e>(allows: &[&'e CompiledRule]) -> Result<Option<&'e CompiledRule>, Blocked> {
+    let mut routed = allows.iter().filter(|r| r.route.is_some());
+    let first = routed.next().copied();
+    if let Some(f) = first
+        && let Some(other) = routed.find(|r| r.route != f.route)
+    {
+        return Err(Blocked::by(BlockReason::RouteConflict, &other.id));
+    }
+    Ok(first)
+}
+
+/// Combines the readings: a deny in any wins, then a reading that nothing allows; allowed
+/// readings must be sent to the same place.
+fn combine<'e>(outcomes: &[Reading<'e>]) -> Result<Decision<'e>, Blocked> {
+    if let Some(Reading::Denied(r)) = outcomes.iter().find(|o| matches!(o, Reading::Denied(_))) {
+        return Err(Blocked::by(BlockReason::PathDenied, &r.id));
+    }
+    let mut lists = Vec::new();
+    for o in outcomes {
+        match o {
+            Reading::Allowed(list) => lists.push(list),
+            Reading::NotAllowed | Reading::Denied(_) => {
+                return Err(Blocked::new(BlockReason::NotAllowed));
+            }
+        }
+    }
+    let Some(first) = lists.first() else {
+        return Err(Blocked::new(BlockReason::NotAllowed));
+    };
+    let route_rule = reading_route(first)?;
+    for list in &lists[1..] {
+        // Readings sent to different places would be read differently by each target.
+        let other = reading_route(list)?;
+        if other.map(|r| &r.route) != route_rule.map(|r| &r.route) {
+            let rule = other.or(route_rule).unwrap_or(first[0]);
+            return Err(Blocked::by(BlockReason::BadPath, &rule.id));
+        }
+    }
+    let route = route_rule.and_then(|r| r.route.as_ref());
+    // Internal addresses: the route's target decides; otherwise any allow of a reading grants
+    // them for that reading, and every reading must.
+    let allow_private = match route {
+        Some(route) => route.allow_private,
+        None => lists.iter().all(|l| l.iter().any(|r| r.allow_private)),
+    };
+    let mut matched: Vec<&CompiledRule> = Vec::new();
+    for r in lists.iter().flat_map(|l| l.iter()) {
+        if !matched.iter().any(|m| std::ptr::eq(*m, *r)) {
+            matched.push(r);
+        }
+    }
+    let unscannable = matched
+        .iter()
+        .find(|r| r.on_unscannable == OnUnscannable::Block)
+        .copied();
+    Ok(Decision {
+        rule: route_rule.unwrap_or(first[0]),
+        matched,
+        route,
+        allow_private,
+        unscannable,
+    })
+}
+
 /// The result of [`Effective::check`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Verdict<'e> {
-    /// The rule that allowed the request (`None` only in monitor mode when nothing matched).
+    /// The rule that allowed the request: the allow with the route, or the first matching
+    /// allow (`None` only in monitor mode when nothing allowed).
     pub rule: Option<&'e CompiledRule>,
+    /// Every allow that matched, in any reading of the path.
+    pub matched: Vec<&'e CompiledRule>,
     /// In monitor mode: the reason the request would have been blocked.
     pub monitored: Option<Blocked>,
     /// The rewrite rule that owns the request: it goes to the broker, never as it is.
     pub rewrite: Option<&'e CompiledRewrite>,
     /// Where the request is sent instead of the host it names.
     pub route: Option<&'e CompiledRoute>,
+    /// A matching allow that blocks bodies that cannot be scanned.
+    pub unscannable: Option<&'e CompiledRule>,
     /// Whether internal addresses may be reached: only when the rules of every reading of the
     /// path allow it, which may be more than `rule` says.
     allow_private: bool,
@@ -387,6 +479,28 @@ impl Effective {
         }
     }
 
+    /// Decides one reading of a request: deny and restrict rules first, then the allows.
+    fn decide(&self, host: &str, port: u16, method: &str, path: &[String]) -> Reading<'_> {
+        if let Some(r) = self
+            .rules
+            .iter()
+            .find(|r| r.blocks(host, port, method, path))
+        {
+            return Reading::Denied(r);
+        }
+        // A relay on this port would have been relayed before reaching HTTP.
+        let allows: Vec<&CompiledRule> = self
+            .rules
+            .iter()
+            .filter(|r| r.action.grants() && r.matches(host, port, method, path))
+            .collect();
+        if allows.is_empty() {
+            Reading::NotAllowed
+        } else {
+            Reading::Allowed(allows)
+        }
+    }
+
     /// Decides from the request head whether the request is allowed.
     pub fn check(&self, head: &Head<'_>) -> Result<Verdict<'_>, Blocked> {
         let host = normalize_host(head.host);
@@ -427,55 +541,27 @@ impl Effective {
         }
         // Each reading of the path is decided on its own; the stricter outcome wins: a deny in
         // any reading, then no allow in some reading.
-        let mut decided: Result<&CompiledRule, Blocked> =
-            Err(Blocked::new(BlockReason::NotAllowed));
-        // Readings may be allowed by different rules: internal addresses only if all allow them.
-        let mut allow_private = true;
-        // The route of the first allowed reading; every reading must have the same.
-        let mut route: Option<Option<&CompiledRule>> = None;
-        let mut routes_differ = false;
-        for (i, path) in readings.iter().enumerate() {
-            let this = match self
-                .rules
-                .iter()
-                .find(|r| r.matches(&host, head.port, &method, path))
-            {
-                None => Err(Blocked::new(BlockReason::NotAllowed)),
-                Some(r) if r.action == Action::Deny => {
-                    Err(Blocked::by(BlockReason::PathDenied, &r.id))
-                }
-                // A tunnel on this port would have been relayed before reaching HTTP.
-                Some(r) => {
-                    allow_private &= r.allow_private;
-                    let this_route = r.route.as_ref().map(|_| r);
-                    match route {
-                        None => route = Some(this_route),
-                        Some(first) => {
-                            routes_differ |= first.map(|f| &f.id) != this_route.map(|t| &t.id);
-                        }
-                    }
-                    Ok(r)
-                }
-            };
-            decided = match (i, decided, this) {
-                (0, _, this) => this,
-                (_, Err(d), _) if d.reason == BlockReason::PathDenied => Err(d),
-                (_, _, Err(t)) if t.reason == BlockReason::PathDenied => Err(t),
-                (_, Err(d), _) => Err(d),
-                (_, Ok(_), Err(t)) => Err(t),
-                // Allowed either way: the rule that blocks unscannable bodies, if one does.
-                (_, Ok(a), Ok(b)) => Ok(if b.on_unscannable == OnUnscannable::Block {
-                    b
-                } else {
-                    a
-                }),
-            };
+        let outcomes: Vec<Reading<'_>> = readings
+            .iter()
+            .map(|path| self.decide(&host, head.port, &method, path))
+            .collect();
+        let decided = combine(&outcomes);
+        let (route, allow_private, unscannable) = match &decided {
+            Ok(d) => (d.route, d.allow_private, d.unscannable),
+            Err(_) => (None, false, None),
+        };
+        let matched: Vec<&CompiledRule> = match &decided {
+            Ok(d) => d.matched.clone(),
+            Err(_) => vec![],
+        };
+        let decided: Result<&CompiledRule, Blocked> = decided.map(|d| d.rule);
+        // Where to send the request is unclear: refused even in monitor mode, which would send
+        // it to the host it names.
+        if let Err(b) = &decided
+            && matches!(b.reason, BlockReason::RouteConflict | BlockReason::BadPath)
+        {
+            return Err(b.clone());
         }
-        // Readings sent to different places would be read differently by each target.
-        if routes_differ && let Ok(rule) = decided {
-            return Err(Blocked::by(BlockReason::BadPath, &rule.id));
-        }
-        let route = route.flatten().and_then(|r| r.route.as_ref());
         // The path is appended to the route's prefix: one that does not start with `/` (`*`, or
         // an HTTP/2 `:path` without it) would reach a sibling of the prefix.
         if route.is_some()
@@ -486,7 +572,6 @@ impl Effective {
         }
         // The address reached is the target's.
         if let Some(route) = route {
-            allow_private = route.allow_private;
             // TRACE would echo what is injected for the target.
             if method == "TRACE"
                 && let Some(inject) = self
@@ -522,27 +607,33 @@ impl Effective {
             }
             return Ok(Verdict {
                 rule: Some(rule),
+                matched,
                 monitored: None,
                 rewrite: Some(rw),
                 route: None,
+                unscannable,
                 allow_private,
             });
         }
         match (decided, self.mode) {
             (Ok(rule), _) => Ok(Verdict {
                 rule: Some(rule),
+                matched,
                 monitored: None,
                 rewrite: None,
                 route,
+                unscannable,
                 allow_private,
             }),
             // Monitor relaxes the rules for ports 80 and 443 only; other ports stay enforced.
             (Err(blocked), ProfileMode::Monitor) if head.port == 80 || head.port == 443 => {
                 Ok(Verdict {
                     rule: None,
+                    matched: vec![],
                     monitored: Some(blocked),
                     rewrite: None,
                     route: None,
+                    unscannable: None,
                     allow_private: false,
                 })
             }

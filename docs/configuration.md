@@ -160,11 +160,10 @@ description = "GitHub over HTTPS with a token"
 placeholder = "ghp_{id}"                 # {id} becomes random characters
 hints = { env = ["GH_TOKEN"] }           # returned to callers as is
 
-[[rulesets.github.rules]]
+[[rulesets.github.deny]]
 name = "no-delete"
 hosts = ["api.github.com"]
 methods = ["DELETE"]
-action = "deny"
 
 [[rulesets.github.inject]]
 slot = "token"
@@ -189,21 +188,52 @@ hosts = ["api.anthropic.com"]
 header = "authorization"
 ```
 
-#### Traffic rules (`rules`)
+#### Traffic rules (`allow`, `deny`, `restrict`, `relay`)
 
-| Key | Meaning |
-| --- | --- |
-| `name` | Optional; the id is `<ruleset>/rules/<name or index>` |
-| `hosts` | Required. `example.com` or `*.example.com` (subdomains only, never the apex) |
-| `ports` | Default 80 and 443 |
-| `methods`, `paths` | Optional. Paths are globs: `*` within a segment, `**` for any segments; matched after percent-decoding and collapsing `//`, case-insensitively. The path is forwarded as sent, so paths that upstreams may read differently are refused with `bad-path`: `.` or `..` segments, and `\`, `;` or control characters (also percent-encoded). A path with an encoded `/` (`%2F`) is matched both with it inside its segment and as a separator: a deny in either applies, an allow must hold in both, and inject rules apply only when both fit. Write such paths with `*` or `**`, for example `/api/v4/projects/**/issues` for `/api/v4/projects/group%2Fproject/issues` |
-| `action` | `allow`, `deny`, `passthrough` (relay TLS without decrypting), `tunnel` (relay any TCP by name; needs `fake-ip`) |
-| `allow_private` | Allow private addresses (and ranges in `private.allow`) |
-| `on_unscannable` | `allow` (default) or `block`: bodies that cannot be inspected (compressed or too large) from clients holding placeholders |
-| `route` | Allow rules only: send the requests to another URL (below) |
+Traffic rules are written in four tables. Every rule that matches a request applies; the order
+of rules and rulesets does not change the decision:
 
-Rules are evaluated in order; the first match decides; nothing matching is blocked.
-`passthrough` and `tunnel` rules cannot have methods or paths and must not overlap other rules.
+1. a matching `deny` blocks (`path-denied`), and so does a `restrict` on the request's host and
+   port that does not name its method and path;
+2. otherwise a matching `allow` (or an inject or rewrite rule's derived allow) allows;
+3. nothing matching is blocked (`not-allowed`).
+
+```toml
+[[rulesets.github.deny]]
+name = "no-admin-writes"
+hosts = ["api.github.com"]
+paths = ["/admin/**"]
+unless = { methods = ["GET"] }        # reads of these paths stay allowed
+
+[[rulesets.github.restrict]]          # on this host, nothing but GET and POST
+hosts = ["api.github.com"]
+methods = ["GET", "POST"]
+
+[[rulesets.github.allow]]
+hosts = ["api.github.com"]
+
+[[rulesets.docker.relay]]
+hosts = ["*.docker.io"]
+mode = "passthrough"
+```
+
+| Key | Tables | Meaning |
+| --- | --- | --- |
+| `name` | all | Optional (required with `route`); the id is `<ruleset>/<table>/<name or index>` |
+| `hosts` | all | Required. `example.com` or `*.example.com` (subdomains only, never the apex) |
+| `ports` | all | Default 80 and 443 |
+| `methods`, `paths` | allow, deny, restrict | Optional (a restrict rule needs one of them: they are what it lets through). Paths are globs: `*` within a segment, `**` for any segments; matched after percent-decoding and collapsing `//`, case-insensitively. The path is forwarded as sent, so paths that upstreams may read differently are refused with `bad-path`: `.` or `..` segments, and `\`, `;` or control characters (also percent-encoded). A path with an encoded `/` (`%2F`) is decided both with it inside its segment and as a separator: a deny in either applies, an allow must hold in both, and inject rules apply only when both fit. Write such paths with `*` or `**`, for example `/api/v4/projects/**/issues` for `/api/v4/projects/group%2Fproject/issues` |
+| `unless` | deny | `{ methods, paths }`: requests that fit both (an empty list fits all) are left alone by this deny |
+| `allow_private` | allow, relay | Allow private addresses (and ranges in `private.allow`). With several matching allows, one is enough (every reading of a `%2F` path must have one) |
+| `on_unscannable` | allow | `allow` (default) or `block`: bodies that cannot be inspected (compressed or too large) from clients holding placeholders. With several matching allows, one `block` is enough |
+| `route` | allow | Send the requests to another URL (below) |
+| `mode` | relay | Required. `passthrough` (relay TLS without decrypting) or `tunnel` (relay any TCP by name; needs `fake-ip`) |
+
+Relay rules are decided before HTTP is read and must not overlap other rules. The order of
+rulesets still ranks inject rules (the first to write a header or parameter wins) and rewrite
+rules (the first that matches owns the request). Request records
+name the deciding rule in `rule` (the deny that blocked, or the allow with a route, or the first
+matching allow) and every matching allow in `rules`.
 
 #### Routes
 
@@ -211,11 +241,10 @@ An allow rule with a `route` sends the requests it matches to another URL, for e
 in front of an origin:
 
 ```toml
-[[rulesets.registry.rules]]
+[[rulesets.registry.allow]]
 name = "via-cache"                 # required with a route
 hosts = ["registry.example.com"]
 methods = ["GET", "HEAD"]
-action = "allow"
 route = { to = "https://cache.internal/registry", allow_private = true }
 ```
 
@@ -231,14 +260,17 @@ hosts, ports and paths fit the target and the path sent (prefix included), and a
 inject rules do not name the target is blocked (`placeholder-to-unbound-host`). An inject rule
 naming the target also allows clients to reach the target directly, unless it has `allow = false`.
 A path that does not start with `/` is refused (`bad-path`). WebSocket upgrades are not forwarded
-through a route: the target gets a plain request. A path with an encoded `/` whose two readings are decided by
-different routes (or by a route and a rule without one) is refused with `bad-path`. Request
-records name the target in `routed_to`.
+through a route: the target gets a plain request. Request records name the target in `routed_to`.
+
+Allows without a route do not compete with a routed allow: the route applies. Matching allows
+with different routes are refused (`route-conflict`), and so is a path with an encoded `/` whose
+two readings are sent to different places (`bad-path`), also in monitor mode.
 
 A route may neither match requests owned by a rewrite rule nor send requests to a rewrite rule's
-host (`route-rewrite-overlap`). Validation warns with `derived-rule-shadowed` when a routed rule
-hides an inject rule's derived rule: those requests go to the target, where the inject rule does
-not apply.
+host (`route-rewrite-overlap`). Validation warns with `derived-rule-routed` when a routed allow
+covers an inject rule's derived rule: those requests go to the target, where the inject rule does
+not apply, and with `route-conflict` when allows with different routes may match the same
+requests.
 
 #### Inject rules (`inject`)
 
@@ -261,11 +293,10 @@ not apply.
 | `refresh_on_status` | Drop the cached value when the upstream answers these statuses (at most every 30s; for `grpc` sources only the client's value, and the interval is per client) |
 
 Every inject rule whose slot has a secret produces a **derived allow rule** with the same hosts,
-ports, methods and paths, placed after the ruleset's own rules (id `<inject id>/allow`). Identical
-derived rules are merged. Injection does not depend on which rule allows the request, so a
-derived rule behind an earlier allow is redundant but harmless. Validation warns when a derived
-rule is hidden by an earlier deny (`derived-rule-shadowed`: the injection never happens) or
-allows more than an earlier ruleset narrowed (`derived-rule-widens`).
+ports, methods and paths (id `<inject id>/allow`). Identical derived rules are merged. Like any
+allow, it does not reach past a deny or a `restrict`. Injection does not depend on which allow
+lets the request through. Validation warns when a deny covers a derived rule
+(`derived-rule-denied`: the injection never happens).
 
 A placeholder is only replaced on the destinations of its slot's inject rules; a request carrying
 it to another host (in headers, the URL or the body) is blocked with
@@ -367,7 +398,7 @@ rules that never own a request (`rewrite-shadowed`) and rewrite rules in monitor
 
 ```toml
 [profiles.team-a]
-rulesets = ["guard", "anthropic", "github"]   # evaluated in this order
+rulesets = ["guard", "anthropic", "github"]   # the order only ranks inject and rewrite rules
 secrets = { "anthropic.api_key" = "anthropic-team-a", "github.token" = "gh-team-a" }
 mode = "enforce"                               # or "monitor"
 hint = "ask for access to {host} in #infra"    # added to not-allowed responses
@@ -411,9 +442,10 @@ Errors stop a change. Warnings have stable codes; kanata never refuses a change 
 
 | Warning | Meaning |
 | --- | --- |
-| `rule-shadowed` | A rule never matches because an earlier rule covers it |
-| `derived-rule-shadowed` | An earlier deny hides a derived rule: its injection never happens |
-| `derived-rule-widens` | A derived rule allows more than an earlier ruleset's narrowed allow |
+| `rule-ineffective` | An allow that a deny without `unless` always overrides |
+| `derived-rule-denied` | A deny covers a derived rule: its injection never happens |
+| `derived-rule-routed` | A routed allow covers a derived rule: its injection never happens |
+| `route-conflict` | Allows with different routes may match the same requests (they are refused) |
 | `unused-ruleset` | No profile or client uses the ruleset |
 | `unassigned-slot` | An inject rule's slot has no secret |
 | `wildcard-inject` | An inject rule uses a wildcard host |

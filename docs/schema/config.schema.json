@@ -239,10 +239,32 @@
             "$ref": "#/$defs/Slot"
           }
         },
-        "rules": {
+        "allow": {
+          "description": "Requests these rules allow, unless a deny or restrict rule applies.",
           "type": "array",
           "items": {
-            "$ref": "#/$defs/Rule"
+            "$ref": "#/$defs/AllowRule"
+          }
+        },
+        "deny": {
+          "description": "Requests these rules block, whatever allows them.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DenyRule"
+          }
+        },
+        "restrict": {
+          "description": "Hosts on which only some methods and paths are allowed.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RestrictRule"
+          }
+        },
+        "relay": {
+          "description": "Connections relayed without reading HTTP.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RelayRule"
           }
         },
         "inject": {
@@ -290,8 +312,8 @@
       },
       "additionalProperties": false
     },
-    "Rule": {
-      "description": "A traffic rule. Rules are evaluated in order and the first match decides.",
+    "AllowRule": {
+      "description": "Allows the requests it matches, unless a deny or restrict rule applies. Allows combine:\nthe order of rules does not matter.",
       "type": "object",
       "properties": {
         "name": {
@@ -328,9 +350,6 @@
             "type": "string"
           }
         },
-        "action": {
-          "$ref": "#/$defs/Action"
-        },
         "allow_private": {
           "type": "boolean"
         },
@@ -345,7 +364,7 @@
           ]
         },
         "route": {
-          "description": "Send the requests this allow rule matches to another URL (the rule needs a `name`).",
+          "description": "Send the requests to another URL (the rule needs a `name`).",
           "anyOf": [
             {
               "$ref": "#/$defs/Route"
@@ -358,29 +377,7 @@
       },
       "additionalProperties": false,
       "required": [
-        "hosts",
-        "action"
-      ]
-    },
-    "Action": {
-      "oneOf": [
-        {
-          "type": "string",
-          "enum": [
-            "allow",
-            "deny"
-          ]
-        },
-        {
-          "description": "Relay TLS without decrypting it.",
-          "type": "string",
-          "const": "passthrough"
-        },
-        {
-          "description": "Relay any TCP without looking at it (named by `fake-ip`).",
-          "type": "string",
-          "const": "tunnel"
-        }
+        "hosts"
       ]
     },
     "OnUnscannable": {
@@ -406,6 +403,179 @@
       "additionalProperties": false,
       "required": [
         "to"
+      ]
+    },
+    "DenyRule": {
+      "description": "Blocks the requests it matches, except those `unless` names, whatever allows them.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hosts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ports": {
+          "description": "Empty means 80 and 443.",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint16",
+            "minimum": 0,
+            "maximum": 65535
+          }
+        },
+        "methods": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "unless": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Unless"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "hosts"
+      ]
+    },
+    "Unless": {
+      "description": "Requests a deny rule leaves alone: those that fit both lists (an empty list fits all).",
+      "type": "object",
+      "properties": {
+        "methods": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "RestrictRule": {
+      "description": "On its hosts and ports, denies every request its methods and paths do not name.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hosts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ports": {
+          "description": "Empty means 80 and 443.",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint16",
+            "minimum": 0,
+            "maximum": 65535
+          }
+        },
+        "methods": {
+          "description": "The methods allowed (empty: any).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "paths": {
+          "description": "The paths allowed (empty: any).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "hosts"
+      ]
+    },
+    "RelayRule": {
+      "description": "Relays connections to its hosts and ports without reading HTTP. It must not overlap other\nrules.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hosts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ports": {
+          "description": "Empty means 80 and 443.",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint16",
+            "minimum": 0,
+            "maximum": 65535
+          }
+        },
+        "mode": {
+          "$ref": "#/$defs/RelayMode"
+        },
+        "allow_private": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "hosts",
+        "mode"
+      ]
+    },
+    "RelayMode": {
+      "description": "How a relay rule relays.",
+      "oneOf": [
+        {
+          "description": "Relay TLS without decrypting it.",
+          "type": "string",
+          "const": "passthrough"
+        },
+        {
+          "description": "Relay any TCP without looking at it (named by `fake-ip`).",
+          "type": "string",
+          "const": "tunnel"
+        }
       ]
     },
     "InjectRule": {

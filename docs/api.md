@@ -81,8 +81,9 @@ is. The answer has the decision, the reason, the rule that decided (with its ori
 target for a routed request (`route`), the inject rules whose conditions fit (`candidates`, for
 the target of a routed request) and the planned injections with the chosen secrets.
 
-`GET /v1/clients/{name}/effective` returns the rules in effect for a client, in evaluation order,
-with their origin (`ruleset`, `index`, `derived_from`) and `shadowed` for rules that never match.
+`GET /v1/clients/{name}/effective` returns the rules in effect for a client (their order does not
+change decisions), with their origin (`ruleset`, `index`, `derived_from`) and `ineffective` for
+allows that a deny always overrides. The evaluation lists every matching allow in `matched`.
 
 ## Secrets and placeholders
 
@@ -115,7 +116,7 @@ Blocked requests are answered with this JSON and the header `x-kanata-reason`:
 
 | Code | Status | Why |
 | --- | --- | --- |
-| `not-allowed`, `path-denied`, `bad-path` | 403 | Traffic rules |
+| `not-allowed`, `path-denied`, `bad-path`, `route-conflict` | 403 | Traffic rules |
 | `no-sni`, `sni-host-mismatch` | 403 | No SNI (the proxy closes such connections, see below), or SNI and Host disagree |
 | `placeholder-to-unbound-host` | 403 | A placeholder sent where it is not injected |
 | `client-unknown`, `client-expired` | 403 | The source matches no client, or it expired |

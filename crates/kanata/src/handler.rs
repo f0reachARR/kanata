@@ -152,6 +152,7 @@ pub async fn handle(ctx: Arc<ConnCtx>, req: Request<Incoming>) -> Response<Body>
     };
     record.rule = verdict.rule.map(|r| r.id.clone());
     record.ruleset = verdict.rule.map(|r| r.ruleset.clone());
+    record.rules = verdict.matched.iter().map(|r| r.id.clone()).collect();
     if let Some(m) = &verdict.monitored {
         record.decision = Decision::Monitored;
         record.reason = Some(m.reason);

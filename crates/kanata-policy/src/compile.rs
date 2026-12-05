@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use crate::config::{
     Action, Assignment, AssignmentEntry, Config, InjectFormat, InjectIn, InjectMode, OnUnscannable,
-    ProfileMode, RewriteKind, Rule, SourceType, Sources,
+    ProfileMode, RewriteKind, SourceType, Sources,
 };
 use crate::eval::BlockReason;
 use crate::host::{list_covers, lists_overlap, valid_host_pattern};
@@ -73,10 +73,11 @@ const FORBIDDEN_HEADERS: &[&str] = &[
 /// A traffic rule as evaluated, with where it came from.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CompiledRule {
-    /// Stable id: `<ruleset>/rules/<name or index>`, or `<inject id>/allow` for derived rules.
+    /// Stable id: `<ruleset>/<allow|deny|restrict|relay>/<name or index>`, or
+    /// `<inject id>/allow` for derived rules.
     pub id: String,
     pub ruleset: String,
-    /// The index in the ruleset's `rules` (manual rules only).
+    /// The index in the ruleset's table of its kind (manual rules only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub index: Option<usize>,
     /// The inject rules this rule was derived from (empty for manual rules).
@@ -84,20 +85,24 @@ pub struct CompiledRule {
     pub derived_from: Vec<String>,
     pub hosts: Vec<String>,
     pub ports: Vec<u16>,
+    /// For restrict rules: the methods and paths allowed on the hosts.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub methods: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
     pub action: Action,
+    /// Deny rules: the requests left alone (both lists must fit; empty fits all).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unless: Option<CompiledUnless>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub allow_private: bool,
     pub on_unscannable: OnUnscannable,
     /// Where the requests are sent instead of the host they name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub route: Option<CompiledRoute>,
-    /// Hidden by an earlier rule: it never matches.
+    /// An allow that a deny always overrides: it never takes effect.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub shadowed: bool,
+    pub ineffective: bool,
     #[serde(skip)]
     pub path_patterns: Vec<Vec<String>>,
 }
@@ -111,27 +116,65 @@ impl CompiledRule {
         self.ports.contains(&port) && crate::host::host_matches(host, &self.hosts)
     }
 
-    /// `host` is normalized, `method` upper-case, `path` normalized.
+    /// Whether the rule's conditions fit. `host` is normalized, `method` upper-case, `path`
+    /// normalized. For a restrict rule this is a request it lets through.
     pub fn matches(&self, host: &str, port: u16, method: &str, path: &[String]) -> bool {
         self.matches_host_port(host, port)
             && method_fits(&self.methods, method)
             && path::matches_any(&self.path_patterns, path)
     }
 
-    /// Whether every request this rule matches is matched by `earlier`.
-    fn covered_by(&self, earlier: &CompiledRule) -> bool {
-        list_covers(&earlier.hosts, &self.hosts)
-            && self.ports.iter().all(|p| earlier.ports.contains(p))
-            && (earlier.methods.is_empty()
+    /// Whether the rule blocks the request: a deny that matches outside its `unless`, or a
+    /// restrict on the request's host and port that does not name it.
+    pub fn blocks(&self, host: &str, port: u16, method: &str, path: &[String]) -> bool {
+        match self.action {
+            Action::Deny => {
+                self.matches(host, port, method, path)
+                    && !self.unless.as_ref().is_some_and(|u| {
+                        method_fits(&u.methods, method) && path::matches_any(&u.path_patterns, path)
+                    })
+            }
+            Action::Restrict => {
+                self.matches_host_port(host, port) && !self.matches(host, port, method, path)
+            }
+            Action::Allow | Action::Passthrough | Action::Tunnel => false,
+        }
+    }
+
+    /// Whether every request this rule matches is matched by `other`.
+    fn covered_by(&self, other: &CompiledRule) -> bool {
+        list_covers(&other.hosts, &self.hosts)
+            && self.ports.iter().all(|p| other.ports.contains(p))
+            && (other.methods.is_empty()
                 || (!self.methods.is_empty()
-                    && self.methods.iter().all(|m| earlier.methods.contains(m))))
-            && path::patterns_cover(&earlier.path_patterns, &self.path_patterns)
+                    && self.methods.iter().all(|m| other.methods.contains(m))))
+            && path::patterns_cover(&other.path_patterns, &self.path_patterns)
+    }
+
+    /// Whether some request may match both rules (errs towards `true`).
+    fn may_overlap(&self, other: &CompiledRule) -> bool {
+        self.overlaps(other)
+            && (self.methods.is_empty()
+                || other.methods.is_empty()
+                || self.methods.iter().any(|m| other.methods.contains(m)))
+            && path::pattern_sets_may_intersect(&self.path_patterns, &other.path_patterns)
     }
 
     fn overlaps(&self, other: &CompiledRule) -> bool {
         self.ports.iter().any(|p| other.ports.contains(p))
             && lists_overlap(&self.hosts, &other.hosts)
     }
+}
+
+/// The exception of a deny rule.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CompiledUnless {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub methods: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    #[serde(skip)]
+    pub path_patterns: Vec<Vec<String>>,
 }
 
 /// Whether `method` (upper-case) fits a rule's methods: any when there are none.
@@ -488,11 +531,11 @@ fn rule_id(ruleset: &str, kind: &str, name: Option<&str>, index: usize) -> Strin
     }
 }
 
-fn rule_ports(rule: &Rule) -> Vec<u16> {
-    if rule.ports.is_empty() {
+fn rule_ports(ports: &[u16]) -> Vec<u16> {
+    if ports.is_empty() {
         vec![80, 443]
     } else {
-        rule.ports.clone()
+        ports.to_vec()
     }
 }
 

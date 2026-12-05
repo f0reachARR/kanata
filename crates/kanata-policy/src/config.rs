@@ -204,8 +204,18 @@ pub struct Ruleset {
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub slots: BTreeMap<String, Slot>,
+    /// Requests these rules allow, unless a deny or restrict rule applies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub rules: Vec<Rule>,
+    pub allow: Vec<AllowRule>,
+    /// Requests these rules block, whatever allows them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny: Vec<DenyRule>,
+    /// Hosts on which only some methods and paths are allowed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restrict: Vec<RestrictRule>,
+    /// Connections relayed without reading HTTP.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relay: Vec<RelayRule>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inject: Vec<InjectRule>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -293,11 +303,14 @@ pub(crate) fn slot_formats<'s>(
     }
 }
 
+/// What a compiled rule does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Action {
     Allow,
     Deny,
+    /// Deny what its methods and paths do not name, on its hosts and ports.
+    Restrict,
     /// Relay TLS without decrypting it.
     Passthrough,
     /// Relay any TCP without looking at it (named by `fake-ip`).
@@ -309,6 +322,7 @@ impl Action {
         match self {
             Self::Allow => "allow",
             Self::Deny => "deny",
+            Self::Restrict => "restrict",
             Self::Passthrough => "passthrough",
             Self::Tunnel => "tunnel",
         }
@@ -318,6 +332,21 @@ impl Action {
     pub fn is_connection_level(self) -> bool {
         matches!(self, Self::Passthrough | Self::Tunnel)
     }
+
+    /// Whether the action lets traffic through when it matches.
+    pub fn grants(self) -> bool {
+        matches!(self, Self::Allow | Self::Passthrough | Self::Tunnel)
+    }
+}
+
+/// How a relay rule relays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum RelayMode {
+    /// Relay TLS without decrypting it.
+    Passthrough,
+    /// Relay any TCP without looking at it (named by `fake-ip`).
+    Tunnel,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -328,10 +357,11 @@ pub enum OnUnscannable {
     Block,
 }
 
-/// A traffic rule. Rules are evaluated in order and the first match decides.
+/// Allows the requests it matches, unless a deny or restrict rule applies. Allows combine:
+/// the order of rules does not matter.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct Rule {
+pub struct AllowRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub hosts: Vec<String>,
@@ -342,14 +372,75 @@ pub struct Rule {
     pub methods: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
-    pub action: Action,
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_private: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_unscannable: Option<OnUnscannable>,
-    /// Send the requests this allow rule matches to another URL (the rule needs a `name`).
+    /// Send the requests to another URL (the rule needs a `name`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route: Option<Route>,
+}
+
+/// Blocks the requests it matches, except those `unless` names, whatever allows them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DenyRule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub hosts: Vec<String>,
+    /// Empty means 80 and 443.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub methods: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unless: Option<Unless>,
+}
+
+/// Requests a deny rule leaves alone: those that fit both lists (an empty list fits all).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Unless {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub methods: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+}
+
+/// On its hosts and ports, denies every request its methods and paths do not name.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RestrictRule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub hosts: Vec<String>,
+    /// Empty means 80 and 443.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<u16>,
+    /// The methods allowed (empty: any).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub methods: Vec<String>,
+    /// The paths allowed (empty: any).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+}
+
+/// Relays connections to its hosts and ports without reading HTTP. It must not overlap other
+/// rules.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RelayRule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub hosts: Vec<String>,
+    /// Empty means 80 and 443.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<u16>,
+    pub mode: RelayMode,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_private: bool,
 }
 
 /// Where a route sends requests: the request's path and query are appended to `to`.
@@ -577,11 +668,10 @@ hosts = ["api.anthropic.com"]
 header = "x-api-key"
 
 [rulesets.guard]
-[[rulesets.guard.rules]]
+[[rulesets.guard.deny]]
 name = "github-no-delete"
 hosts = ["api.github.com"]
 methods = ["DELETE"]
-action = "deny"
 
 [profiles.team-a]
 rulesets = ["guard", "anthropic"]
@@ -618,7 +708,13 @@ expires_at = "2026-12-01T00:00:00Z"
         let err = Config::from_toml("api_version = \"v1\"\nfoo = 1").unwrap_err();
         assert!(err.contains("unknown field"), "{err}");
         let err = Config::from_toml(
-            "api_version = \"v1\"\n[rulesets.a]\n[[rulesets.a.rules]]\nhosts=[\"a\"]\naction=\"allow\"\nport=[1]",
+            "api_version = \"v1\"\n[rulesets.a]\n[[rulesets.a.allow]]\nhosts=[\"a\"]\nport=[1]",
+        )
+        .unwrap_err();
+        assert!(err.contains("unknown field"), "{err}");
+        // First-match rules are gone: an old configuration is refused, not read differently.
+        let err = Config::from_toml(
+            "api_version = \"v1\"\n[rulesets.a]\n[[rulesets.a.rules]]\nhosts=[\"a\"]\naction=\"allow\"",
         )
         .unwrap_err();
         assert!(err.contains("unknown field"), "{err}");
@@ -651,7 +747,7 @@ api_version = "v1"
             schema["properties"]["api_version"]["$ref"],
             "#/$defs/ApiVersion"
         );
-        let rule = &schema["$defs"]["Rule"];
+        let rule = &schema["$defs"]["AllowRule"];
         assert_eq!(rule["additionalProperties"], false);
         assert!(
             rule["required"]
@@ -806,12 +902,17 @@ profile = "p"
         let actions = [
             Action::Allow,
             Action::Deny,
+            Action::Restrict,
             Action::Passthrough,
             Action::Tunnel,
         ];
         for a in actions {
             match a {
-                Action::Allow | Action::Deny | Action::Passthrough | Action::Tunnel => {}
+                Action::Allow
+                | Action::Deny
+                | Action::Restrict
+                | Action::Passthrough
+                | Action::Tunnel => {}
             }
         }
         check(&actions, Action::as_str);

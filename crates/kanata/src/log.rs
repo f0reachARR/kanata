@@ -191,6 +191,9 @@ pub struct RequestRecord {
     pub ruleset: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rule: Option<String>,
+    /// Every allow that matched an allowed request (`rule` is one of them).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub injected: Vec<Injected>,
     /// Keys that could not be taken out, as `rule:key:reason`.

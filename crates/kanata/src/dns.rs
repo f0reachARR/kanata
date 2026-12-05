@@ -18,7 +18,6 @@ use hickory_proto::op::{Message, MessageType, ResponseCode};
 use hickory_proto::rr::rdata::{A, AAAA};
 use hickory_proto::rr::{RData, Record, RecordType};
 use ipnet::IpNet;
-use kanata_policy::config::Action;
 use kanata_policy::{DnsMode, Effective};
 use kanata_store::Store;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -416,7 +415,7 @@ fn reachable(effective: &Effective, name: &str) -> bool {
     effective
         .rules
         .iter()
-        .any(|r| r.action != Action::Deny && kanata_policy::host::host_matches(name, &r.hosts))
+        .any(|r| r.action.grants() && kanata_policy::host::host_matches(name, &r.hosts))
 }
 
 /// Answers one query. `None` means no answer at all.

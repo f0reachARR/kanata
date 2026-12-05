@@ -1,7 +1,7 @@
 # Design: stacked rules, routes to a cache, and assertions
 
-Status: proposal. Step 1 of the plan (routes without assertions) is implemented, as
-[configuration.md](../configuration.md#routes) describes; the rest is not. Existing
+Status: proposal. Steps 1 and 2 of the plan (routes without assertions, stacked rules) are
+implemented, as [configuration.md](../configuration.md) describes; the rest is not. Existing
 configurations and the broker protocol need not stay compatible: rules, rewrite kinds and broker
 messages may be replaced. The user documentation ([configuration.md](../configuration.md),
 [deployment.md](../deployment.md)) describes the current behavior.
@@ -215,21 +215,25 @@ mode = "passthrough"                  # or "tunnel"
   to them.
 - **Combining allows**: internal addresses are reachable when any matching allow has
   `allow_private`; bodies that cannot be scanned are blocked when any matching allow has
-  `on_unscannable = "block"`. Matching allows with different routes (or a route and none) are
-  refused (`route-conflict`).
+  `on_unscannable = "block"`. Matching allows with different routes are refused
+  (`route-conflict`); an allow without a route does not compete with a routed one, whose route
+  applies. Unclear routes are refused also in monitor mode.
 - **Readings** of a path with `%2F` are decided one by one and the stricter outcome wins, as
   today; they must agree on the route.
 - **Relays** (`passthrough`, `tunnel`) stay outside the stacking: they must not overlap HTTP
   rules or rewrite hosts.
 - **Rewrite ownership** stays exclusive; monitor mode keeps its meaning.
 - **Records**: `rule` is the deny that blocked, or the allow with the route, or the first
-  matching allow; `rules` lists every matching rule.
+  matching allow; `rules` lists every matching allow.
+- **Order** of rulesets still ranks inject rules (the first to write a header or parameter wins)
+  and rewrite rules (the first that matches owns the request).
 
 Validation keeps the invariant checks (relay overlaps, routes and rewrite rules). The lints
 become: an allow covered by a deny without `unless` (`rule-ineffective`, replacing
 `rule-shadowed`); an inject rule whose derived allow is covered by a deny (`derived-rule-denied`,
-replacing `derived-rule-shadowed`); allows with different routes that may match the same
-requests. Like today, coverage is decided rule by rule, not for unions.
+replacing `derived-rule-shadowed`); a derived allow covered by a routed allow
+(`derived-rule-routed`); allows with different routes that may match the same requests
+(`route-conflict`). Like today, coverage is decided rule by rule, not for unions.
 
 Not in the first version: modifications. When added, they are applied in order with a closed
 vocabulary (set or remove a header to a constant, `respond`), in fixed phases (match and decide,

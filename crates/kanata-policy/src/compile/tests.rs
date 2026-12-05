@@ -41,14 +41,12 @@ slot = "api_key"
 hosts = ["api.anthropic.com"]
 header = "authorization"
 [rulesets.guard]
-[[rulesets.guard.rules]]
+[[rulesets.guard.deny]]
 name = "github-no-delete"
 hosts = ["api.github.com"]
 methods = ["DELETE"]
-action = "deny"
-[[rulesets.guard.rules]]
+[[rulesets.guard.allow]]
 hosts = ["api.github.com"]
-action = "allow"
 [profiles.team-a]
 rulesets = ["guard", "anthropic"]
 secrets = { "anthropic.api_key" = "anthropic-a" }
@@ -72,8 +70,8 @@ fn builds_effective_rules_with_derived_rules() {
     assert_eq!(
         ids,
         [
-            "guard/rules/github-no-delete",
-            "guard/rules/1",
+            "guard/deny/github-no-delete",
+            "guard/allow/0",
             "anthropic/inject/0/allow"
         ]
     );
@@ -343,7 +341,7 @@ fn checks_rewrite_rules() {
     fails(
         &REWRITE.replace(
             "[[rulesets.claude.inject]]",
-            "[[rulesets.claude.rules]]\nhosts = [\"idp.example\"]\naction = \"passthrough\"\n[[rulesets.claude.inject]]",
+            "[[rulesets.claude.relay]]\nhosts = [\"idp.example\"]\nmode = \"passthrough\"\n[[rulesets.claude.inject]]",
         ),
         "connection-rule-overlap",
     );
@@ -415,14 +413,13 @@ fn passthrough_overlap_is_an_error() {
         r#"
 api_version = "v1"
 [rulesets.a]
-[[rulesets.a.rules]]
+[[rulesets.a.relay]]
 hosts = ["*.docker.io"]
-action = "passthrough"
+mode = "passthrough"
 [rulesets.b]
-[[rulesets.b.rules]]
+[[rulesets.b.allow]]
 hosts = ["registry-1.docker.io"]
 paths = ["/v2/**"]
-action = "allow"
 [profiles.p]
 rulesets = ["a", "b"]
 "#,
@@ -432,43 +429,62 @@ rulesets = ["a", "b"]
 }
 
 #[test]
-fn warns_about_shadowed_and_widening_rules() {
-    let (_, report) = ok(r#"
+fn warns_about_allows_a_deny_always_overrides() {
+    let text = |unless: &str| {
+        format!(
+            r#"
 api_version = "v1"
-[secret_sources.env]
-type = "env"
-[secrets.k]
-source = "env"
-ref = "KANATA_K"
-[rulesets.narrow]
-[[rulesets.narrow.rules]]
-hosts = ["api.example.com"]
-methods = ["GET"]
-action = "allow"
-[[rulesets.narrow.rules]]
+[rulesets.a]
+[[rulesets.a.allow]]
 hosts = ["api.example.com"]
 methods = ["GET"]
 paths = ["/a"]
-action = "deny"
-[rulesets.key.slots.k]
-placeholder = "k-{id}"
-[[rulesets.key.inject]]
-slot = "k"
+[rulesets.b]
+[[rulesets.b.deny]]
 hosts = ["api.example.com"]
-header = "authorization"
+{unless}
 [profiles.p]
-rulesets = ["narrow", "key"]
-secrets = { "key.k" = "k" }
-"#);
-    let codes = codes(&report.warnings);
-    assert!(codes.contains(&"rule-shadowed"), "{codes:?}");
-    assert!(codes.contains(&"derived-rule-widens"), "{codes:?}");
-    let widens = report
+rulesets = ["a", "b"]
+"#
+        )
+    };
+    // Written before the deny, in another ruleset: the deny still wins.
+    let (_, report) = ok(&text(""));
+    let warning = report
         .warnings
         .iter()
-        .find(|w| w.code == IssueCode::DerivedRuleWidens)
+        .find(|w| w.code == IssueCode::RuleIneffective)
         .unwrap();
-    assert_eq!(widens.related_rule.as_deref(), Some("narrow/rules/0"));
+    assert_eq!(warning.rule.as_deref(), Some("a/allow/0"));
+    assert_eq!(warning.related_rule.as_deref(), Some("b/deny/0"));
+    // A deny with exceptions is not decided rule by rule.
+    let (_, report) = ok(&text("unless = { paths = [\"/a\"] }"));
+    assert!(!codes(&report.warnings).contains(&"rule-ineffective"));
+}
+
+#[test]
+fn checks_restrict_and_unless() {
+    let base = r#"
+api_version = "v1"
+[rulesets.a]
+[[rulesets.a.restrict]]
+hosts = ["api.example.com"]
+methods = ["GET"]
+[[rulesets.a.deny]]
+hosts = ["api.example.com"]
+unless = { methods = ["GET"] }
+[profiles.p]
+rulesets = ["a"]
+"#;
+    ok(base);
+    fails_with(
+        &base.replace("methods = [\"GET\"]\n[[", "[["),
+        "invalid-field",
+    );
+    fails_with(
+        &base.replace("unless = { methods = [\"GET\"] }", "unless = {}"),
+        "invalid-field",
+    );
 }
 
 /// An empty assignment list is no assignment: a client's `[]` removes the profile's.
@@ -519,9 +535,8 @@ type = "env"
 source = "env"
 ref = "KANATA_K"
 [rulesets.first]
-[[rulesets.first.rules]]
+[[rulesets.first.{action}]]
 hosts = ["api.example.com"]
-action = "{action}"
 [rulesets.key.slots.k]
 placeholder = "k-{{id}}"
 [[rulesets.key.inject]]
@@ -535,9 +550,10 @@ secrets = {{ "key.k" = "k" }}
         )
     };
     let (_, report) = ok(&config("allow"));
-    assert!(!codes(&report.warnings).contains(&"derived-rule-shadowed"));
+    assert!(!codes(&report.warnings).contains(&"derived-rule-denied"));
+    // A deny overrides the derived allow wherever it is written.
     let (_, report) = ok(&config("deny"));
-    assert!(codes(&report.warnings).contains(&"derived-rule-shadowed"));
+    assert!(codes(&report.warnings).contains(&"derived-rule-denied"));
 }
 
 #[test]
@@ -633,17 +649,15 @@ fn numeric_rule_names_are_refused() {
         r#"
 api_version = "v1"
 [rulesets.a]
-[[rulesets.a.rules]]
+[[rulesets.a.allow]]
 hosts = ["x.com"]
-action = "allow"
-[[rulesets.a.rules]]
+[[rulesets.a.deny]]
 name = "0"
 hosts = ["y.com"]
-action = "deny"
 "#,
     );
     assert_eq!(codes(&report.errors), ["invalid-name"]);
-    assert_eq!(report.errors[0].rule.as_deref(), Some("a/rules/0"));
+    assert_eq!(report.errors[0].rule.as_deref(), Some("a/deny/0"));
 }
 
 #[test]
@@ -652,10 +666,10 @@ fn tunnel_needs_fake_ip() {
         r#"
 api_version = "v1"
 [rulesets.ssh]
-[[rulesets.ssh.rules]]
+[[rulesets.ssh.relay]]
 hosts = ["github.com"]
 ports = [22]
-action = "tunnel"
+mode = "tunnel"
 "#,
     )
     .unwrap();
@@ -759,10 +773,9 @@ fn fails_with(text: &str, code: &str) {
 const ROUTE: &str = r#"
 api_version = "v1"
 [rulesets.r]
-[[rulesets.r.rules]]
+[[rulesets.r.allow]]
 name = "via-cache"
 hosts = ["registry.example"]
-action = "allow"
 route = { to = "https://cache.internal/registry", allow_private = true }
 [profiles.p]
 rulesets = ["r"]
@@ -785,8 +798,6 @@ fn compiles_routes() {
 fn refuses_invalid_routes() {
     let route = "route = { to = \"https://cache.internal/registry\", allow_private = true }";
     for (from, to) in [
-        // Only allow rules are routed.
-        ("action = \"allow\"", "action = \"deny\""),
         // The id goes to assertions: it must not be an index.
         ("name = \"via-cache\"\n", ""),
         // The address checked is the target's.
@@ -806,14 +817,14 @@ fn refuses_routes_on_rewrite_hosts() {
     fails_with(
         &REWRITE.replace(
             "[[rulesets.claude.inject]]",
-            "[[rulesets.claude.rules]]\nname = \"elsewhere\"\nhosts = [\"idp.example\"]\naction = \"allow\"\nroute = { to = \"https://cache.internal\" }\n[[rulesets.claude.inject]]",
+            "[[rulesets.claude.allow]]\nname = \"elsewhere\"\nhosts = [\"idp.example\"]\nroute = { to = \"https://cache.internal\" }\n[[rulesets.claude.inject]]",
         ),
         "route-rewrite-overlap",
     );
     // Other paths of the host are not owned.
     let (snap, _) = compile_toml(&REWRITE.replace(
         "[[rulesets.claude.inject]]",
-        "[[rulesets.claude.rules]]\nname = \"elsewhere\"\nhosts = [\"idp.example\"]\npaths = [\"/static/**\"]\naction = \"allow\"\nroute = { to = \"https://cache.internal\" }\n[[rulesets.claude.inject]]",
+        "[[rulesets.claude.allow]]\nname = \"elsewhere\"\nhosts = [\"idp.example\"]\npaths = [\"/static/**\"]\nroute = { to = \"https://cache.internal\" }\n[[rulesets.claude.inject]]",
     ));
     assert!(snap.is_some());
 }
@@ -824,7 +835,7 @@ fn refuses_routes_to_rewrite_hosts() {
     fails_with(
         &REWRITE.replace(
             "[[rulesets.claude.inject]]",
-            "[[rulesets.claude.rules]]\nname = \"to-idp\"\nhosts = [\"x.example\"]\naction = \"allow\"\nroute = { to = \"https://idp.example/oauth\" }\n[[rulesets.claude.inject]]",
+            "[[rulesets.claude.allow]]\nname = \"to-idp\"\nhosts = [\"x.example\"]\nroute = { to = \"https://idp.example/oauth\" }\n[[rulesets.claude.inject]]",
         ),
         "route-rewrite-overlap",
     );
@@ -839,7 +850,7 @@ fn warns_when_a_route_hides_an_injection() {
     .replace("rulesets = [\"r\"]", "rulesets = [\"r\"]\nsecrets = { \"r.token\" = \"k\" }");
     let (_, report) = ok(&text);
     assert!(
-        codes(&report.warnings).contains(&"derived-rule-shadowed"),
+        codes(&report.warnings).contains(&"derived-rule-routed"),
         "{:?}",
         report.warnings
     );

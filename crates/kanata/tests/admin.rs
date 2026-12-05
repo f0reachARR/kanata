@@ -11,10 +11,9 @@ const CONFIG: &str = r#"
 api_version = "v1"
 
 [rulesets.guard]
-[[rulesets.guard.rules]]
+[[rulesets.guard.allow]]
 name = "local"
 hosts = ["localhost"]
-action = "allow"
 allow_private = true
 
 [profiles.p]
@@ -85,7 +84,7 @@ async fn changes_resources_with_versions() {
     let generation: u64 = config.etag.clone().unwrap().parse().unwrap();
     assert!(generation > 0);
     assert_eq!(
-        config.body["rulesets"]["guard"]["rules"][0]["name"],
+        config.body["rulesets"]["guard"]["allow"][0]["name"],
         "local"
     );
 
@@ -95,7 +94,7 @@ async fn changes_resources_with_versions() {
     assert_eq!(reply.status, 200);
 
     // A dry run validates and lists affected clients without applying.
-    let deny = json!({ "rules": [{ "hosts": ["localhost"], "action": "deny" }] });
+    let deny = json!({ "deny": [{ "hosts": ["localhost"] }] });
     let reply = admin
         .request(
             "PUT",
@@ -235,7 +234,7 @@ async fn validates_evaluates_and_shows_effective_rules() {
         .await
         .unwrap();
     assert_eq!(reply.body["decision"], "allowed", "{}", reply.body);
-    assert_eq!(reply.body["rule"]["id"], "guard/rules/local");
+    assert_eq!(reply.body["rule"]["id"], "guard/allow/local");
     let reply = admin
         .request(
             "POST",
@@ -250,7 +249,7 @@ async fn validates_evaluates_and_shows_effective_rules() {
     let reply = admin.get("/v1/clients/me/effective").await.unwrap();
     assert_eq!(
         reply.body["effective"]["rules"][0]["id"],
-        "guard/rules/local"
+        "guard/allow/local"
     );
     let reply = admin.get("/v1/capabilities").await.unwrap();
     assert!(

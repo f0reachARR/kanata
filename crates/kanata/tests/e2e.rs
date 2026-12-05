@@ -49,13 +49,11 @@ source = "env"
 ref = "KANATA_TEST_MISSING"
 
 [rulesets.guard]
-[[rulesets.guard.rules]]
+[[rulesets.guard.deny]]
 hosts = ["localhost"]
 paths = ["/protected/**"]
-action = "deny"
-[[rulesets.guard.rules]]
+[[rulesets.guard.allow]]
 hosts = ["127.0.0.1"]
-action = "allow"
 allow_private = true
 
 [rulesets.api.slots.key]
@@ -77,20 +75,17 @@ header = "x-broken"
 allow_private = true
 
 [rulesets.routes]
-[[rulesets.routes.rules]]
+[[rulesets.routes.allow]]
 name = "via-cache"
 hosts = ["registry.test"]
-action = "allow"
 route = { to = "https://localhost/cache", allow_private = true }
-[[rulesets.routes.rules]]
+[[rulesets.routes.allow]]
 name = "plain"
 hosts = ["plain.test"]
-action = "allow"
 route = { to = "http://127.0.0.1/mirror", allow_private = true }
-[[rulesets.routes.rules]]
+[[rulesets.routes.allow]]
 name = "public-only"
 hosts = ["public.test"]
-action = "allow"
 route = { to = "https://localhost/cache" }
 
 [profiles.p]

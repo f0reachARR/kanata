@@ -165,9 +165,10 @@ API, the caller should check:
 - Who may combine which secret source and secret with which destination. Anyone who can write
   rulesets, profiles or secrets can send any value the proxy can read to a destination they
   choose. `allow_refs` narrows the refs per source.
-- Who may add `allow_private`, `passthrough` and `tunnel` rules.
+- Who may add `allow_private` and `relay` rules (`passthrough`, `tunnel`), and `restrict` rules
+  that other rulesets cannot widen.
 - Who may change clients' sources (they decide who gets which permissions).
-- Which warnings require confirmation (`derived-rule-widens`, `wildcard-inject`,
+- Which warnings require confirmation (`wildcard-inject`,
   `nested-client-delete`).
 
 ## Invariants

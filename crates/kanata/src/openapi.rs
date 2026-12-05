@@ -226,7 +226,7 @@ pub fn document() -> Value {
             "get": {
                 "summary": "The rules in effect for a client, in evaluation order",
                 "responses": {
-                    "200": ok("Rules with their origin and `shadowed`.", object("`client`, `generation`, `effective`")),
+                    "200": ok("Rules with their origin and `ineffective`.", object("`client`, `generation`, `effective`")),
                     "404": error("No such client."),
                 },
             },

@@ -139,9 +139,9 @@ profile = "p"
         let text = r#"
 api_version = "v1"
 [rulesets.r]
-[[rulesets.r.rules]]
+[[rulesets.r.relay]]
 hosts = ["p.example"]
-action = "passthrough"
+mode = "passthrough"
 [profiles.p]
 rulesets = ["r"]
 [[clients]]

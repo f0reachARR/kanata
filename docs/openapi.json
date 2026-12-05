@@ -513,7 +513,7 @@
                 }
               }
             },
-            "description": "Rules with their origin and `shadowed`."
+            "description": "Rules with their origin and `ineffective`."
           },
           "404": {
             "content": {
@@ -1203,11 +1203,33 @@
               "$ref": "#/components/schemas/Slot"
             }
           },
-          "rules": {
+          "allow": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/Rule"
-            }
+              "$ref": "#/components/schemas/AllowRule"
+            },
+            "description": "Requests these rules allow, unless a deny or restrict rule applies."
+          },
+          "deny": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DenyRule"
+            },
+            "description": "Requests these rules block, whatever allows them."
+          },
+          "restrict": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RestrictRule"
+            },
+            "description": "Hosts on which only some methods and paths are allowed."
+          },
+          "relay": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RelayRule"
+            },
+            "description": "Connections relayed without reading HTTP."
           },
           "inject": {
             "type": "array",
@@ -1254,7 +1276,7 @@
         },
         "description": "A frame for a secret: what the placeholder looks like and hints for the client side."
       },
-      "Rule": {
+      "AllowRule": {
         "type": "object",
         "additionalProperties": false,
         "properties": {
@@ -1292,9 +1314,6 @@
               "type": "string"
             }
           },
-          "action": {
-            "$ref": "#/components/schemas/Action"
-          },
           "allow_private": {
             "type": "boolean"
           },
@@ -1317,35 +1336,13 @@
                 "type": "null"
               }
             ],
-            "description": "Send the requests this allow rule matches to another URL (the rule needs a `name`)."
+            "description": "Send the requests to another URL (the rule needs a `name`)."
           }
         },
         "required": [
-          "hosts",
-          "action"
+          "hosts"
         ],
-        "description": "A traffic rule. Rules are evaluated in order and the first match decides."
-      },
-      "Action": {
-        "oneOf": [
-          {
-            "type": "string",
-            "enum": [
-              "allow",
-              "deny"
-            ]
-          },
-          {
-            "type": "string",
-            "const": "passthrough",
-            "description": "Relay TLS without decrypting it."
-          },
-          {
-            "type": "string",
-            "const": "tunnel",
-            "description": "Relay any TCP without looking at it (named by `fake-ip`)."
-          }
-        ]
+        "description": "Allows the requests it matches, unless a deny or restrict rule applies. Allows combine:\nthe order of rules does not matter."
       },
       "OnUnscannable": {
         "type": "string",
@@ -1371,6 +1368,179 @@
           "to"
         ],
         "description": "Where a route sends requests: the request's path and query are appended to `to`."
+      },
+      "DenyRule": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "ports": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "uint16",
+              "minimum": 0,
+              "maximum": 65535
+            },
+            "description": "Empty means 80 and 443."
+          },
+          "methods": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "unless": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Unless"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "hosts"
+        ],
+        "description": "Blocks the requests it matches, except those `unless` names, whatever allows them."
+      },
+      "Unless": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "methods": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "description": "Requests a deny rule leaves alone: those that fit both lists (an empty list fits all)."
+      },
+      "RestrictRule": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "ports": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "uint16",
+              "minimum": 0,
+              "maximum": 65535
+            },
+            "description": "Empty means 80 and 443."
+          },
+          "methods": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The methods allowed (empty: any)."
+          },
+          "paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The paths allowed (empty: any)."
+          }
+        },
+        "required": [
+          "hosts"
+        ],
+        "description": "On its hosts and ports, denies every request its methods and paths do not name."
+      },
+      "RelayRule": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "ports": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "uint16",
+              "minimum": 0,
+              "maximum": 65535
+            },
+            "description": "Empty means 80 and 443."
+          },
+          "mode": {
+            "$ref": "#/components/schemas/RelayMode"
+          },
+          "allow_private": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "hosts",
+          "mode"
+        ],
+        "description": "Relays connections to its hosts and ports without reading HTTP. It must not overlap other\nrules."
+      },
+      "RelayMode": {
+        "oneOf": [
+          {
+            "type": "string",
+            "const": "passthrough",
+            "description": "Relay TLS without decrypting it."
+          },
+          {
+            "type": "string",
+            "const": "tunnel",
+            "description": "Relay any TCP without looking at it (named by `fake-ip`)."
+          }
+        ],
+        "description": "How a relay rule relays."
       },
       "InjectRule": {
         "type": "object",
@@ -1806,7 +1976,7 @@
             "description": "Profiles affected."
           },
           "details": {
-            "description": "Extra structured data (for `derived-rule-widens`, the methods and paths that widen)."
+            "description": "Extra structured data, for issues that have some."
           }
         },
         "required": [
@@ -1823,8 +1993,8 @@
           "assignment-shadowed",
           "connection-rule-overlap",
           "connection-rule-with-http-conditions",
-          "derived-rule-shadowed",
-          "derived-rule-widens",
+          "derived-rule-denied",
+          "derived-rule-routed",
           "duplicate-name",
           "duplicate-ruleset",
           "duplicate-source",
@@ -1851,9 +2021,10 @@
           "rewrite-in-monitor",
           "rewrite-kind-overlap",
           "rewrite-shadowed",
-          "route-rewrite-overlap",
           "rewrite-shared-target",
-          "rule-shadowed",
+          "route-conflict",
+          "route-rewrite-overlap",
+          "rule-ineffective",
           "secret-unreadable",
           "slot-fields-source",
           "source-unavailable",

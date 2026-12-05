@@ -85,7 +85,7 @@ enum Command {
         #[arg(long)]
         config: Option<PathBuf>,
     },
-    /// Show the rules in effect for a client, in evaluation order.
+    /// Show the rules in effect for a client (their order does not change decisions).
     Effective { client: String },
     /// Show recent requests.
     Logs {

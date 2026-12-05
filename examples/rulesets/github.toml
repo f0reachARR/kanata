@@ -19,7 +19,6 @@ format = "basic-password"
 username = "x-access-token"
 
 # Downloads that need no token.
-[[rulesets.github.rules]]
+[[rulesets.github.allow]]
 hosts = ["codeload.github.com", "objects.githubusercontent.com", "raw.githubusercontent.com"]
 methods = ["GET", "HEAD"]
-action = "allow"
