@@ -54,11 +54,10 @@ A route sends the requests of an allow rule to another URL. It is written in the
 brokers and clients cannot choose a destination.
 
 ```toml
-[[rulesets.registry.rules]]
+[[rulesets.registry.allow]]
 name = "via-cache"
 hosts = ["registry.example.com"]
 methods = ["GET", "HEAD"]
-action = "allow"
 route = { to = "https://cache.internal/registry", allow_private = true, assertion = true }
 
 [[rulesets.registry.inject]]
@@ -86,8 +85,8 @@ Semantics:
 - `via_routes` requires an `https://` target, unless the inject rule has `plaintext = true`.
 - With `%2F` in the path, every reading must be decided by the same route (or by no route);
   otherwise the request is refused (`bad-path`).
-- Validation errors: a route on a `deny`, `passthrough` or `tunnel` rule; a route on requests
-  owned by a rewrite rule, or to a rewrite rule's host.
+- Validation errors: a route on requests owned by a rewrite rule, or to a rewrite rule's host.
+  Only allow rules have routes.
 - Not in the first version: upgrades (WebSocket) through a route; the target gets a plain
   request.
 - Request records carry the route's target (`routed_to`) next to the rule id (also in
@@ -175,31 +174,71 @@ credentials; the output says so for every route.
 
 ## Stacked rules
 
-This part comes last, and its choices are proposed defaults, not decisions (see Open
-questions). The routes, assertions and brokers above work with today's first-match evaluator.
+Decided; it comes right after routes. No deployment runs the current format, so it is replaced
+outright: there is no migration.
 
-- **Matching**: every rule is matched against the request as the client sent it. Modifications
-  never change which rules match.
-- **Decision**: deny wins over allow, allow over nothing; nothing matching is blocked. The order
-  of rules and rulesets does not change the decision. Exceptions are written inside a rule:
-  `unless` on a deny, and `restrict` ("on these hosts, only these methods and paths"; everything
-  else on them is denied).
-- **Modifications**: applied in order. The vocabulary is closed: set or remove a header to a
-  constant, `route`, `respond` (a fixed response or a redirect). Nothing copies values or uses
-  regular expressions.
-- **Fixed phases**: match and decide, modify, route, inject, brokers, send. Injection is not a
-  rule placed freely in the order.
-- **Special stages**: `passthrough` and `tunnel` are decided before HTTP is read, and rewrite
-  ownership is exclusive. Both stay outside the stacking and keep their overlap checks.
+Rules are written in separate tables by kind, and `rules` becomes an unknown key, so that an old
+configuration is refused rather than read with a different meaning:
 
-Matching the request as sent, with a closed vocabulary, is what keeps the invariant checks
-static. Matching modified requests or an open vocabulary would leave only runtime checks.
-Placeholder binding is still checked at runtime on the final request in every case.
+```toml
+[[rulesets.github.deny]]
+name = "no-delete"
+hosts = ["api.github.com"]
+methods = ["DELETE"]
 
-The first version ships with the invariant checks only. Lints (rules that never take effect,
-order-dependent modifications) are added when needed. They need exact path set operations
-(intersection, inclusion, witnesses), which today's helpers in `path.rs` only approximate (see
-Verification techniques).
+[[rulesets.github.restrict]]          # on this host, only GET and POST
+hosts = ["api.github.com"]
+methods = ["GET", "POST"]
+
+[[rulesets.github.allow]]
+hosts = ["api.github.com"]
+
+[[rulesets.registry.allow]]
+name = "via-cache"
+hosts = ["registry.example.com"]
+route = { to = "https://cache.internal/registry" }
+
+[[rulesets.docker.relay]]             # decided before HTTP is read
+hosts = ["*.docker.io"]
+mode = "passthrough"                  # or "tunnel"
+```
+
+- **Matching**: every rule is matched against the request as the client sent it.
+- **Decision**: a matching deny blocks (`path-denied`); otherwise a matching allow allows;
+  nothing matching is blocked (`not-allowed`). The order of rules and rulesets does not change
+  the decision.
+- **Exceptions** are written inside a rule. A deny's `unless` (methods, paths) excludes requests
+  from that deny only. A `restrict` names hosts and the methods and paths allowed on them; every
+  other request to those hosts is denied. Nothing allowed later can widen it, which replaces the
+  `derived-rule-widens` warning.
+- **Derived allows** (from inject and rewrite rules) join the allows. Deny and `restrict` apply
+  to them.
+- **Combining allows**: internal addresses are reachable when any matching allow has
+  `allow_private`; bodies that cannot be scanned are blocked when any matching allow has
+  `on_unscannable = "block"`. Matching allows with different routes (or a route and none) are
+  refused (`route-conflict`).
+- **Readings** of a path with `%2F` are decided one by one and the stricter outcome wins, as
+  today; they must agree on the route.
+- **Relays** (`passthrough`, `tunnel`) stay outside the stacking: they must not overlap HTTP
+  rules or rewrite hosts.
+- **Rewrite ownership** stays exclusive; monitor mode keeps its meaning.
+- **Records**: `rule` is the deny that blocked, or the allow with the route, or the first
+  matching allow; `rules` lists every matching rule.
+
+Validation keeps the invariant checks (relay overlaps, routes and rewrite rules). The lints
+become: an allow covered by a deny without `unless` (`rule-ineffective`, replacing
+`rule-shadowed`); an inject rule whose derived allow is covered by a deny (`derived-rule-denied`,
+replacing `derived-rule-shadowed`); allows with different routes that may match the same
+requests. Like today, coverage is decided rule by rule, not for unions.
+
+Not in the first version: modifications. When added, they are applied in order with a closed
+vocabulary (set or remove a header to a constant, `respond`), in fixed phases (match and decide,
+modify, route, inject, brokers, send). Matching the request as sent, with a closed vocabulary,
+keeps the invariant checks static; placeholder binding is still checked at runtime on the final
+request.
+
+Lints beyond these need exact path set operations (intersection, inclusion, witnesses), which
+today's helpers in `path.rs` only approximate (see Verification techniques).
 
 ## Invariants
 
@@ -217,16 +256,15 @@ Changes to [deployment.md](../deployment.md#invariants):
 
 ## Plan
 
-1. `route` without real values: compiling and deciding in `kanata-policy`, connecting through
-   `upstream.rs` (where `upstream.connect_to` already maps names to other addresses);
-   `routed_to` in request records and `openapi.rs`; in-process tests with a loopback cache.
-2. Secret reach: computation, `kanata flow`, the admin API (`openapi.rs`), `diff`.
-3. `via_routes`, with TLS enforced.
-4. Assertions: signing, keys, JWKS through the admin API and CLI, removal of client-sent
+1. `route` without real values (done).
+2. Stacked rules, replacing `rules`, with the checks above.
+3. Secret reach: computation, `kanata flow`, the admin API (`openapi.rs`), `diff`.
+4. `via_routes`, with TLS enforced.
+5. Assertions: signing, keys, JWKS through the admin API and CLI, removal of client-sent
    headers, the specification and test vectors. The cache server can start here.
-5. Declared brokers, replacing the `sign` and `exchange` rewrite kinds and the broker messages
+6. Declared brokers, replacing the `sign` and `exchange` rewrite kinds and the broker messages
    as needed.
-6. Stacked rules, replacing `rules`, with invariant checks only.
+7. Modifications (headers, `respond`).
 
 Each step updates the schema, `docs/configuration.md` and `docs/deployment.md` with the behavior.
 
@@ -260,7 +298,7 @@ solver library does not become a build dependency of `kanata-policy`.
 
 Order:
 
-1. Differential tests between the evaluator and the secret reach computation, with plan step 2.
+1. Differential tests between the evaluator and the secret reach computation, with plan step 3.
 2. Bounded model checking harnesses for `path.rs` and `host.rs`.
 3. When lints or semantic diffs are wanted, an offline SMT analysis instead of hand-written path
    set operations, replaying every witness through the evaluator.
@@ -268,7 +306,9 @@ Order:
 ## Alternatives
 
 - **Full pipeline where later rules see earlier modifications.** More expressive, but almost
-  every analysis would depend on order. Not chosen in this proposal.
+  every analysis would depend on order. Not chosen.
+- **First match kept, with stacking only for modifications.** Keeps today's analyses, but an
+  allow written early can still undo a deny written later in another ruleset. Not chosen.
 - **Destinations chosen by brokers.** Would make destinations unknowable from the configuration
   and break secret reach. Rejected.
 - **A client name header only (`x-proxy-client`, as `[[forward]]` does).** It can be forged by
@@ -280,10 +320,6 @@ Order:
 
 ## Open questions
 
-- Stacked rules: deny wins over allow with exceptions inside rules (`unless`, `restrict`), or
-  an order that can override.
-- Stacked rules: whether the modification vocabulary stays closed (constants, `route`,
-  `respond`).
 - Brokers: whether the path stays fixed, or may change with the decision checked again on the
   request the broker returns.
 - Whether routes need a path mapping beyond appending to a prefix (stripping a prefix). The
