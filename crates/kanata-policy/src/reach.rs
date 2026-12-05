@@ -198,15 +198,17 @@ pub fn reach_growth(old: Option<&Snapshot>, new: &Snapshot) -> Vec<ReachGrowth> 
             .map(|c| c.effective.reach());
         let after = client.effective.reach();
         for secret in after.secrets {
+            // A destination a deny covered was not reached before: lifting the deny grows the
+            // reach.
             let known: Vec<&Destination> = before
                 .as_ref()
                 .and_then(|b| b.secrets.iter().find(|s| s.secret == secret.secret))
-                .map(|s| s.destinations.iter().collect())
+                .map(|s| s.destinations.iter().filter(|d| !d.denied).collect())
                 .unwrap_or_default();
             let added: Vec<Destination> = secret
                 .destinations
                 .into_iter()
-                .filter(|d| !known.iter().any(|k| k.same_place(d)))
+                .filter(|d| !d.denied && !known.iter().any(|k| k.same_place(d)))
                 .collect();
             if !added.is_empty() {
                 out.push(ReachGrowth {
@@ -337,6 +339,17 @@ profile = "p"
             ("c", "gh")
         );
         assert_eq!(growth[0].added[0].hosts, ["api.github.com", "github.com"]);
+        // Lifting the deny that covered a destination grows the reach.
+        let undenied = testutil::snapshot(
+            &CONFIG.replace(
+                "[[rulesets.github.deny]]\nhosts = [\"uploads.github.com\"]\n",
+                "",
+            ),
+            &settings(),
+        );
+        let growth = reach_growth(Some(&old), &undenied);
+        assert_eq!(growth.len(), 1);
+        assert_eq!(growth[0].added[0].hosts, ["uploads.github.com"]);
     }
 
     /// A host and a path that fit patterns.
@@ -404,6 +417,8 @@ profile = "p"
                         let Ok(plan) = e.plan(&head, &verdict, Body::Empty, &placeholders) else {
                             continue;
                         };
+                        // Where the request is sent (a route's target for a routed request).
+                        let to = verdict.destination(&head);
                         for item in &plan.items {
                             planned += 1;
                             let secret = reach
@@ -413,12 +428,14 @@ profile = "p"
                                 .unwrap_or_else(|| panic!("{} has no reach", item.secret));
                             assert!(
                                 secret.destinations.iter().any(|d| {
-                                    crate::host::host_matches(&host, &d.hosts)
-                                        && d.ports.contains(&port)
-                                        && (tls || d.plaintext)
+                                    crate::host::host_matches(&to.host, &d.hosts)
+                                        && d.ports.contains(&to.port)
+                                        && (to.tls || d.plaintext)
                                 }),
-                                "{} written to {host}:{port} outside its reach",
-                                item.secret
+                                "{} written to {}:{} outside its reach",
+                                item.secret,
+                                to.host,
+                                to.port
                             );
                         }
                     }

@@ -63,7 +63,8 @@ A successful change returns:
 ```
 
 `reach_growth` lists, per client and secret, the destinations a secret's real value gains with
-the change (see the reach below). Callers may require confirmation when it is not empty.
+the change (see the reach below), including destinations a removed deny no longer covers.
+Callers may require confirmation when it is not empty.
 
 ## Checking before changing
 
