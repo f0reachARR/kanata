@@ -65,15 +65,10 @@ impl Placeholders {
                     slot: slot.key.clone(),
                     field: field.to_string(),
                 };
-                let mut attempts = 0;
-                let value = loop {
-                    let candidate = format.replacen("{id}", &random_id(), 1);
-                    match store.placeholder_get_or_create(&key, &candidate).await {
-                        Ok(v) => break v,
-                        Err(kanata_store::Error::Duplicate) if attempts < 5 => attempts += 1,
-                        Err(e) => return Err(e.into()),
-                    }
-                };
+                // 24 random alphanumerics: another placeholder with the same value is not
+                // expected, and the store refuses one (`Duplicate`) rather than sharing it.
+                let candidate = format.replacen("{id}", &random_id(), 1);
+                let value = store.placeholder_get_or_create(&key, &candidate).await?;
                 list.push(Placeholder {
                     slot: slot.key.clone(),
                     field: field.to_string(),
