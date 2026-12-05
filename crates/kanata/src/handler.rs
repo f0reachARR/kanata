@@ -404,6 +404,7 @@ async fn forward(
         }
         Err(response) => return response,
     };
+    let inj = carried_locations(&p, &record, &written);
     if let Some(broker) = p.broker.clone() {
         record.broker = Some(broker.id.clone());
         match broker::run(&ctx.app, &broker, &p, &mut written).await {
@@ -414,8 +415,41 @@ async fn forward(
             Err(failure) => return rewrite_failed(ctx, record, failure, started),
         }
     }
-    written.assertion = assertion(ctx, &p, &record, &written);
+    written.assertion = assertion(ctx, &p, &record, &written, inj);
     send(ctx, p, written, record, started).await
+}
+
+/// The plan items carried through a route (`via_routes`) whose values were written.
+fn carried_items<'p>(p: &'p Planned, record: &RequestRecord) -> Vec<&'p eval::PlanItem> {
+    p.plan
+        .items
+        .iter()
+        .zip(&record.injected)
+        .filter(|(item, injected)| item.carried && injected.skipped.is_none())
+        .map(|(item, _)| item)
+        .collect()
+}
+
+/// Where the values carried through a route are in the written request (for the assertion's
+/// `inj`), read before a broker step may reorder the headers.
+fn carried_locations(p: &Planned, record: &RequestRecord, w: &Written) -> Vec<String> {
+    let mut inj: Vec<String> = carried_items(p, record)
+        .iter()
+        .map(|item| match &item.target {
+            eval::Target::Header { index } => format!(
+                "header:{}",
+                w.headers.get(*index).map_or("", |(n, _)| n.as_str())
+            ),
+            eval::Target::SetHeader { name } => format!("header:{name}"),
+            eval::Target::Query { param } => format!("query:{param}"),
+            eval::Target::BodyForm { param } | eval::Target::BodyJson { param } => {
+                format!("body:{param}")
+            }
+        })
+        .collect();
+    inj.sort();
+    inj.dedup();
+    inj
 }
 
 /// `scheme://host[:port]` of where the client sent a request.
@@ -432,33 +466,16 @@ fn origin(host: &str, port: u16, tls: bool) -> String {
 /// the origin's credentials carried through the route (by secret name; broker values also by
 /// client and keys) and where they are, and the URL sent without its query, which may hold an
 /// injected value. Values written for the target itself are between kanata and the target.
-fn assertion(ctx: &ConnCtx, p: &Planned, record: &RequestRecord, w: &Written) -> Option<String> {
+fn assertion(
+    ctx: &ConnCtx,
+    p: &Planned,
+    record: &RequestRecord,
+    w: &Written,
+    inj: Vec<String>,
+) -> Option<String> {
     let (rule, route) = p.route.as_ref().filter(|(_, r)| r.assertion)?;
     let config = &p.snapshot.config;
-    let carried: Vec<&eval::PlanItem> = p
-        .plan
-        .items
-        .iter()
-        .zip(&record.injected)
-        .filter(|(item, injected)| item.carried && injected.skipped.is_none())
-        .map(|(item, _)| item)
-        .collect();
-    let mut inj: Vec<String> = carried
-        .iter()
-        .map(|item| match &item.target {
-            eval::Target::Header { index } => format!(
-                "header:{}",
-                w.headers.get(*index).map_or("", |(n, _)| n.as_str())
-            ),
-            eval::Target::SetHeader { name } => format!("header:{name}"),
-            eval::Target::Query { param } => format!("query:{param}"),
-            eval::Target::BodyForm { param } | eval::Target::BodyJson { param } => {
-                format!("body:{param}")
-            }
-        })
-        .collect();
-    inj.sort();
-    inj.dedup();
+    let carried = carried_items(p, record);
     let parts: Vec<crate::assertion::ScopePart<'_>> = carried
         .iter()
         .map(|item| {

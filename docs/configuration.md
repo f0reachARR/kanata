@@ -304,8 +304,8 @@ Allows without a route do not compete with a routed allow: the route applies. Ma
 with different routes are refused (`route-conflict`), and so is a path with an encoded `/` whose
 two readings are sent to different places (`bad-path`), also in monitor mode.
 
-A route may neither match requests owned by a rewrite rule nor send requests to a rewrite rule's
-host (`route-rewrite-overlap`). Validation warns with `derived-rule-routed` when a routed allow
+A route may neither match requests owned by a rewrite rule nor send requests to paths a rewrite
+rule owns on its target (`route-rewrite-overlap`). Validation warns with `derived-rule-routed` when a routed allow
 covers an inject rule's derived rule: those requests go to the target, where the inject rule does
 not apply, and with `route-conflict` when allows with different routes may match the same
 requests.
@@ -459,15 +459,18 @@ may_change = ["headers"]      # also "query", "body"
 | `ports`, `paths` | Where the request is sent (a route's target for a routed request); ports default to 443, TLS only |
 | `may_change` | What the broker may change: `headers` (default), `query`, `body`. Method, scheme, host, port and path never change |
 
-The broker gets the request (method, URL, headers without hop-by-hop, framing, `x-proxy-client`
-and `x-kanata-assertion`, body) and the client's value of each slot (a slot without a value is
-left out), and returns the request to send or a response for the client (recorded as
-`answered`). A request that changes more than `may_change` allows, or an encoded body, fails with
+The broker gets the request as it will be sent (method, URL, headers without hop-by-hop,
+framing, `x-proxy-client` and `x-kanata-assertion`, body), so **every value inject rules wrote
+into it and every credential the client sent reach the broker too**, and the client's value of
+each slot (a slot without a value is left out; fetches are audited like injections). It returns
+the request to send, which goes with its length, or a response for the client (recorded as
+`answered`; a source's response for a slot answers the same way). A request that changes more than `may_change` allows, or an encoded body, fails with
 `rewrite-failed` (502); a body over `limits.body_scan` or still streaming is refused with
 `rewrite-required`. A request goes to one broker at most: broker rules may not overlap each
 other or rewrite rules (`broker-overlap`). A broker whose slots are not each assigned one secret
 without `when` is disabled (`broker-assignment`). Monitor mode calls no broker. Request records
-name the rule in `broker`, and the reach lists the slots' secrets with `via: broker`. Broker
+name the rule in `broker`, and the reach lists with `via: broker` the slots' secrets and the
+secrets of inject rules whose requests may reach the broker (directly or through a route). Broker
 rules do not make their slots issue placeholders; the existing `sign` and `exchange` rewrite
 kinds are unchanged.
 

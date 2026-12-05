@@ -175,8 +175,8 @@ API, the caller should check:
 
 1. Real values leave the proxy only in injected requests to upstreams (including route targets of
    inject rules with `via_routes`), to brokers in the steps of a rewrite, and to the broker of a
-   broker rule declaring their slot: never in the admin API, logs, metrics, responses to
-   clients, assertions, or on disk.
+   broker rule (the values of its slots, and whatever was injected into the requests it gets):
+   never in the admin API, logs, metrics, responses to clients, assertions, or on disk.
 2. Clients reach neither the admin API, nor the secret sources, nor the proxy host's metadata
    endpoint.
 3. When the configuration cannot be used, the client is unknown, or fetching a value fails, the

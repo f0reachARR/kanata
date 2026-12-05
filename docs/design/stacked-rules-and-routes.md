@@ -1,11 +1,24 @@
 # Design: stacked rules, routes to a cache, and assertions
 
-Status: proposal. Steps 1 to 7 of the plan (routes, stacked rules, secret reach, `via_routes`,
-assertions, broker rules, modifications) are implemented, as [configuration.md](../configuration.md) and [api.md](../api.md)
-describe; the rest is not. Existing
-configurations and the broker protocol need not stay compatible: rules, rewrite kinds and broker
-messages may be replaced. The user documentation ([configuration.md](../configuration.md),
-[deployment.md](../deployment.md)) describes the current behavior.
+Status: implemented (all seven steps of the plan), with the differences listed below. The user
+documentation ([configuration.md](../configuration.md), [api.md](../api.md),
+[deployment.md](../deployment.md), [assertion.md](../assertion.md)) describes the behavior.
+Existing configurations and the broker protocol were not kept compatible.
+
+Differences from this design in the implementation:
+
+- Steps ran in the order 1, 2, 3, 4, 5, 7, 6.
+- Routes: a routed allow wins over allows without a route (only different routes conflict);
+  unclear routes are refused also in monitor mode; a route may target a rewrite rule's host
+  outside the paths it owns.
+- Assertions: `htu` has no query; `scope` covers only origin credentials carried by
+  `via_routes`, and `inj` names where they are; broker-sourced secrets scope per client and keys;
+  `assertion = true` needs an `https://` target.
+- Header changes may not touch `content-encoding` either.
+- Broker rules have a `source` (the grpc broker); method, scheme, host, port and path are fixed
+  (the open question was not answered); `sign` and `exchange` are unchanged; there is no scan for
+  given values. The broker sees the whole request, including injected values, which the reach
+  lists.
 
 ## Goal
 

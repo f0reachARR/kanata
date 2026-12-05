@@ -55,7 +55,10 @@ pub(super) async fn run(
             });
         }
     };
-    let values = slot_values(app, broker, p).await?;
+    let values = match slot_values(app, broker, p).await? {
+        Slots::Values(v) => v,
+        Slots::Answer(answer) => return Ok(Brokered::Answer(answer)),
+    };
     let authority = upstream_host(&p.host, p.port, true);
     let headers: Vec<(String, Vec<u8>)> = w
         .headers
@@ -142,20 +145,31 @@ pub(super) async fn run(
     kept.extend(new_headers);
     w.headers = kept;
     w.path_and_query = rest.to_string();
-    if rewritten.body != body {
-        w.body = Some(rewritten.body);
-    }
+    // The body is whole: sent with its length, as the broker saw it.
+    w.body = Some(rewritten.body);
+    // From here on, a request that cannot be sent is the broker's failure.
+    w.signing = true;
     Ok(Brokered::Send)
 }
 
+/// The values of a broker rule's slots, or a source's answer for the client.
+enum Slots {
+    Values(BTreeMap<String, Arc<Value>>),
+    Answer(Arc<HttpAnswer>),
+}
+
 /// The client's values of the broker's slots. A slot without a value is left out.
+/// Fetched, audited and measured like injected values; a source's answer for the client wins.
 async fn slot_values(
     app: &crate::state::App,
     broker: &CompiledBroker,
     p: &Planned,
-) -> Result<BTreeMap<String, Arc<Value>>, Failure> {
+) -> Result<Slots, Failure> {
+    use crate::log::Audit;
+    use crate::metrics::SecretFetch;
     let config = &p.snapshot.config;
     let mut values = BTreeMap::new();
+    let started = std::time::Instant::now();
     for (slot, key, secret_name) in &broker.slots {
         let secret = &config.secrets[secret_name];
         let request = ResolveRequest {
@@ -173,12 +187,27 @@ async fn slot_values(
                 &p.placeholders,
             ),
         };
-        match app.secrets.get(&secret.source, &request).await {
+        let result = app.secrets.get(&secret.source, &request).await;
+        let (fetch, from_cache, error) = match &result {
+            Ok(f) if f.from_cache => (SecretFetch::Cached, true, None),
+            Ok(_) => (SecretFetch::Fetched, false, None),
+            Err(e) => (SecretFetch::Failed, false, Some(e.to_string())),
+        };
+        app.metrics.secret(&secret.source, fetch, started.elapsed());
+        app.logger.audit(Audit::Secret {
+            client: p.client.clone(),
+            secret: secret_name.clone(),
+            source: secret.source.clone(),
+            from_cache,
+            error,
+        });
+        match result {
             Ok(fetched) => match fetched.outcome {
                 Outcome::Value(v) => {
                     values.insert(slot.clone(), v);
                 }
-                Outcome::NoValue(_) | Outcome::Respond(_) => {}
+                Outcome::NoValue(_) => {}
+                Outcome::Respond(answer) => return Ok(Slots::Answer(answer)),
             },
             Err(FetchError::RateLimited) => {
                 return Err(Failure {
@@ -196,7 +225,7 @@ async fn slot_values(
             }
         }
     }
-    Ok(values)
+    Ok(Slots::Values(values))
 }
 
 fn split(path_and_query: &str) -> (&str, &str) {

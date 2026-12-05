@@ -218,6 +218,46 @@ impl Effective {
                     },
                 );
             }
+            // The broker gets the request as it will be sent: whatever inject rules wrote into
+            // it reaches the broker too, directly or carried through a route to its hosts.
+            for inject in &self.injects {
+                let direct = crate::host::lists_overlap(&inject.hosts, &broker.hosts)
+                    && inject.ports.iter().any(|p| broker.ports.contains(p))
+                    && path::pattern_sets_may_intersect(
+                        &inject.path_patterns,
+                        &broker.path_patterns,
+                    );
+                let carried = inject.via_routes
+                    && self.rules.iter().any(|rule| {
+                        rule.route.as_ref().is_some_and(|route| {
+                            route.tls
+                                && crate::host::host_matches(&route.host, &broker.hosts)
+                                && broker.ports.contains(&route.port)
+                                && crate::host::lists_overlap(&rule.hosts, &inject.hosts)
+                                && rule.ports.iter().any(|p| inject.ports.contains(p))
+                        })
+                    });
+                if !direct && !carried {
+                    continue;
+                }
+                for entry in &inject.assignment {
+                    add(
+                        entry,
+                        Destination {
+                            via: Via::Broker,
+                            rule: format!("{} -> {}", inject.id, broker.id),
+                            slot: inject.slot.clone(),
+                            hosts: broker.hosts.clone(),
+                            ports: broker.ports.clone(),
+                            methods: vec![],
+                            paths: broker.paths.clone(),
+                            plaintext: false,
+                            when: BTreeMap::new(),
+                            denied: false,
+                        },
+                    );
+                }
+            }
         }
         let routes = self
             .rules
@@ -340,6 +380,13 @@ paths = ["/oauth/token"]
 name = "via-cache"
 hosts = ["registry.example"]
 route = { to = "https://cache.internal/registry" }
+[rulesets.sigs.slots.key]
+placeholder = "sig-{id}"
+[[rulesets.sigs.broker]]
+name = "sig"
+source = "b"
+slots = ["key"]
+hosts = ["api.github.com"]
 [rulesets.cache.slots.reg]
 placeholder = "reg-{id}"
 [[rulesets.cache.inject]]
@@ -348,12 +395,13 @@ hosts = ["registry.example"]
 header = "authorization"
 via_routes = true
 [profiles.p]
-rulesets = ["kintone", "github", "claude", "cache"]
+rulesets = ["kintone", "github", "claude", "cache", "sigs"]
 [profiles.p.secrets]
 "kintone.token" = [{ when = { app = "12" }, secret = "k12" }, { secret = "kdef" }]
 "github.token" = "gh"
 "claude.session" = "s"
 "cache.reg" = "reg"
+"sigs.key" = "kdef"
 [[clients]]
 name = "c"
 source = "10.0.0.0/24"
@@ -376,7 +424,10 @@ profile = "p"
         let names: Vec<&str> = reach.secrets.iter().map(|s| s.secret.as_str()).collect();
         assert_eq!(names, ["gh", "k12", "kdef", "reg", "s"]);
         let gh = &reach.secrets[0].destinations;
-        assert_eq!(gh.len(), 2);
+        assert_eq!(gh.len(), 3);
+        // The broker on api.github.com gets the request with the token injected.
+        assert_eq!(gh[2].via, Via::Broker);
+        assert_eq!(gh[2].rule, "github/inject/0 -> sigs/broker/sig");
         assert_eq!(gh[0].hosts, ["api.github.com"]);
         assert!(!gh[0].denied);
         // Over plain HTTP too, but every request is denied.
@@ -399,8 +450,8 @@ profile = "p"
         let old = testutil::snapshot(CONFIG, &settings());
         let new = testutil::snapshot(
             &CONFIG.replace(
-                "hosts = [\"api.github.com\"]",
-                "hosts = [\"api.github.com\", \"github.com\"]",
+                "hosts = [\"api.github.com\"]\nheader",
+                "hosts = [\"api.github.com\", \"github.com\"]\nheader",
             ),
             &settings(),
         );
@@ -497,8 +548,21 @@ profile = "p"
                         if verdict.route.is_some() && !plan.items.is_empty() {
                             routed += 1;
                         }
+                        let broker = e.broker_for(&verdict, &head);
                         for item in &plan.items {
                             planned += 1;
+                            // A broker gets the request as sent: the value reaches it too.
+                            if let Some(b) = broker {
+                                assert!(
+                                    reach.secrets.iter().any(|s| s.secret == item.secret
+                                        && s.destinations.iter().any(
+                                            |d| d.via == Via::Broker && d.rule.ends_with(&b.id)
+                                        )),
+                                    "{} reaches broker {} outside its reach",
+                                    item.secret,
+                                    b.id
+                                );
+                            }
                             let secret = reach
                                 .secrets
                                 .iter()

@@ -434,6 +434,17 @@ placeholder = "hk-{id}"
 hosts = ["localhost"]
 paths = ["/brokered/**"]
 allow_private = true
+[[rulesets.hmac.allow]]
+name = "via"
+hosts = ["routed.test"]
+route = { to = "https://localhost/brokered/routed", allow_private = true, assertion = true }
+[rulesets.hmac.slots.carry]
+placeholder = "carry-{id}"
+[[rulesets.hmac.inject]]
+slot = "carry"
+hosts = ["routed.test"]
+header = "x-carry"
+via_routes = true
 [[rulesets.hmac.broker]]
 name = "hmac"
 source = "broker"
@@ -445,6 +456,7 @@ paths = ["/brokered/**"]
 rulesets = ["api", "old", "oauth", "hmac"]
 [profiles.p.secrets]
 "hmac.key" = "signing"
+"hmac.carry" = "token"
 "api.token" = "token"
 "old.token" = "expired"
 "oauth.session" = "session"
@@ -951,4 +963,54 @@ async fn broker_rules_get_values_and_change_what_they_may() {
     let log = std::fs::read_to_string(env.dir.path().join("requests.jsonl")).unwrap();
     assert!(log.contains("\"broker\":\"hmac/broker/hmac\""));
     assert!(!log.contains(TOKEN));
+}
+
+/// A routed request with an assertion, a value carried through the route and a broker rule on
+/// the target: the broker sees the carried value, and the assertion still names where it is.
+#[tokio::test]
+async fn brokers_and_assertions_meet_on_route_targets() {
+    let env = start().await;
+    let carry = env.placeholder("hmac.carry").await;
+    let reply = common::send(
+        env.running.https[0],
+        Some(&env.ca()),
+        "routed.test",
+        "GET",
+        "/pkg",
+        &[("x-carry", &carry), ("a-first", "1")],
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    assert_eq!(reply.body["headers"]["x-carry"], TOKEN);
+    assert!(
+        reply.body["headers"]["x-signature"]
+            .as_str()
+            .unwrap()
+            .starts_with("sig(")
+    );
+    let keys = kanata::assertion::Assertions::load(
+        &Default::default(),
+        &env.dir.path().join("state"),
+        "proxy.internal",
+    )
+    .unwrap();
+    let claims = kanata::assertion::verify(
+        keys.jwks(),
+        reply.body["headers"]["x-kanata-assertion"]
+            .as_str()
+            .unwrap(),
+        &kanata::assertion::Expect {
+            aud: "hmac/allow/via",
+            htm: "GET",
+            htu: "https://localhost/brokered/routed/pkg",
+            now: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64,
+        },
+    )
+    .unwrap();
+    assert_eq!(claims.inj, ["header:x-carry"]);
+    assert!(claims.scope.is_some());
 }

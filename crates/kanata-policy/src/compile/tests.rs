@@ -839,6 +839,12 @@ fn refuses_routes_to_rewrite_hosts() {
         ),
         "route-rewrite-overlap",
     );
+    // Other paths of the host are not owned.
+    let (snap, report) = compile_toml(&REWRITE.replace(
+        "[[rulesets.claude.inject]]",
+        "[[rulesets.claude.allow]]\nname = \"to-idp\"\nhosts = [\"x.example\"]\nroute = { to = \"https://idp.example/static\" }\n[[rulesets.claude.inject]]",
+    ));
+    assert!(snap.is_some(), "{:?}", report.errors);
 }
 
 #[test]

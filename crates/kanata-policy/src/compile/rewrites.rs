@@ -141,7 +141,10 @@ fn check_routes(
         let Some(route) = &rule.route else { continue };
         let from_owned = lists_overlap(&rule.hosts, &rw.hosts)
             && path::pattern_sets_may_intersect(&rule.path_patterns, &rw.path_patterns);
-        let to_owned = crate::host::host_matches(&route.host, &rw.hosts);
+        // Routed paths are the prefix and anything below it.
+        let routed = vec![path::pattern(&format!("{}/**", route.prefix))];
+        let to_owned = crate::host::host_matches(&route.host, &rw.hosts)
+            && path::pattern_sets_may_intersect(&routed, &rw.path_patterns);
         if from_owned || to_owned {
             report.error(scope(
                 Issue::new(
