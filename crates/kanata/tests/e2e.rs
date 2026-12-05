@@ -76,8 +76,25 @@ hosts = ["localhost"]
 header = "x-broken"
 allow_private = true
 
+[rulesets.routes]
+[[rulesets.routes.rules]]
+name = "via-cache"
+hosts = ["registry.test"]
+action = "allow"
+route = { to = "https://localhost/cache", allow_private = true }
+[[rulesets.routes.rules]]
+name = "plain"
+hosts = ["plain.test"]
+action = "allow"
+route = { to = "http://127.0.0.1/mirror", allow_private = true }
+[[rulesets.routes.rules]]
+name = "public-only"
+hosts = ["public.test"]
+action = "allow"
+route = { to = "https://localhost/cache" }
+
 [profiles.p]
-rulesets = ["guard", "api", "broken"]
+rulesets = ["guard", "api", "broken", "routes"]
 hint = "ask for {host}"
 [profiles.p.secrets]
 "api.key" = "key"
@@ -203,6 +220,67 @@ async fn proxies_and_injects() {
     let audit = std::fs::read_to_string(env.dir.path().join("audit.jsonl")).unwrap();
     assert!(audit.contains("\"secret\":\"key\""));
     assert!(!audit.contains(REAL));
+}
+
+#[tokio::test]
+async fn sends_routed_requests_to_their_target() {
+    let env = start().await;
+    let ca = env.ca();
+
+    // Sent to the target with the prefix, verified by the target's name.
+    let reply = send(
+        env.https(),
+        Some(&ca),
+        "registry.test",
+        "GET",
+        "/pkg?x=1",
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    let uri = reply.body["uri"].as_str().unwrap();
+    assert!(uri.ends_with("localhost/cache/pkg?x=1"), "{uri}");
+
+    // Injection is decided for the target: an inject rule naming it applies.
+    let ph = env.placeholder("api.key").await;
+    let reply = send(
+        env.https(),
+        Some(&ca),
+        "registry.test",
+        "GET",
+        "/pkg",
+        &[("x-api-key", &ph)],
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    assert_eq!(reply.body["headers"]["x-api-key"], REAL);
+
+    // A plain HTTP target gets its own name in Host.
+    let reply = send(env.http(), None, "plain.test", "GET", "/echo", &[], "").await;
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    assert_eq!(reply.body["uri"], "/mirror/echo");
+    assert_eq!(reply.body["headers"]["host"], "127.0.0.1");
+
+    // The address checked is the target's, as its route allows.
+    let reply = send(
+        env.https(),
+        Some(&ca),
+        "public.test",
+        "GET",
+        "/pkg",
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, 403, "{:?}", reply.body);
+    assert_eq!(reply.headers["x-kanata-reason"], "private-address");
+
+    let log = std::fs::read_to_string(env.dir.path().join("requests.jsonl")).unwrap();
+    assert!(log.contains("\"routed_to\":\"localhost:443\""), "{log}");
+    assert!(log.contains("\"routed_to\":\"127.0.0.1:80\""), "{log}");
+    assert!(!log.contains(REAL));
 }
 
 #[tokio::test]

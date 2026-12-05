@@ -40,8 +40,11 @@ struct Planned {
     snapshot: Arc<Snapshot>,
     effective: Arc<Effective>,
     client: String,
-    /// Normalized.
+    /// Where the request is sent (a route's target for a routed request). The host is
+    /// normalized; the path and query are those sent.
     host: String,
+    port: u16,
+    tls: bool,
     method: String,
     path_and_query: String,
     headers: Vec<(String, Vec<u8>)>,
@@ -158,8 +161,10 @@ pub async fn handle(ctx: Arc<ConnCtx>, req: Request<Incoming>) -> Response<Body>
     }
 
     // Only WebSocket may take a connection over. Other upgrades (h2c, ...) would carry the
-    // following requests past the rules, so their headers are not forwarded.
-    let upgrade = req.method() == http::Method::GET && is_websocket(req.headers());
+    // following requests past the rules, so their headers are not forwarded. Routed requests
+    // are not upgraded either (not supported yet).
+    let upgrade =
+        req.method() == http::Method::GET && is_websocket(req.headers()) && verdict.route.is_none();
     let downstream_upgrade = upgrade.then(|| hyper::upgrade::on(&mut req));
     let (parts, incoming) = req.into_parts();
     let body = match read_body(&app, &effective, incoming).await {
@@ -208,11 +213,19 @@ pub async fn handle(ctx: Arc<ConnCtx>, req: Request<Incoming>) -> Response<Body>
         Err(blocked) => return refuse(&ctx, record, blocked, effective.hint.as_deref(), started),
     };
     let allow_private = verdict.allow_private();
+    let to = verdict.destination(&head);
+    if verdict.route.is_some() {
+        record.routed_to = Some(format!("{}:{}", to.host, to.port));
+    }
+    let (host, port, tls, path_and_query) =
+        (to.host, to.port, to.tls, to.path_and_query.into_owned());
     let planned = Planned {
         snapshot,
         effective,
         client,
         host,
+        port,
+        tls,
         method,
         path_and_query,
         headers,

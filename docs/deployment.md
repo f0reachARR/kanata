@@ -182,10 +182,11 @@ API, the caller should check:
    request owned by a rewrite rule, which is refused, and except when a broker answers with a
    response instead of a value.
 4. A client's placeholders and assignments are never used for another client's requests.
-5. The upstream is chosen by name (SNI, Host, or the fake-ip name), never by the address the
-   client dialed.
+5. The upstream is chosen by name (SNI, Host, or the fake-ip name) or by a route in the
+   configuration, never by the address the client dialed.
 6. Injection happens only over decrypted TLS unless a rule says `plaintext = true`.
-7. Upstream connections are not shared between clients.
+7. Upstream connections, including those to route targets, are not shared between clients.
+   What a route target (a cache) shares between requests is outside kanata.
 8. A request owned by a rewrite rule reaches the upstream only as the broker rewrote it, and the
    response of an exchange reaches the client only as the broker rewrote it.
 

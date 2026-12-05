@@ -274,9 +274,20 @@ fn evaluation(
     if let Some(rule) = verdict.rule {
         out["rule"] = serde_json::to_value(rule).unwrap_or_default();
     }
+    // A routed request is sent to the route's target, and injection is decided for it.
+    let to = verdict.destination(&head);
+    if let Some(route) = verdict.route {
+        out["route"] = json!({
+            "to": route.to,
+            "host": to.host,
+            "port": to.port,
+            "tls": to.tls,
+            "path": to.path_and_query.split('?').next().unwrap_or("/"),
+        });
+    }
     // Inject rules whose conditions fit, whether or not a placeholder is present.
     let candidates =
-        effective.inject_candidates(&req.host, req.port, req.tls, &req.method, &req.path);
+        effective.inject_candidates(&to.host, to.port, to.tls, &req.method, &to.path_and_query);
     out["candidates"] = json!(candidates);
     let view = match req.body.as_deref().map(str::as_bytes) {
         Some([]) => BodyView::Empty,

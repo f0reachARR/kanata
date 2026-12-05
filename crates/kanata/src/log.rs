@@ -209,6 +209,9 @@ pub struct RequestRecord {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upgrade: Option<String>,
+    /// The route's target (`host:port`) when the request was sent there instead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routed_to: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]

@@ -77,8 +77,9 @@ and the affected clients and profiles as data.
 
 `source` may be given instead of `client`, `headers` may be an object of names and values, and
 `config` evaluates against a configuration that is not applied. A request log line is accepted as
-is. The answer has the decision, the reason, the rule that decided (with its origin), the inject
-rules whose conditions fit (`candidates`) and the planned injections with the chosen secrets.
+is. The answer has the decision, the reason, the rule that decided (with its origin), the route's
+target for a routed request (`route`), the inject rules whose conditions fit (`candidates`, for
+the target of a routed request) and the planned injections with the chosen secrets.
 
 `GET /v1/clients/{name}/effective` returns the rules in effect for a client, in evaluation order,
 with their origin (`ruleset`, `index`, `derived_from`) and `shadowed` for rules that never match.

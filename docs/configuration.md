@@ -200,9 +200,40 @@ header = "authorization"
 | `action` | `allow`, `deny`, `passthrough` (relay TLS without decrypting), `tunnel` (relay any TCP by name; needs `fake-ip`) |
 | `allow_private` | Allow private addresses (and ranges in `private.allow`) |
 | `on_unscannable` | `allow` (default) or `block`: bodies that cannot be inspected (compressed or too large) from clients holding placeholders |
+| `route` | Allow rules only: send the requests to another URL (below) |
 
 Rules are evaluated in order; the first match decides; nothing matching is blocked.
 `passthrough` and `tunnel` rules cannot have methods or paths and must not overlap other rules.
+
+#### Routes
+
+An allow rule with a `route` sends the requests it matches to another URL, for example a cache
+in front of an origin:
+
+```toml
+[[rulesets.registry.rules]]
+name = "via-cache"                 # required with a route
+hosts = ["registry.example.com"]
+methods = ["GET", "HEAD"]
+action = "allow"
+route = { to = "https://cache.internal/registry", allow_private = true }
+```
+
+| Key | Meaning |
+| --- | --- |
+| `to` | `https://host[:port][/prefix]` or `http://...`: a name or an IPv4 address, and a prefix of letters, digits, `-`, `_`, `.` and `~` segments. The request's path and query are appended to the prefix |
+| `allow_private` | The target may be a private address (and ranges in `private.allow`). The rule's own `allow_private` is refused: the address checked is the target's |
+
+The rule is matched against the request as the client sent it. A routed request goes to the
+target with the target's name in `host` and, over `https://`, a certificate verified for that
+name. Injection and placeholders are decided for the target: an inject rule applies when its
+hosts, ports and paths fit the target and the path sent (prefix included), and a placeholder whose
+inject rules do not name the target is blocked (`placeholder-to-unbound-host`). WebSocket upgrades
+are not forwarded through a route. A path with an encoded `/` whose two readings are decided by
+different routes (or by a route and a rule without one) is refused with `bad-path`. Request
+records name the target in `routed_to`.
+
+A route may not match requests owned by a rewrite rule (`route-rewrite-overlap`).
 
 #### Inject rules (`inject`)
 

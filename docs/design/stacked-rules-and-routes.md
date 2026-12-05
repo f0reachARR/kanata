@@ -1,10 +1,10 @@
 # Design: stacked rules, routes to a cache, and assertions
 
-Status: proposal. Nothing here is implemented. Existing configurations and the broker protocol
-need not stay compatible: rules, rewrite kinds and broker messages may be replaced. The user
-documentation
-([configuration.md](../configuration.md), [deployment.md](../deployment.md)) describes the current
-behavior.
+Status: proposal. Step 1 of the plan (routes without assertions) is implemented, as
+[configuration.md](../configuration.md#routes) describes; the rest is not. Existing
+configurations and the broker protocol need not stay compatible: rules, rewrite kinds and broker
+messages may be replaced. The user documentation ([configuration.md](../configuration.md),
+[deployment.md](../deployment.md)) describes the current behavior.
 
 ## Goal
 
