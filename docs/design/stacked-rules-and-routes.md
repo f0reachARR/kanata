@@ -86,9 +86,10 @@ Semantics:
 - `via_routes` requires an `https://` target, unless the inject rule has `plaintext = true`.
 - With `%2F` in the path, every reading must be decided by the same route (or by no route);
   otherwise the request is refused (`bad-path`).
-- Validation errors: a route on a `deny`, `passthrough` or `tunnel` rule; a route on hosts owned
-  by a rewrite rule.
-- Not in the first version: upgrades (WebSocket) through a route are refused.
+- Validation errors: a route on a `deny`, `passthrough` or `tunnel` rule; a route on requests
+  owned by a rewrite rule, or to a rewrite rule's host.
+- Not in the first version: upgrades (WebSocket) through a route; the target gets a plain
+  request.
 - Request records carry the route's target (`routed_to`) next to the rule id (also in
   `GET /v1/logs`).
 

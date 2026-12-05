@@ -476,6 +476,14 @@ impl Effective {
             return Err(Blocked::by(BlockReason::BadPath, &rule.id));
         }
         let route = route.flatten().and_then(|r| r.route.as_ref());
+        // The path is appended to the route's prefix: one that does not start with `/` (`*`, or
+        // an HTTP/2 `:path` without it) would reach a sibling of the prefix.
+        if route.is_some()
+            && !head.path_and_query.starts_with('/')
+            && let Ok(rule) = decided
+        {
+            return Err(Blocked::by(BlockReason::BadPath, &rule.id));
+        }
         // The address reached is the target's.
         if let Some(route) = route {
             allow_private = route.allow_private;

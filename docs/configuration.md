@@ -228,12 +228,17 @@ The rule is matched against the request as the client sent it. A routed request 
 target with the target's name in `host` and, over `https://`, a certificate verified for that
 name. Injection and placeholders are decided for the target: an inject rule applies when its
 hosts, ports and paths fit the target and the path sent (prefix included), and a placeholder whose
-inject rules do not name the target is blocked (`placeholder-to-unbound-host`). WebSocket upgrades
-are not forwarded through a route. A path with an encoded `/` whose two readings are decided by
+inject rules do not name the target is blocked (`placeholder-to-unbound-host`). An inject rule
+naming the target also allows clients to reach the target directly, unless it has `allow = false`.
+A path that does not start with `/` is refused (`bad-path`). WebSocket upgrades are not forwarded
+through a route: the target gets a plain request. A path with an encoded `/` whose two readings are decided by
 different routes (or by a route and a rule without one) is refused with `bad-path`. Request
 records name the target in `routed_to`.
 
-A route may not match requests owned by a rewrite rule (`route-rewrite-overlap`).
+A route may neither match requests owned by a rewrite rule nor send requests to a rewrite rule's
+host (`route-rewrite-overlap`). Validation warns with `derived-rule-shadowed` when a routed rule
+hides an inject rule's derived rule: those requests go to the target, where the inject rule does
+not apply.
 
 #### Inject rules (`inject`)
 

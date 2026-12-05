@@ -112,24 +112,34 @@ fn check_connection_rules(
     }
 }
 
-/// A route would send owned requests elsewhere instead of to the broker.
+/// A route would send owned requests elsewhere instead of to the broker, or send requests to an
+/// owned host without it.
 fn check_routes(
     rw: &CompiledRewrite,
     effective: &Effective,
     report: &mut Report,
     scope: &dyn Fn(Issue) -> Issue,
 ) {
-    for rule in effective.rules.iter().filter(|r| r.route.is_some()) {
-        if lists_overlap(&rule.hosts, &rw.hosts)
-            && path::pattern_sets_may_intersect(&rule.path_patterns, &rw.path_patterns)
-        {
+    for rule in effective.rules.iter() {
+        let Some(route) = &rule.route else { continue };
+        let from_owned = lists_overlap(&rule.hosts, &rw.hosts)
+            && path::pattern_sets_may_intersect(&rule.path_patterns, &rw.path_patterns);
+        let to_owned = crate::host::host_matches(&route.host, &rw.hosts);
+        if from_owned || to_owned {
             report.error(scope(
                 Issue::new(
                     IssueCode::RouteRewriteOverlap,
-                    format!(
-                        "rule {} has a route and may match requests owned by rewrite rule {}",
-                        rule.id, rw.id
-                    ),
+                    if from_owned {
+                        format!(
+                            "rule {} has a route and may match requests owned by rewrite rule {}",
+                            rule.id, rw.id
+                        )
+                    } else {
+                        format!(
+                            "rule {} routes requests to {}, a host of rewrite rule {}",
+                            rule.id, route.host, rw.id
+                        )
+                    },
                 )
                 .rule(&rule.id)
                 .related(&rw.id),

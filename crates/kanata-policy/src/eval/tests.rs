@@ -1243,6 +1243,16 @@ fn readings_routed_differently_are_refused() {
 }
 
 #[test]
+fn routed_paths_must_start_with_a_slash() {
+    let e = testutil::effective(ROUTES, &settings(), "c");
+    let req = Req::https("registry.example", "-private/x");
+    assert_eq!(
+        e.check(&req.head()).map(|_| ()).map_err(|b| b.reason),
+        Err(BlockReason::BadPath)
+    );
+}
+
+#[test]
 fn trace_is_blocked_when_the_target_gets_injections() {
     let e = testutil::effective(ROUTES, &settings(), "c");
     let req = Req::https("files.example", "/a/b").method("TRACE");

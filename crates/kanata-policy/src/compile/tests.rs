@@ -817,3 +817,30 @@ fn refuses_routes_on_rewrite_hosts() {
     ));
     assert!(snap.is_some());
 }
+
+#[test]
+fn refuses_routes_to_rewrite_hosts() {
+    // The exchange endpoint would be reached without the broker.
+    fails_with(
+        &REWRITE.replace(
+            "[[rulesets.claude.inject]]",
+            "[[rulesets.claude.rules]]\nname = \"to-idp\"\nhosts = [\"x.example\"]\naction = \"allow\"\nroute = { to = \"https://idp.example/oauth\" }\n[[rulesets.claude.inject]]",
+        ),
+        "route-rewrite-overlap",
+    );
+}
+
+#[test]
+fn warns_when_a_route_hides_an_injection() {
+    let text = ROUTE.replace(
+        "[profiles.p]",
+        "[secret_sources.env]\ntype = \"env\"\n[secrets.k]\nsource = \"env\"\nref = \"KANATA_K\"\n[rulesets.r.slots.token]\nplaceholder = \"t-{id}\"\n[[rulesets.r.inject]]\nslot = \"token\"\nhosts = [\"registry.example\"]\nheader = \"authorization\"\n[profiles.p]",
+    )
+    .replace("rulesets = [\"r\"]", "rulesets = [\"r\"]\nsecrets = { \"r.token\" = \"k\" }");
+    let (_, report) = ok(&text);
+    assert!(
+        codes(&report.warnings).contains(&"derived-rule-shadowed"),
+        "{:?}",
+        report.warnings
+    );
+}

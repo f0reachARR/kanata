@@ -257,6 +257,20 @@ async fn sends_routed_requests_to_their_target() {
     assert_eq!(reply.status, 200, "{:?}", reply.body);
     assert_eq!(reply.body["headers"]["x-api-key"], REAL);
 
+    // An upgrade is not forwarded through a route: the target gets a plain request.
+    let reply = send(
+        env.https(),
+        Some(&ca),
+        "registry.test",
+        "GET",
+        "/ws",
+        &[("connection", "upgrade"), ("upgrade", "websocket")],
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    assert!(reply.body["headers"].get("upgrade").is_none());
+
     // A plain HTTP target gets its own name in Host.
     let reply = send(env.http(), None, "plain.test", "GET", "/echo", &[], "").await;
     assert_eq!(reply.status, 200, "{:?}", reply.body);

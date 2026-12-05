@@ -341,8 +341,9 @@ fn warn_shadowed(
         .expect("shadowed");
     let (code, msg) = if rule.is_derived() {
         // Injection does not depend on which rule allows the request: behind an earlier
-        // allow, the derived rule is only redundant.
-        if rules[by].action == Action::Allow {
+        // allow, the derived rule is only redundant. A routed allow sends the request elsewhere,
+        // where the inject rule does not apply.
+        if rules[by].action == Action::Allow && rules[by].route.is_none() {
             return;
         }
         (
@@ -352,7 +353,11 @@ fn warn_shadowed(
                  injection never happens",
                 rule.id,
                 rules[by].id,
-                rules[by].action.as_str()
+                if rules[by].route.is_some() {
+                    "allow with a route"
+                } else {
+                    rules[by].action.as_str()
+                }
             ),
         )
     } else {
