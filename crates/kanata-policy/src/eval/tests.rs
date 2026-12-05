@@ -1512,6 +1512,7 @@ fn changes_may_not_touch_protected_or_injected_headers() {
     for header in [
         "host",
         "content-length",
+        "content-encoding",
         "x-kanata-assertion",
         "x-proxy-client",
     ] {
