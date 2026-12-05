@@ -1,6 +1,8 @@
 # Design: stacked rules, routes to a cache, and assertions
 
-Status: proposal. Nothing here is implemented. The user documentation
+Status: proposal. Nothing here is implemented. Existing configurations and the broker protocol
+need not stay compatible: rules, rewrite kinds and broker messages may be replaced. The user
+documentation
 ([configuration.md](../configuration.md), [deployment.md](../deployment.md)) describes the current
 behavior.
 
@@ -110,7 +112,9 @@ x-kanata-assertion: <JWS, alg EdDSA (Ed25519), typ "kanata-assertion+jwt">
 
 - `scope` is `base64url(HMAC-SHA256(scope_key, len(route id) || route id || secret name))`.
   `scope_key` is generated in `state_dir` or read from a file in the settings; proxies that
-  share a cache share it, so that their scopes agree. It never depends on a
+  share a cache share it, so that their scopes agree. The scope does not change with the
+  configuration: revoking access reaches the cache through its own expiry (TTL and
+  revalidation), at no cost to its hit rate. It never depends on a
   real value (a hash of the value would let anyone holding it test guesses). Clients that share
   an assignment share a scope; they have the same access at the origin.
 - A request without injection carries no `scope`. Whatever credentials the client sent are the
@@ -219,8 +223,9 @@ Changes to [deployment.md](../deployment.md#invariants):
 3. `via_routes`, with TLS enforced.
 4. Assertions: signing, keys, JWKS through the admin API and CLI, removal of client-sent
    headers, the specification and test vectors. The cache server can start here.
-5. Declared brokers; `sign` and `exchange` folded in.
-6. Stacked rules, with invariant checks only.
+5. Declared brokers, replacing the `sign` and `exchange` rewrite kinds and the broker messages
+   as needed.
+6. Stacked rules, replacing `rules`, with invariant checks only.
 
 Each step updates the schema, `docs/configuration.md` and `docs/deployment.md` with the behavior.
 
@@ -280,9 +285,7 @@ Order:
   `respond`).
 - Brokers: whether the path stays fixed, or may change with the decision checked again on the
   request the broker returns.
-
-- Whether `scope` includes an assignment generation that changes on configuration changes:
-  revocation reaches the cache sooner, at the cost of hit rate.
-- Whether routes need a path mapping beyond appending to a prefix (stripping a prefix).
+- Whether routes need a path mapping beyond appending to a prefix (stripping a prefix). The
+  first version only appends.
 - Whether lints and semantic diffs are wanted at all, which decides whether the SMT analysis
   is built.
