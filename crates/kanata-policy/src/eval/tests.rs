@@ -1527,3 +1527,60 @@ fn changes_may_not_touch_protected_or_injected_headers() {
             .contains(&"invalid-field")
     );
 }
+
+#[test]
+fn brokers_get_tls_requests_outside_monitor_mode() {
+    let text = r#"
+api_version = "v1"
+[secret_sources.b]
+type = "grpc"
+endpoint = "unix:/run/broker.sock"
+[secrets.k]
+source = "b"
+ref = "signing"
+[rulesets.svc.slots.key]
+placeholder = "k-{id}"
+[[rulesets.svc.allow]]
+hosts = ["api.example"]
+[[rulesets.svc.broker]]
+name = "hmac"
+source = "b"
+slots = ["key"]
+hosts = ["api.example"]
+paths = ["/v1/**"]
+[profiles.p]
+rulesets = ["svc"]
+secrets = { "svc.key" = "k" }
+[profiles.watch]
+rulesets = ["svc"]
+secrets = { "svc.key" = "k" }
+mode = "monitor"
+[[clients]]
+name = "c"
+source = "10.0.0.1"
+profile = "p"
+[[clients]]
+name = "w"
+source = "10.0.0.2"
+profile = "watch"
+"#;
+    let e = testutil::effective(text, &settings(), "c");
+    let broker = |req: &Req| {
+        let head = req.head();
+        let verdict = e.check(&head).unwrap();
+        e.broker_for(&verdict, &head).map(|b| b.id.clone())
+    };
+    assert_eq!(
+        broker(&Req::https("api.example", "/v1/x")),
+        Some("svc/broker/hmac".into())
+    );
+    assert_eq!(broker(&Req::https("api.example", "/v2/x")), None);
+    let mut plain = Req::https("api.example", "/v1/x");
+    plain.tls = false;
+    plain.port = 80;
+    assert_eq!(broker(&plain), None);
+    let w = testutil::effective(text, &settings(), "w");
+    let req = Req::https("api.example", "/v1/x");
+    let head = req.head();
+    assert!(w.broker_for(&w.check(&head).unwrap(), &head).is_none());
+}

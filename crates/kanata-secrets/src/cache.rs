@@ -801,7 +801,8 @@ impl Inner {
                 limits.exchange_burst,
                 limits.exchange_concurrency,
             ),
-            Some(RewriteKind::Sign) => {
+            // Broker rules carry API traffic like sign rules.
+            Some(RewriteKind::Sign | RewriteKind::Transform) => {
                 (limits.sign_rate, limits.sign_burst, limits.sign_concurrency)
             }
         };

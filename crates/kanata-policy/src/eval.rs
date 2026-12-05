@@ -15,7 +15,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::Serialize;
 
-use crate::compile::{CompiledInject, CompiledRewrite, CompiledRule, Effective, KeySource};
+use crate::compile::{
+    CompiledBroker, CompiledInject, CompiledRewrite, CompiledRule, Effective, KeySource,
+};
 use crate::config::{
     Action, InjectFormat, InjectIn, InjectMode, OnUnscannable, ProfileMode, RewriteKind,
 };
@@ -735,7 +737,26 @@ impl Effective {
     /// placeholders (to check where they go), an inject rule reads or writes the body, or a
     /// rewrite rule hands it to the broker (an assigned rewrite rule makes its slot active).
     pub fn needs_body(&self) -> bool {
-        !self.slots.is_empty()
+        !self.slots.is_empty() || !self.brokers.is_empty()
+    }
+
+    /// The broker rule that gets a request after its values are written: the first whose hosts,
+    /// ports and paths fit where it is sent, over TLS, in every reading of the path. None for
+    /// requests owned by rewrite rules, answered by a rule, or in monitor mode (which injects
+    /// nothing, so no broker gets values either).
+    pub fn broker_for(&self, verdict: &Verdict<'_>, head: &Head<'_>) -> Option<&CompiledBroker> {
+        if verdict.rewrite.is_some()
+            || verdict.respond.is_some()
+            || verdict.monitored.is_some()
+            || self.mode == ProfileMode::Monitor
+        {
+            return None;
+        }
+        let to = verdict.destination(head);
+        let readings = path::readings(&to.path_and_query)?;
+        self.brokers
+            .iter()
+            .find(|b| b.matches_all(&to.host, to.port, to.tls, &readings))
     }
 
     /// The rewrite rule of a plan.

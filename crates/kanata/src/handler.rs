@@ -21,6 +21,7 @@ use crate::state::{App, now_unix};
 use crate::upstream::{Body, UpstreamError};
 use kanata_policy::eval::OpenConnection;
 
+mod broker;
 mod headers;
 mod owned;
 mod respond;
@@ -31,7 +32,7 @@ pub use respond::{broker_response, bytes_response};
 
 use headers::{forwarded_headers, is_websocket, scrub_reflected_headers, upstream_host};
 use owned::rewrite_owned;
-use respond::{error_response, refuse, responded, rewrite_failed, rewritten};
+use respond::{answered, error_response, refuse, responded, rewrite_failed, rewritten};
 use upstream::send;
 use values::write_values;
 
@@ -55,6 +56,8 @@ struct Planned {
     allow_private: bool,
     /// For a routed request: the routed rule and its route.
     route: Option<(String, kanata_policy::route::CompiledRoute)>,
+    /// The broker rule that gets the request after its values are written.
+    broker: Option<kanata_policy::compile::CompiledBroker>,
     /// Where the client sent the request: scheme, host and port.
     origin: String,
     /// A WebSocket upgrade, which may take the connection over.
@@ -237,6 +240,7 @@ pub async fn handle(ctx: Arc<ConnCtx>, req: Request<Incoming>) -> Response<Body>
         .route
         .and_then(|r| verdict.rule.map(|rule| (rule.id.clone(), r.clone())));
     let origin = origin(&host, ctx.port, ctx.tls);
+    let broker = effective.broker_for(&verdict, &head).cloned();
     let to = verdict.destination(&head);
     if verdict.route.is_some() {
         record.routed_to = Some(format!("{}:{}", to.host, to.port));
@@ -259,6 +263,7 @@ pub async fn handle(ctx: Arc<ConnCtx>, req: Request<Incoming>) -> Response<Body>
         plan,
         allow_private,
         route,
+        broker,
         origin,
         downstream_upgrade,
     };
@@ -399,6 +404,16 @@ async fn forward(
         }
         Err(response) => return response,
     };
+    if let Some(broker) = p.broker.clone() {
+        record.broker = Some(broker.id.clone());
+        match broker::run(&ctx.app, &broker, &p, &mut written).await {
+            Ok(broker::Brokered::Send) => {}
+            Ok(broker::Brokered::Answer(answer)) => {
+                return answered(ctx, record, &answer, head_only, started);
+            }
+            Err(failure) => return rewrite_failed(ctx, record, failure, started),
+        }
+    }
     written.assertion = assertion(ctx, &p, &record, &written);
     send(ctx, p, written, record, started).await
 }

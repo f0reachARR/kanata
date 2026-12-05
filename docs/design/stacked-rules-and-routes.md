@@ -1,7 +1,7 @@
 # Design: stacked rules, routes to a cache, and assertions
 
-Status: proposal. Steps 1 to 5 and 7 of the plan (routes, stacked rules, secret reach,
-`via_routes`, assertions, modifications) are implemented, as [configuration.md](../configuration.md) and [api.md](../api.md)
+Status: proposal. Steps 1 to 7 of the plan (routes, stacked rules, secret reach, `via_routes`,
+assertions, broker rules, modifications) are implemented, as [configuration.md](../configuration.md) and [api.md](../api.md)
 describe; the rest is not. Existing
 configurations and the broker protocol need not stay compatible: rules, rewrite kinds and broker
 messages may be replaced. The user documentation ([configuration.md](../configuration.md),
@@ -159,6 +159,12 @@ may_change = ["headers"]      # also "query", "body"
   reach is blocked. Encoded or derived values are not detected.
 - The existing `sign` and `exchange` rewrite kinds become special cases. `exchange` stays
   exclusive and keeps rewriting responses (invariant 8).
+
+Implemented as `[[rulesets.<name>.broker]]` with a `source` (the `grpc` broker), in the
+conservative form chosen while the open question was unanswered: method, scheme, host, port and
+path always fixed; added beside the `sign` and `exchange` rewrite kinds, which are unchanged; no
+scan for given values (with the destination fixed, values can only reach the rule's hosts). The
+protocol gained `KIND_TRANSFORM` and `RewriteRequest.values`.
 
 ## Secret reach
 

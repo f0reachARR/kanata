@@ -7,6 +7,8 @@ crate::labels! {
     /// The stable code of an [`Issue`].
     pub enum IssueCode {
         AssignmentShadowed = "assignment-shadowed",
+        BrokerAssignment = "broker-assignment",
+        BrokerOverlap = "broker-overlap",
         ConnectionRuleOverlap = "connection-rule-overlap",
         ConnectionRuleWithHttpConditions = "connection-rule-with-http-conditions",
         DerivedRuleDenied = "derived-rule-denied",

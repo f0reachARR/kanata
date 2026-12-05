@@ -190,6 +190,45 @@ impl Broker {
     }
 }
 
+impl Broker {
+    /// A broker rule: signs with the value it is given; misbehaves on request.
+    fn transform(call: pb::RewriteRequest) -> pb::RewriteResponse {
+        assert_eq!(call.rule, "hmac");
+        let Some(pb::rewrite_request::Message::Request(mut request)) = call.message else {
+            panic!("a broker rule gets a request");
+        };
+        let key = call
+            .values
+            .get("key")
+            .map(|v| String::from_utf8(v.fields["value"].clone()).unwrap())
+            .unwrap_or_default();
+        if request.url.contains("/answer") {
+            return answer(403, serde_json::json!({ "error": "not signed" }));
+        }
+        if request.url.contains("/tamper") {
+            request.url = request.url.replace("/tamper", "/elsewhere");
+        }
+        if request.url.contains("/query") {
+            request.url.push_str("?added=1");
+        }
+        // The value as the broker got it: kanata had injected the client's token already.
+        let auth = request
+            .headers
+            .iter()
+            .find(|h| h.name == "authorization")
+            .map(|h| String::from_utf8(h.value.clone()).unwrap())
+            .unwrap_or_default();
+        request.headers.push(pb::Header {
+            name: "x-signature".into(),
+            value: format!("sig({key}|{auth})").into_bytes(),
+        });
+        pb::RewriteResponse {
+            state: vec![],
+            message: Some(pb::rewrite_response::Message::Request(request)),
+        }
+    }
+}
+
 #[tonic::async_trait]
 impl pb::broker_server::Broker for Broker {
     async fn resolve(
@@ -258,6 +297,9 @@ impl pb::broker_server::Broker for Broker {
         request: tonic::Request<pb::RewriteRequest>,
     ) -> Result<tonic::Response<pb::RewriteResponse>, tonic::Status> {
         let call = request.into_inner();
+        if call.kind == pb::Kind::Transform as i32 {
+            return Ok(tonic::Response::new(Self::transform(call)));
+        }
         let target = call.target.unwrap_or_default();
         if target.r#ref != "session" {
             return Err(tonic::Status::unimplemented("no rewrite"));
@@ -382,9 +424,27 @@ hosts = ["localhost"]
 paths = ["/signed/**"]
 allow_private = true
 
+[secrets.signing]
+source = "broker"
+ref = "token"
+
+[rulesets.hmac.slots.key]
+placeholder = "hk-{id}"
+[[rulesets.hmac.allow]]
+hosts = ["localhost"]
+paths = ["/brokered/**"]
+allow_private = true
+[[rulesets.hmac.broker]]
+name = "hmac"
+source = "broker"
+slots = ["key"]
+hosts = ["localhost"]
+paths = ["/brokered/**"]
+
 [profiles.p]
-rulesets = ["api", "old", "oauth"]
+rulesets = ["api", "old", "oauth", "hmac"]
 [profiles.p.secrets]
+"hmac.key" = "signing"
 "api.token" = "token"
 "old.token" = "expired"
 "oauth.session" = "session"
@@ -859,4 +919,36 @@ async fn concurrent_refreshes_are_serialized() {
         sent[0], sent[1],
         "both refreshes sent the same refresh token"
     );
+}
+
+#[tokio::test]
+async fn broker_rules_get_values_and_change_what_they_may() {
+    let env = start().await;
+    let reply = env.https("POST", "/brokered/a?x=1", &[], "payload").await;
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    // The broker got the slot's real value.
+    assert_eq!(
+        reply.body["headers"]["x-signature"],
+        format!("sig({TOKEN}|)")
+    );
+    assert!(
+        reply.body["uri"]
+            .as_str()
+            .unwrap()
+            .ends_with("/brokered/a?x=1")
+    );
+    assert_eq!(reply.body["body"], "payload");
+    // The broker may answer instead.
+    let reply = env.https("GET", "/brokered/answer", &[], "").await;
+    assert_eq!(reply.status, 403);
+    assert_eq!(reply.body["error"], "not signed");
+    // The path never changes; the query only when the rule lets it.
+    for path in ["/brokered/tamper", "/brokered/query"] {
+        let reply = env.https("GET", path, &[], "").await;
+        assert_eq!(reply.status, 502, "{path}: {:?}", reply.body);
+        assert_eq!(reply.body["reason"], "rewrite-failed");
+    }
+    let log = std::fs::read_to_string(env.dir.path().join("requests.jsonl")).unwrap();
+    assert!(log.contains("\"broker\":\"hmac/broker/hmac\""));
+    assert!(!log.contains(TOKEN));
 }

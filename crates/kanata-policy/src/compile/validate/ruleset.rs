@@ -17,6 +17,47 @@ pub(super) fn validate_ruleset(
         validate_slot(&res, slot_name, slot, report);
     }
     validate_rules(name, &res, ruleset, settings, report);
+    let mut broker_names = BTreeSet::new();
+    for rule in &ruleset.broker {
+        let id = format!("{name}/broker/{}", rule.name);
+        if !valid_name(&rule.name) {
+            report.error(invalid_name(&res, &rule.name).rule(&id));
+        } else if !broker_names.insert(rule.name.as_str()) {
+            report.error(rule_issue(
+                &res,
+                &id,
+                IssueCode::DuplicateName,
+                format!("two broker rules are named {:?}", rule.name),
+            ));
+        }
+        check_conditions(
+            &res,
+            &id,
+            &rule.hosts,
+            &[],
+            &rule.paths,
+            &rule.ports,
+            report,
+        );
+        if rule.slots.is_empty() {
+            report.error(rule_issue(
+                &res,
+                &id,
+                IssueCode::MissingField,
+                "a broker rule names the slots whose values the broker gets",
+            ));
+        }
+        for slot in &rule.slots {
+            if !ruleset.slots.contains_key(slot) {
+                report.error(rule_issue(
+                    &res,
+                    &id,
+                    IssueCode::UnknownReference,
+                    format!("no slot named {slot:?} in this ruleset"),
+                ));
+            }
+        }
+    }
     let mut rewrite_names = BTreeSet::new();
     for rule in &ruleset.rewrite {
         validate_rewrite(name, &res, ruleset, rule, &mut rewrite_names, report);

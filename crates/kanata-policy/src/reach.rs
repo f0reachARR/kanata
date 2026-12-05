@@ -23,6 +23,8 @@ pub enum Via {
     Route,
     /// Given to the broker of a rewrite rule, which writes it into the requests it owns.
     Rewrite,
+    /// Given to the broker of a broker rule with requests sent to its hosts.
+    Broker,
 }
 
 /// One place a secret may be written to.
@@ -187,6 +189,29 @@ impl Effective {
                         ports: vec![443],
                         methods: vec![],
                         paths: rw.paths.clone(),
+                        plaintext: false,
+                        when: BTreeMap::new(),
+                        denied: is_denied,
+                    },
+                );
+            }
+        }
+        for broker in &self.brokers {
+            let is_denied = denied(&broker.hosts, &broker.ports, &[], &broker.path_patterns);
+            for (_, key, secret) in &broker.slots {
+                add(
+                    &AssignmentEntry {
+                        when: BTreeMap::new(),
+                        secret: secret.clone(),
+                    },
+                    Destination {
+                        via: Via::Broker,
+                        rule: broker.id.clone(),
+                        slot: key.clone(),
+                        hosts: broker.hosts.clone(),
+                        ports: broker.ports.clone(),
+                        methods: vec![],
+                        paths: broker.paths.clone(),
                         plaintext: false,
                         when: BTreeMap::new(),
                         denied: is_denied,

@@ -176,6 +176,7 @@ impl Owned {
             kind: self.kind,
             state,
             message,
+            values: BTreeMap::new(),
         }
     }
 

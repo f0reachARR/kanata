@@ -217,6 +217,9 @@ pub struct RequestRecord {
     /// The route's target (`host:port`) when the request was sent there instead.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub routed_to: Option<String>,
+    /// The broker rule that got the request before it was sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub broker: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]

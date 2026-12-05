@@ -14,6 +14,7 @@ pub(super) fn build_effective(
     let mut rules = Vec::new();
     let mut injects = Vec::new();
     let mut rewrites = Vec::new();
+    let mut brokers = Vec::new();
     let mut slots = Vec::new();
     for rs_name in rulesets {
         let rs = &config.rulesets[rs_name];
@@ -97,6 +98,38 @@ pub(super) fn build_effective(
             rewrites.push(rewrite);
         }
         rules.extend(derived);
+        for rule in &rs.broker {
+            let mut slots = Vec::new();
+            for slot in &rule.slots {
+                let key = format!("{rs_name}.{slot}");
+                // Exactly one secret without conditions (checked by validation).
+                if let Some(entry) = secrets
+                    .get(&key)
+                    .and_then(|a| (a.0.len() == 1 && a.0[0].when.is_empty()).then(|| &a.0[0]))
+                {
+                    slots.push((slot.clone(), key, entry.secret.clone()));
+                }
+            }
+            if slots.len() != rule.slots.len() {
+                continue;
+            }
+            brokers.push(CompiledBroker {
+                id: format!("{rs_name}/broker/{}", rule.name),
+                ruleset: rs_name.clone(),
+                name: rule.name.clone(),
+                source: rule.source.clone(),
+                slots,
+                hosts: rule.hosts.iter().map(|h| h.to_ascii_lowercase()).collect(),
+                ports: if rule.ports.is_empty() {
+                    vec![443]
+                } else {
+                    rule.ports.clone()
+                },
+                paths: rule.paths.clone(),
+                may_change: rule.may_change.clone(),
+                path_patterns: rule.paths.iter().map(|p| path::pattern(p)).collect(),
+            });
+        }
     }
     // Allows that a deny without exceptions always overrides.
     for j in 0..rules.len() {
@@ -114,6 +147,7 @@ pub(super) fn build_effective(
         rules,
         injects,
         rewrites,
+        brokers,
         slots,
     }
 }
@@ -368,6 +402,7 @@ pub(super) fn check_effective(
         }
     }
     check_rewrites(effective, config, report, &scope);
+    check_brokers(effective, config, report, &scope);
     // Slots used by inject rules but without an assignment.
     for rs_name in &effective.rulesets {
         let rs = &config.rulesets[rs_name];
@@ -517,6 +552,66 @@ fn check_changes(
                     )
                     .rule(&rule.id)
                     .related(&other.id),
+                ));
+            }
+        }
+    }
+}
+
+/// Broker rules: disabled unless each slot has one secret without conditions; brokers may not
+/// overlap each other or rewrite rules (a request goes to one broker at most, and owned
+/// requests to their rewrite rule's).
+fn check_brokers(
+    effective: &Effective,
+    config: &Config,
+    report: &mut Report,
+    scope: &dyn Fn(Issue) -> Issue,
+) {
+    for rs_name in &effective.rulesets {
+        for rule in &config.rulesets[rs_name].broker {
+            let id = format!("{rs_name}/broker/{}", rule.name);
+            if !effective.brokers.iter().any(|b| b.id == id) {
+                report.warn(scope(
+                    Issue::new(
+                        IssueCode::BrokerAssignment,
+                        format!(
+                            "broker rule {id} is disabled: each of its slots needs one secret \
+                             without `when`"
+                        ),
+                    )
+                    .rule(&id),
+                ));
+            }
+        }
+    }
+    for (j, broker) in effective.brokers.iter().enumerate() {
+        for other in &effective.brokers[j + 1..] {
+            if broker.may_overlap_hosts(&other.hosts, &other.path_patterns) {
+                report.error(scope(
+                    Issue::new(
+                        IssueCode::BrokerOverlap,
+                        format!(
+                            "broker rules {} and {} may get the same requests",
+                            broker.id, other.id
+                        ),
+                    )
+                    .rule(&broker.id)
+                    .related(&other.id),
+                ));
+            }
+        }
+        for rw in &effective.rewrites {
+            if broker.may_overlap_hosts(&rw.hosts, &rw.path_patterns) {
+                report.error(scope(
+                    Issue::new(
+                        IssueCode::BrokerOverlap,
+                        format!(
+                            "broker rule {} may get requests owned by rewrite rule {}",
+                            broker.id, rw.id
+                        ),
+                    )
+                    .rule(&broker.id)
+                    .related(&rw.id),
                 ));
             }
         }

@@ -432,6 +432,44 @@ a secret from a source other than `grpc`, a `passthrough` or `tunnel`
 rule on a rewrite host, and another slot assigned the same source and `ref`; it warns about rewrite
 rules that never own a request (`rewrite-shadowed`) and rewrite rules in monitor profiles.
 
+#### Broker rules (`broker`)
+
+A broker rule hands requests to an external broker (a `grpc` source) together with the real
+values of some slots, for authentication the broker computes itself, such as a request
+signature. It runs last: after header changes, routes and injection, on the request as it will
+be sent.
+
+```toml
+[rulesets.svc.slots.signing_key]
+placeholder = "sk-{id}"
+
+[[rulesets.svc.broker]]
+name = "hmac"                 # passed to the broker; the id is `<ruleset>/broker/<name>`
+source = "signer"             # a grpc source
+slots = ["signing_key"]       # each assigned one secret without `when`
+hosts = ["api.example.com"]
+paths = ["/v1/**"]
+may_change = ["headers"]      # also "query", "body"
+```
+
+| Key | Meaning |
+| --- | --- |
+| `name`, `source`, `slots`, `hosts` | Required |
+| `ports`, `paths` | Where the request is sent (a route's target for a routed request); ports default to 443, TLS only |
+| `may_change` | What the broker may change: `headers` (default), `query`, `body`. Method, scheme, host, port and path never change |
+
+The broker gets the request (method, URL, headers without hop-by-hop, framing, `x-proxy-client`
+and `x-kanata-assertion`, body) and the client's value of each slot (a slot without a value is
+left out), and returns the request to send or a response for the client (recorded as
+`answered`). A request that changes more than `may_change` allows, or an encoded body, fails with
+`rewrite-failed` (502); a body over `limits.body_scan` or still streaming is refused with
+`rewrite-required`. A request goes to one broker at most: broker rules may not overlap each
+other or rewrite rules (`broker-overlap`). A broker whose slots are not each assigned one secret
+without `when` is disabled (`broker-assignment`). Monitor mode calls no broker. Request records
+name the rule in `broker`, and the reach lists the slots' secrets with `via: broker`. Broker
+rules do not make their slots issue placeholders; the existing `sign` and `exchange` rewrite
+kinds are unchanged.
+
 ### Profiles
 
 ```toml

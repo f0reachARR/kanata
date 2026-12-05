@@ -855,3 +855,66 @@ fn warns_when_a_route_hides_an_injection() {
         report.warnings
     );
 }
+
+const BROKER: &str = r#"
+api_version = "v1"
+[secret_sources.b]
+type = "grpc"
+endpoint = "unix:/run/broker.sock"
+[secret_sources.env]
+type = "env"
+[secrets.k]
+source = "b"
+ref = "signing"
+[rulesets.svc.slots.key]
+placeholder = "k-{id}"
+[[rulesets.svc.allow]]
+hosts = ["api.example"]
+[[rulesets.svc.broker]]
+name = "hmac"
+source = "b"
+slots = ["key"]
+hosts = ["api.example"]
+paths = ["/v1/**"]
+[profiles.p]
+rulesets = ["svc"]
+secrets = { "svc.key" = "k" }
+[[clients]]
+name = "c"
+source = "10.0.0.1"
+profile = "p"
+"#;
+
+#[test]
+fn compiles_broker_rules() {
+    let (snap, _) = ok(BROKER);
+    let e = &snap.client("c").unwrap().effective;
+    assert_eq!(e.brokers[0].id, "svc/broker/hmac");
+    assert_eq!(e.brokers[0].ports, [443]);
+    let reach = e.reach();
+    let k = reach.secrets.iter().find(|s| s.secret == "k").unwrap();
+    assert_eq!(k.destinations[0].via, crate::reach::Via::Broker);
+    // Without an assignment the broker is disabled, with a warning.
+    let (snap, report) = ok(&BROKER.replace("secrets = { \"svc.key\" = \"k\" }", ""));
+    assert!(snap.client("c").unwrap().effective.brokers.is_empty());
+    assert!(codes(&report.warnings).contains(&"broker-assignment"));
+}
+
+#[test]
+fn refuses_invalid_broker_rules() {
+    fails_with(
+        &BROKER.replace("source = \"b\"\nslots", "source = \"env\"\nslots"),
+        "invalid-field",
+    );
+    fails_with(
+        &BROKER.replace("slots = [\"key\"]", "slots = [\"nope\"]"),
+        "unknown-reference",
+    );
+    fails_with(
+        &BROKER.replace(
+            "[profiles.p]",
+            "[[rulesets.svc.broker]]\nname = \"other\"\nsource = \"b\"\nslots = [\"key\"]\nhosts = [\"*.example\"]\n[profiles.p]",
+        ),
+        "broker-overlap",
+    );
+}

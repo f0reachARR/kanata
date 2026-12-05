@@ -117,6 +117,8 @@ pub struct CacheHint {
 pub enum RewriteKind {
     Exchange,
     Sign,
+    /// A broker rule: the request as it will be sent, with the values of its slots.
+    Transform,
 }
 
 /// A request as handed to a broker, or as the broker wants it sent. `Debug` shows no header
@@ -149,6 +151,8 @@ pub struct RewriteCall {
     /// What the request step returned, for the response step. Wiped when dropped.
     pub state: Zeroizing<Vec<u8>>,
     pub message: RewriteMessage,
+    /// Broker rules only: slot name -> the client's value of the slot.
+    pub values: BTreeMap<String, std::sync::Arc<Value>>,
 }
 
 /// A broker's answer to a rewrite step.

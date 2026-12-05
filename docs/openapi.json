@@ -1299,6 +1299,13 @@
             "items": {
               "$ref": "#/components/schemas/RewriteRule"
             }
+          },
+          "broker": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BrokerRule"
+            },
+            "description": "Brokers that get the request as it will be sent, with the real values of some slots."
           }
         },
         "description": "A reusable bundle of rules, inject rules and slots."
@@ -1893,6 +1900,76 @@
         ],
         "description": "What a rewrite rule is for."
       },
+      "BrokerRule": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Passed to the broker; the id is `<ruleset>/broker/<name>`."
+          },
+          "source": {
+            "type": "string",
+            "description": "A `grpc` secret source: the broker."
+          },
+          "slots": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Slots of this ruleset whose values the broker gets (each assigned one secret without\n`when`)."
+          },
+          "hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Where the request is sent (a route's target for a routed request)."
+          },
+          "ports": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "uint16",
+              "minimum": 0,
+              "maximum": 65535
+            },
+            "description": "Default 443."
+          },
+          "paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "may_change": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BrokerChange"
+            },
+            "description": "What the broker may change: `headers` (default), `query`, `body`. Method, scheme, host,\nport and path never change.",
+            "default": [
+              "headers"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "source",
+          "slots",
+          "hosts"
+        ],
+        "description": "A broker rule: requests sent to its hosts and paths over TLS go, after values are injected\nand routes applied, to the broker of `source` with the real values of `slots`; the broker\nreturns the request to send (only `may_change` may differ) or a response for the client."
+      },
+      "BrokerChange": {
+        "type": "string",
+        "enum": [
+          "headers",
+          "query",
+          "body"
+        ],
+        "description": "A part of a request a broker may change."
+      },
       "Profile": {
         "type": "object",
         "additionalProperties": false,
@@ -2125,6 +2202,8 @@
         "type": "string",
         "enum": [
           "assignment-shadowed",
+          "broker-assignment",
+          "broker-overlap",
           "connection-rule-overlap",
           "connection-rule-with-http-conditions",
           "derived-rule-denied",
@@ -2319,6 +2398,11 @@
             "type": "string",
             "const": "rewrite",
             "description": "Given to the broker of a rewrite rule, which writes it into the requests it owns."
+          },
+          {
+            "type": "string",
+            "const": "broker",
+            "description": "Given to the broker of a broker rule with requests sent to its hosts."
           }
         ],
         "description": "How a secret reaches a destination."

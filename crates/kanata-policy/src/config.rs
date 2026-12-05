@@ -220,6 +220,50 @@ pub struct Ruleset {
     pub inject: Vec<InjectRule>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rewrite: Vec<RewriteRule>,
+    /// Brokers that get the request as it will be sent, with the real values of some slots.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub broker: Vec<BrokerRule>,
+}
+
+/// A broker rule: requests sent to its hosts and paths over TLS go, after values are injected
+/// and routes applied, to the broker of `source` with the real values of `slots`; the broker
+/// returns the request to send (only `may_change` may differ) or a response for the client.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BrokerRule {
+    /// Passed to the broker; the id is `<ruleset>/broker/<name>`.
+    pub name: String,
+    /// A `grpc` secret source: the broker.
+    pub source: String,
+    /// Slots of this ruleset whose values the broker gets (each assigned one secret without
+    /// `when`).
+    pub slots: Vec<String>,
+    /// Where the request is sent (a route's target for a routed request).
+    pub hosts: Vec<String>,
+    /// Default 443.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    /// What the broker may change: `headers` (default), `query`, `body`. Method, scheme, host,
+    /// port and path never change.
+    #[serde(default = "default_may_change")]
+    pub may_change: Vec<BrokerChange>,
+}
+
+fn default_may_change() -> Vec<BrokerChange> {
+    vec![BrokerChange::Headers]
+}
+
+/// A part of a request a broker may change.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum BrokerChange {
+    Headers,
+    Query,
+    Body,
 }
 
 /// What a rewrite rule is for.

@@ -353,6 +353,48 @@ impl CompiledRewrite {
     }
 }
 
+/// A broker rule in effect for a client: every slot is assigned one secret.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CompiledBroker {
+    /// `<ruleset>/broker/<name>`.
+    pub id: String,
+    pub ruleset: String,
+    pub name: String,
+    /// The `grpc` source of the broker.
+    pub source: String,
+    /// (slot name in the ruleset, `<ruleset>.<slot>`, secret).
+    pub slots: Vec<(String, String, String)>,
+    pub hosts: Vec<String>,
+    pub ports: Vec<u16>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    pub may_change: Vec<crate::config::BrokerChange>,
+    #[serde(skip)]
+    pub path_patterns: Vec<Vec<String>>,
+}
+
+impl CompiledBroker {
+    /// Whether a request sent to `host` (normalized) on `port` over TLS fits the rule in every
+    /// reading of its path.
+    pub fn matches_all(&self, host: &str, port: u16, tls: bool, readings: &[Vec<String>]) -> bool {
+        tls && self.ports.contains(&port)
+            && crate::host::host_matches(host, &self.hosts)
+            && !readings.is_empty()
+            && readings
+                .iter()
+                .all(|r| path::matches_any(&self.path_patterns, r))
+    }
+
+    pub fn may(&self, change: crate::config::BrokerChange) -> bool {
+        self.may_change.contains(&change)
+    }
+
+    pub(crate) fn may_overlap_hosts(&self, hosts: &[String], patterns: &[Vec<String>]) -> bool {
+        lists_overlap(&self.hosts, hosts)
+            && path::pattern_sets_may_intersect(&self.path_patterns, patterns)
+    }
+}
+
 /// A slot in effect for a client: placeholders are issued for these.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ActiveSlot {
@@ -389,6 +431,9 @@ pub struct Effective {
     /// Rewrite rules, in order; also those whose slot has no assignment (they refuse).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rewrites: Vec<CompiledRewrite>,
+    /// Broker rules whose slots are all assigned, in order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub brokers: Vec<CompiledBroker>,
     pub slots: Vec<ActiveSlot>,
 }
 

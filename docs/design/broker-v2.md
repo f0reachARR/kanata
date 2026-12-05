@@ -328,6 +328,15 @@ call on the success path. So no `Resolve` between the broker changing stored tok
 can cache old ones. A request refused before reaching the broker drops nothing; requests that
 reach it are bounded by the rewrite rate limit.
 
+### Broker rules (`KIND_TRANSFORM`)
+
+Added later (see [stacked-rules-and-routes.md](stacked-rules-and-routes.md)): for a broker rule,
+`Rewrite` is called with `kind = KIND_TRANSFORM`, `rule` set to the broker rule's name, an empty
+`target.ref`, the request as it will be sent (values injected, routes applied) in `request`, and
+`values`: slot name to the client's value of each of the rule's slots. The broker answers with the
+request to send, in which only what the rule's `may_change` allows may differ, or with a response
+for the client. There is no response step.
+
 ### Outcomes
 
 | Condition | Status | Reason | Decision |

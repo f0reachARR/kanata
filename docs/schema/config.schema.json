@@ -278,6 +278,13 @@
           "items": {
             "$ref": "#/$defs/RewriteRule"
           }
+        },
+        "broker": {
+          "description": "Brokers that get the request as it will be sent, with the real values of some slots.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BrokerRule"
+          }
         }
       },
       "additionalProperties": false
@@ -870,6 +877,76 @@
           "type": "string",
           "const": "sign"
         }
+      ]
+    },
+    "BrokerRule": {
+      "description": "A broker rule: requests sent to its hosts and paths over TLS go, after values are injected\nand routes applied, to the broker of `source` with the real values of `slots`; the broker\nreturns the request to send (only `may_change` may differ) or a response for the client.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Passed to the broker; the id is `<ruleset>/broker/<name>`.",
+          "type": "string"
+        },
+        "source": {
+          "description": "A `grpc` secret source: the broker.",
+          "type": "string"
+        },
+        "slots": {
+          "description": "Slots of this ruleset whose values the broker gets (each assigned one secret without\n`when`).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "hosts": {
+          "description": "Where the request is sent (a route's target for a routed request).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ports": {
+          "description": "Default 443.",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint16",
+            "minimum": 0,
+            "maximum": 65535
+          }
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "may_change": {
+          "description": "What the broker may change: `headers` (default), `query`, `body`. Method, scheme, host,\nport and path never change.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BrokerChange"
+          },
+          "default": [
+            "headers"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "source",
+        "slots",
+        "hosts"
+      ]
+    },
+    "BrokerChange": {
+      "description": "A part of a request a broker may change.",
+      "type": "string",
+      "enum": [
+        "headers",
+        "query",
+        "body"
       ]
     },
     "Profile": {

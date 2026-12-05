@@ -216,9 +216,27 @@ impl Provider for GrpcProvider {
             kind: match call.kind {
                 RewriteKind::Exchange => pb::Kind::Exchange,
                 RewriteKind::Sign => pb::Kind::Sign,
+                RewriteKind::Transform => pb::Kind::Transform,
             } as i32,
             state: call.state.to_vec(),
             message: Some(message),
+            values: call
+                .values
+                .iter()
+                .map(|(slot, value)| {
+                    (
+                        slot.clone(),
+                        pb::Value {
+                            fields: value
+                                .fields
+                                .iter()
+                                .map(|(f, b)| (f.clone(), b.expose().to_vec()))
+                                .collect(),
+                            expires_at: None,
+                        },
+                    )
+                })
+                .collect(),
         });
         request.set_timeout(self.rewrite_timeout);
         let answer = self

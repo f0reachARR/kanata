@@ -52,6 +52,9 @@ enum Kind {
   KIND_EXCHANGE = 1;
   // The request only; the response goes to the client as it is.
   KIND_SIGN = 2;
+  // A broker rule: the request as it will be sent (values injected, routed) with the real
+  // values of the rule's slots; only what the rule lets it change may differ.
+  KIND_TRANSFORM = 3;
 }
 
 message RewriteRequest {
@@ -62,11 +65,13 @@ message RewriteRequest {
   // Empty for a request; for a response, what the request step returned.
   bytes state = 4;
   oneof message {
-    // As the client sent it.
+    // As the client sent it (for a broker rule: as it will be sent).
     HttpRequest request = 5;
     // As the upstream answered (exchange only).
     HttpResponse response = 6;
   }
+  // Broker rules only: slot name -> the client's value of the slot.
+  map<string, Value> values = 7;
 }
 
 message RewriteResponse {
