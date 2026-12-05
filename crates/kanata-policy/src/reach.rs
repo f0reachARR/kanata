@@ -278,6 +278,9 @@ ref = "KANATA_GH"
 [secrets.s]
 source = "b"
 ref = "claude"
+[secrets.reg]
+source = "env"
+ref = "KANATA_REG"
 [rulesets.kintone.slots.token]
 placeholder = "kintone-{id}"
 [[rulesets.kintone.inject]]
@@ -312,12 +315,20 @@ paths = ["/oauth/token"]
 name = "via-cache"
 hosts = ["registry.example"]
 route = { to = "https://cache.internal/registry" }
+[rulesets.cache.slots.reg]
+placeholder = "reg-{id}"
+[[rulesets.cache.inject]]
+slot = "reg"
+hosts = ["registry.example"]
+header = "authorization"
+via_routes = true
 [profiles.p]
 rulesets = ["kintone", "github", "claude", "cache"]
 [profiles.p.secrets]
 "kintone.token" = [{ when = { app = "12" }, secret = "k12" }, { secret = "kdef" }]
 "github.token" = "gh"
 "claude.session" = "s"
+"cache.reg" = "reg"
 [[clients]]
 name = "c"
 source = "10.0.0.0/24"
@@ -338,7 +349,7 @@ profile = "p"
         let e = testutil::effective(CONFIG, &settings(), "c");
         let reach = e.reach();
         let names: Vec<&str> = reach.secrets.iter().map(|s| s.secret.as_str()).collect();
-        assert_eq!(names, ["gh", "k12", "kdef", "s"]);
+        assert_eq!(names, ["gh", "k12", "kdef", "reg", "s"]);
         let gh = &reach.secrets[0].destinations;
         assert_eq!(gh.len(), 2);
         assert_eq!(gh[0].hosts, ["api.github.com"]);
@@ -347,7 +358,14 @@ profile = "p"
         assert!(gh[1].plaintext && gh[1].denied);
         let k12 = &reach.secrets[1].destinations[0];
         assert_eq!(k12.when["app"], "12");
-        assert_eq!(reach.secrets[3].destinations[0].via, Via::Rewrite);
+        // Carried through the route to its target.
+        assert!(
+            reach.secrets[3]
+                .destinations
+                .iter()
+                .any(|d| d.via == Via::Route && d.hosts == ["cache.internal"])
+        );
+        assert_eq!(reach.secrets[4].destinations[0].via, Via::Rewrite);
         assert_eq!(reach.routes[0].to, "https://cache.internal/registry");
     }
 
@@ -405,6 +423,7 @@ profile = "p"
         let placeholders: Vec<Placeholder> = [
             ("kintone.token", "kintone-AAAAAAAAAAAAAAAA"),
             ("github.token", "ghp_BBBBBBBBBBBBBBBB"),
+            ("cache.reg", "reg-CCCCCCCCCCCCCCCC"),
         ]
         .into_iter()
         .map(|(slot, value)| Placeholder {
@@ -414,6 +433,7 @@ profile = "p"
         })
         .collect();
         let mut planned = 0;
+        let mut routed = 0;
         for inject in &e.injects {
             for host in inject.hosts.iter().map(|h| example_host(h)) {
                 for (&port, tls) in inject.ports.iter().zip([true, false]) {
@@ -449,6 +469,9 @@ profile = "p"
                         };
                         // Where the request is sent (a route's target for a routed request).
                         let to = verdict.destination(&head);
+                        if verdict.route.is_some() && !plan.items.is_empty() {
+                            routed += 1;
+                        }
                         for item in &plan.items {
                             planned += 1;
                             let secret = reach
@@ -473,5 +496,6 @@ profile = "p"
             }
         }
         assert!(planned > 0);
+        assert!(routed > 0, "no routed request was planned");
     }
 }
