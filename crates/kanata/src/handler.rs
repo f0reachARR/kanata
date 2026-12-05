@@ -31,7 +31,7 @@ pub use respond::{broker_response, bytes_response};
 
 use headers::{forwarded_headers, is_websocket, scrub_reflected_headers, upstream_host};
 use owned::rewrite_owned;
-use respond::{error_response, refuse, rewrite_failed, rewritten};
+use respond::{error_response, refuse, responded, rewrite_failed, rewritten};
 use upstream::send;
 use values::write_values;
 
@@ -166,6 +166,19 @@ pub async fn handle(ctx: Arc<ConnCtx>, req: Request<Incoming>) -> Response<Body>
     } else {
         record.decision = Decision::Allowed;
     }
+    // A fixed response: nothing is read or sent.
+    if let Some(respond) = verdict.respond.and_then(|r| r.respond.as_ref()) {
+        let head_only = req.method() == http::Method::HEAD;
+        return responded(&ctx, record, respond, head_only, started);
+    }
+    // Header changes apply before planning, so that placeholders are checked and values written
+    // in the request that is sent; rules matched the request as the client sent it.
+    let mut headers = headers.clone();
+    eval::apply_changes(&verdict, &mut headers);
+    let head = Head {
+        headers: &headers,
+        ..head
+    };
 
     // Only WebSocket may take a connection over. Other upgrades (h2c, ...) would carry the
     // following requests past the rules, so their headers are not forwarded. Routed requests

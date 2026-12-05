@@ -288,6 +288,25 @@ fn evaluation(
         .map(|r| r.id.as_str())
         .collect::<Vec<_>>()
         .into();
+    if let Some(rule) = verdict.respond {
+        out["respond"] = json!({ "rule": rule.id, "response": rule.respond });
+        out["decision"] = json!(Decision::Responded);
+        return out;
+    }
+    if !verdict.changes.is_empty() {
+        out["changes"] = verdict
+            .changes
+            .iter()
+            .map(|r| json!({ "rule": r.id, "headers": r.headers }))
+            .collect::<Vec<_>>()
+            .into();
+    }
+    let mut changed = req.headers.clone();
+    kanata_policy::eval::apply_changes(&verdict, &mut changed);
+    let head = Head {
+        headers: &changed,
+        ..head
+    };
     // A routed request is sent to the route's target, and injection is decided for it.
     let to = verdict.destination(&head);
     if let Some(route) = verdict.route {

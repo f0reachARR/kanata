@@ -227,6 +227,7 @@ fn validate_rules(
         if let Some(route) = &rule.route {
             validate_route(res, &id, rule, route, report);
         }
+        validate_changes(res, &id, rule, report);
     }
     let mut names = BTreeSet::new();
     for (index, rule) in ruleset.deny.iter().enumerate() {
@@ -309,6 +310,72 @@ fn validate_rules(
                     "tunnel relays on ports other than 80 and 443 need redirect or tproxy interception",
                 ));
             }
+        }
+    }
+}
+
+/// The header changes and fixed response of an allow rule.
+fn validate_changes(res: &str, id: &str, rule: &crate::config::AllowRule, report: &mut Report) {
+    let err = |code: IssueCode, message: String, report: &mut Report| {
+        report.error(rule_issue(res, id, code, message));
+    };
+    let check_name = |name: &str, report: &mut Report| {
+        let lower = name.to_ascii_lowercase();
+        if !is_token(name) {
+            err(
+                IssueCode::InvalidField,
+                format!("{name:?} is not a header name"),
+                report,
+            );
+        } else if FORBIDDEN_HEADERS.contains(&lower.as_str())
+            || PROTECTED_HEADERS.contains(&lower.as_str())
+        {
+            err(
+                IssueCode::ForbiddenHeader,
+                format!("header {name:?} cannot be changed by rules"),
+                report,
+            );
+        }
+    };
+    if let Some(changes) = &rule.headers {
+        for (name, value) in &changes.set {
+            check_name(name, report);
+            if !valid_header_value(value) {
+                err(
+                    IssueCode::InvalidField,
+                    format!("the value of header {name:?} must be visible ASCII"),
+                    report,
+                );
+            }
+        }
+        for name in &changes.remove {
+            check_name(name, report);
+        }
+    }
+    if let Some(respond) = &rule.respond {
+        if !(200..=599).contains(&respond.status) {
+            err(
+                IssueCode::InvalidStatus,
+                format!("respond status {} must be 200 to 599", respond.status),
+                report,
+            );
+        }
+        for (name, value) in &respond.headers {
+            check_name(name, report);
+            if !valid_header_value(value) {
+                err(
+                    IssueCode::InvalidField,
+                    format!("the value of header {name:?} must be visible ASCII"),
+                    report,
+                );
+            }
+        }
+        if rule.route.is_some() || rule.headers.is_some() {
+            err(
+                IssueCode::RespondConflict,
+                "a rule that responds sends nothing: it cannot also route or change headers".into(),
+                report,
+            );
         }
     }
 }

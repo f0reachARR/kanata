@@ -33,6 +33,7 @@ crate::labels! {
         NestedClientDelete = "nested-client-delete",
         NoHosts = "no-hosts",
         RefNotAllowed = "ref-not-allowed",
+        RespondConflict = "respond-conflict",
         RewriteAssignment = "rewrite-assignment",
         RewriteInMonitor = "rewrite-in-monitor",
         RewriteKindOverlap = "rewrite-kind-overlap",

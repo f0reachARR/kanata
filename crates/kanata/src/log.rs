@@ -58,6 +58,8 @@ labels! {
         Rewritten = "rewritten",
         /// A broker answered instead of the upstream.
         Answered = "answered",
+        /// An allow rule's fixed response (`respond`) answered instead of the upstream.
+        Responded = "responded",
     }
 }
 

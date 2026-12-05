@@ -180,6 +180,15 @@ fn compile_rules(rs_name: &str, rs: &crate::config::Ruleset) -> Vec<CompiledRule
         rule.on_unscannable = r.on_unscannable.unwrap_or_default();
         // Validated before compiling.
         rule.route = r.route.as_ref().and_then(|r| CompiledRoute::parse(r).ok());
+        rule.headers = r.headers.as_ref().map(|h| crate::config::HeaderChanges {
+            set: h
+                .set
+                .iter()
+                .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+                .collect(),
+            remove: h.remove.iter().map(|k| k.to_ascii_lowercase()).collect(),
+        });
+        rule.respond = r.respond.clone();
         out.push(rule);
     }
     out
@@ -210,6 +219,8 @@ fn manual_rule(
         allow_private: false,
         on_unscannable: OnUnscannable::Allow,
         route: None,
+        headers: None,
+        respond: None,
         ineffective: false,
         path_patterns: paths.iter().map(|p| path::pattern(p)).collect(),
     }
@@ -287,6 +298,8 @@ fn derived_allow(
         allow_private,
         on_unscannable: OnUnscannable::Allow,
         route: None,
+        headers: None,
+        respond: None,
         ineffective: false,
         path_patterns: paths.1.to_vec(),
     }
@@ -351,6 +364,7 @@ pub(super) fn check_effective(
         if rule.action == Action::Allow {
             warn_overridden(effective, j, report, &scope);
             warn_route_conflicts(rules, j, report, &scope);
+            check_changes(effective, j, report, &scope);
         }
     }
     check_rewrites(effective, config, report, &scope);
@@ -457,6 +471,56 @@ fn warn_overridden(
         (None, _) => return,
     };
     report.warn(scope(Issue::new(code, msg).rule(&rule.id).related(&by.id)));
+}
+
+/// Header changes must leave the headers inject rules write alone, and a fixed response must not
+/// meet a route.
+fn check_changes(
+    effective: &Effective,
+    j: usize,
+    report: &mut Report,
+    scope: &dyn Fn(Issue) -> Issue,
+) {
+    let rule = &effective.rules[j];
+    if let Some(changes) = &rule.headers {
+        let names = changes.set.keys().chain(&changes.remove);
+        for name in names {
+            if let Some(inject) = effective.injects.iter().find(|i| {
+                i.header
+                    .as_deref()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(name))
+            }) {
+                report.error(scope(
+                    Issue::new(
+                        IssueCode::ForbiddenHeader,
+                        format!(
+                            "rule {} changes header {name:?}, which inject rule {} writes",
+                            rule.id, inject.id
+                        ),
+                    )
+                    .rule(&rule.id)
+                    .related(&inject.id),
+                ));
+            }
+        }
+    }
+    if rule.respond.is_some() {
+        for other in &effective.rules {
+            if other.action == Action::Allow && other.route.is_some() && rule.may_overlap(other) {
+                report.error(scope(
+                    Issue::new(
+                        IssueCode::RespondConflict,
+                        format!(
+                            "rule {} responds and may match requests that {} routes",
+                            rule.id, other.id
+                        ),
+                    )
+                    .rule(&rule.id)
+                    .related(&other.id),
+                ));
+            }
+        }
+    }
 }
 
 /// Allows with different routes that may match the same requests (refused when they do).

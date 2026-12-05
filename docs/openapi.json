@@ -1394,6 +1394,28 @@
               }
             ],
             "description": "Send the requests to another URL (the rule needs a `name`)."
+          },
+          "headers": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HeaderChanges"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Headers to set or remove on the requests, before injection."
+          },
+          "respond": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Respond"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Answer the requests with this response instead of sending them."
           }
         },
         "required": [
@@ -1429,6 +1451,53 @@
           "to"
         ],
         "description": "Where a route sends requests: the request's path and query are appended to `to`."
+      },
+      "HeaderChanges": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "set": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Headers set to these values (replacing what the client sent)."
+          },
+          "remove": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Headers removed."
+          }
+        },
+        "description": "Header changes of an allow rule: constants only."
+      },
+      "Respond": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "status": {
+            "type": "integer",
+            "format": "uint16",
+            "minimum": 0,
+            "maximum": 65535,
+            "description": "200 to 599."
+          },
+          "headers": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "body": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "description": "A fixed response."
       },
       "DenyRule": {
         "type": "object",
@@ -2082,6 +2151,7 @@
           "nested-client-delete",
           "no-hosts",
           "ref-not-allowed",
+          "respond-conflict",
           "rewrite-assignment",
           "rewrite-in-monitor",
           "rewrite-kind-overlap",

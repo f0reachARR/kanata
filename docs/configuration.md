@@ -233,6 +233,8 @@ mode = "passthrough"
 | `allow_private` | allow, relay | Allow private addresses (and ranges in `private.allow`). With several matching allows, one is enough (every reading of a `%2F` path must have one) |
 | `on_unscannable` | allow | `allow` (default) or `block`: bodies that cannot be inspected (compressed or too large) from clients holding placeholders. With several matching allows, one `block` is enough |
 | `route` | allow | Send the requests to another URL (below) |
+| `headers` | allow | `{ set = { name = "value" }, remove = ["name"] }`: change the request's headers (below) |
+| `respond` | allow | `{ status, headers, body }`: answer with this response instead of sending the request (below) |
 | `mode` | relay | Required. `passthrough` (relay TLS without decrypting) or `tunnel` (relay any TCP by name; needs `fake-ip`) |
 
 Relay rules are decided before HTTP is read and must not overlap other rules. The order of
@@ -240,6 +242,30 @@ rulesets still ranks inject rules (the first to write a header or parameter wins
 rules (the first that matches owns the request). Request records
 name the deciding rule in `rule` (the deny that blocked, or the allow with a route, or the first
 matching allow) and every matching allow in `rules`.
+
+#### Header changes and fixed responses
+
+```toml
+[[rulesets.api.allow]]
+hosts = ["api.example.com"]
+headers = { set = { "user-agent" = "kanata" }, remove = ["cookie"] }
+
+[[rulesets.moved.allow]]
+hosts = ["old.example.com"]
+respond = { status = 301, headers = { location = "https://api.example.com/" } }
+```
+
+Changes and responses are constants. They apply when their rule matches the request as the client
+sent it in every reading of its path (with `%2F`); rules never match the changed request. Changes
+apply in rule order (rulesets in profile order, then rules), before placeholders are checked and
+values injected: removals first, then each value set replaces every header of that name. They may
+not touch `host`, hop-by-hop and framing headers, `forwarded`, `via`, `x-proxy-client`,
+`x-kanata-assertion`, or a header an inject rule of the client writes (`forbidden-header`).
+
+A response answers the request without reading its body or sending anything (recorded with the
+decision `responded`); status 200 to 599. A rule with `respond` has neither `route` nor `headers`,
+and may not match requests that a route sends elsewhere or that a rewrite rule owns
+(`respond-conflict`); when such rules meet anyway, the request is refused (`route-conflict`).
 
 #### Routes
 

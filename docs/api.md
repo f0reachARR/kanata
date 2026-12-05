@@ -85,7 +85,8 @@ and the affected clients and profiles as data.
 `config` evaluates against a configuration that is not applied. A request log line is accepted as
 is. The answer has the decision, the reason, the rule that decided (with its origin), the route's
 target for a routed request (`route`), the inject rules whose conditions fit (`candidates`, for
-the target of a routed request) and the planned injections with the chosen secrets.
+the target of a routed request), the header changes that apply (`changes`), a fixed response
+(`respond`, with the decision `responded`) and the planned injections with the chosen secrets.
 
 `GET /v1/clients/{name}/effective` returns the rules in effect for a client (their order does not
 change decisions), with their origin (`ruleset`, `index`, `derived_from`) and `ineffective` for
@@ -146,8 +147,8 @@ Blocked requests are answered with this JSON and the header `x-kanata-reason`:
 | `rewrite-busy` | 503 | Too many exchanges of the same client and secret waiting |
 
 Besides `allowed`, `monitored` and `blocked`, request records have the decisions `rewritten`
-(owned by a rewrite rule and handled by the broker) and `answered` (a broker answered instead of
-giving a value).
+(owned by a rewrite rule and handled by the broker), `answered` (a broker answered instead of
+giving a value) and `responded` (an allow rule's fixed response).
 
 Connections refused without an answer over HTTP are logged as connection records with the kind
 `blocked`: ports other than 80 and 443 have no HTTP to answer on. TLS connections are closed

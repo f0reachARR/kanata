@@ -95,6 +95,40 @@ pub(super) fn answered(
     broker_response(answer, head_only)
 }
 
+/// Answers a request with an allow rule's fixed response; nothing is sent upstream.
+pub(super) fn responded(
+    ctx: &ConnCtx,
+    mut record: RequestRecord,
+    respond: &kanata_policy::config::Respond,
+    head_only: bool,
+    started: Instant,
+) -> Response<Body> {
+    record.phase = RequestPhase::Finished;
+    record.decision = Decision::Responded;
+    record.status = Some(respond.status);
+    record.duration_ms = Some(started.elapsed().as_millis() as u64);
+    ctx.app.metrics.request(Decision::Responded, None);
+    ctx.app.logger.request(record);
+    let mut builder = Response::builder().status(respond.status);
+    for (name, value) in &respond.headers {
+        // Validated: a token and visible ASCII.
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            builder = builder.header(name, value);
+        }
+    }
+    let empty = head_only || matches!(respond.status, 204 | 304);
+    builder
+        .body(if empty {
+            body::empty()
+        } else {
+            body::full(respond.body.clone().into_bytes())
+        })
+        .expect("validated status and headers")
+}
+
 /// Answers a refused request with its reason.
 pub(super) fn refuse(
     ctx: &ConnCtx,

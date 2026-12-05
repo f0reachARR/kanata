@@ -70,6 +70,16 @@ const FORBIDDEN_HEADERS: &[&str] = &[
     "content-length",
 ];
 
+/// Headers allow rules may not set or remove: framing, routing and what only kanata writes.
+const PROTECTED_HEADERS: &[&str] = &["x-proxy-client", "x-kanata-assertion", "forwarded", "via"];
+
+/// Whether a header value is a constant that is safe to send (visible ASCII, spaces and tabs).
+fn valid_header_value(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| b == b'\t' || (b' '..=b'~').contains(&b))
+}
+
 /// A traffic rule as evaluated, with where it came from.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CompiledRule {
@@ -100,6 +110,12 @@ pub struct CompiledRule {
     /// Where the requests are sent instead of the host they name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub route: Option<CompiledRoute>,
+    /// Header changes (names lower case), applied in rule order before injection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub headers: Option<crate::config::HeaderChanges>,
+    /// A fixed response instead of sending the request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub respond: Option<crate::config::Respond>,
     /// An allow that a deny always overrides: it never takes effect.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub ineffective: bool,

@@ -1,7 +1,7 @@
 # Design: stacked rules, routes to a cache, and assertions
 
-Status: proposal. Steps 1 to 5 of the plan (routes, stacked rules, secret reach, `via_routes`,
-assertions) are implemented, as [configuration.md](../configuration.md) and [api.md](../api.md)
+Status: proposal. Steps 1 to 5 and 7 of the plan (routes, stacked rules, secret reach,
+`via_routes`, assertions, modifications) are implemented, as [configuration.md](../configuration.md) and [api.md](../api.md)
 describe; the rest is not. Existing
 configurations and the broker protocol need not stay compatible: rules, rewrite kinds and broker
 messages may be replaced. The user documentation ([configuration.md](../configuration.md),
@@ -240,9 +240,10 @@ replacing `derived-rule-shadowed`); a derived allow covered by a routed allow
 (`derived-rule-routed`); allows with different routes that may match the same requests
 (`route-conflict`). Like today, coverage is decided rule by rule, not for unions.
 
-Not in the first version: modifications. When added, they are applied in order with a closed
-vocabulary (set or remove a header to a constant, `respond`), in fixed phases (match and decide,
-modify, route, inject, brokers, send). Matching the request as sent, with a closed vocabulary,
+Modifications are attributes of allow rules (`headers`, `respond`), applied in rule order with a
+closed vocabulary (set or remove a header to a constant, a fixed response), in fixed phases
+(match and decide, modify, route, inject, brokers, send), and only when their rule matches every
+reading of the path. Matching the request as sent, with a closed vocabulary,
 keeps the invariant checks static; placeholder binding is still checked at runtime on the final
 request.
 

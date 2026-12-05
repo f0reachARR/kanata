@@ -1427,3 +1427,103 @@ fn via_routes_carries_values_to_tls_targets_only() {
             .all(|i| i.secret != "reg")
     );
 }
+
+const CHANGES: &str = r#"
+api_version = "v1"
+[secret_sources.env]
+type = "env"
+[secrets.k]
+source = "env"
+ref = "KANATA_K"
+[rulesets.r]
+[[rulesets.r.allow]]
+hosts = ["api.example"]
+headers = { set = { "x-team" = "a", "user-agent" = "kanata" }, remove = ["cookie"] }
+[[rulesets.r.allow]]
+hosts = ["api.example"]
+paths = ["/v2/**"]
+headers = { set = { "x-team" = "b" } }
+[[rulesets.r.allow]]
+hosts = ["old.example"]
+respond = { status = 301, headers = { location = "https://api.example/" } }
+[rulesets.r.slots.key]
+placeholder = "key-{id}"
+[[rulesets.r.inject]]
+slot = "key"
+hosts = ["api.example"]
+header = "x-key"
+[profiles.p]
+rulesets = ["r"]
+secrets = { "r.key" = "k" }
+[[clients]]
+name = "c"
+source = "10.0.0.0/24"
+profile = "p"
+"#;
+
+#[test]
+fn header_changes_apply_in_rule_order() {
+    let e = testutil::effective(CHANGES, &settings(), "c");
+    let changed = |path: &str| {
+        let req = Req::https("api.example", path)
+            .header("cookie", "a=b")
+            .header("x-team", "client");
+        let verdict = e.check(&req.head()).unwrap();
+        let mut headers = req.headers.clone();
+        apply_changes(&verdict, &mut headers);
+        headers.sort();
+        headers
+            .into_iter()
+            .map(|(n, v)| format!("{n}={}", String::from_utf8(v).unwrap()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(changed("/v1"), ["user-agent=kanata", "x-team=a"]);
+    // Both rules match: the later one sets last.
+    assert_eq!(changed("/v2/x"), ["user-agent=kanata", "x-team=b"]);
+    // `/v2%2Fx` is not under `/v2/` in every reading: only the first rule's changes apply.
+    assert_eq!(changed("/v2%2Fx"), ["user-agent=kanata", "x-team=a"]);
+}
+
+#[test]
+fn fixed_responses_answer_instead_of_sending() {
+    let e = testutil::effective(CHANGES, &settings(), "c");
+    let verdict = e.check(&Req::https("old.example", "/x").head()).unwrap();
+    assert_eq!(
+        verdict.respond.unwrap().respond.as_ref().unwrap().status,
+        301
+    );
+}
+
+#[test]
+fn changes_may_not_touch_protected_or_injected_headers() {
+    let compile =
+        |text: &str| crate::compile::compile(&Config::from_toml(text).unwrap(), &settings()).1;
+    let codes = |text: &str| -> Vec<&'static str> {
+        compile(text)
+            .errors
+            .iter()
+            .map(|i| i.code.as_str())
+            .collect()
+    };
+    assert_eq!(
+        codes(&CHANGES.replace("remove = [\"cookie\"]", "remove = [\"x-key\"]")),
+        ["forbidden-header"]
+    );
+    for header in [
+        "host",
+        "content-length",
+        "x-kanata-assertion",
+        "x-proxy-client",
+    ] {
+        assert!(
+            codes(&CHANGES.replace("remove = [\"cookie\"]", &format!("remove = [\"{header}\"]")))
+                .contains(&"forbidden-header"),
+            "{header}"
+        );
+    }
+    assert!(codes(&CHANGES.replace("status = 301", "status = 101")).contains(&"invalid-status"));
+    assert!(
+        codes(&CHANGES.replace("\"user-agent\" = \"kanata\"", "\"user-agent\" = \"a\\nb\""))
+            .contains(&"invalid-field")
+    );
+}

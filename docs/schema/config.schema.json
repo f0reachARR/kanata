@@ -373,6 +373,28 @@
               "type": "null"
             }
           ]
+        },
+        "headers": {
+          "description": "Headers to set or remove on the requests, before injection.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HeaderChanges"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "respond": {
+          "description": "Answer the requests with this response instead of sending them.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Respond"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false,
@@ -407,6 +429,53 @@
       "additionalProperties": false,
       "required": [
         "to"
+      ]
+    },
+    "HeaderChanges": {
+      "description": "Header changes of an allow rule: constants only.",
+      "type": "object",
+      "properties": {
+        "set": {
+          "description": "Headers set to these values (replacing what the client sent).",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "remove": {
+          "description": "Headers removed.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "Respond": {
+      "description": "A fixed response.",
+      "type": "object",
+      "properties": {
+        "status": {
+          "description": "200 to 599.",
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "headers": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "body": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "status"
       ]
     },
     "DenyRule": {

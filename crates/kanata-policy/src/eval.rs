@@ -158,6 +158,9 @@ enum Reading<'e> {
 struct Decision<'e> {
     rule: &'e CompiledRule,
     matched: Vec<&'e CompiledRule>,
+    /// Allows with header changes or a response that match in every reading, in rule order.
+    changes: Vec<&'e CompiledRule>,
+    respond: Option<&'e CompiledRule>,
     route: Option<&'e CompiledRoute>,
     allow_private: bool,
     unscannable: Option<&'e CompiledRule>,
@@ -220,9 +223,25 @@ fn combine<'e>(outcomes: &[Reading<'e>]) -> Result<Decision<'e>, Blocked> {
         .iter()
         .find(|r| r.on_unscannable == OnUnscannable::Block)
         .copied();
+    // Changes and responses apply only when their rule fits every reading.
+    let everywhere = |r: &CompiledRule| lists.iter().all(|l| l.iter().any(|o| std::ptr::eq(*o, r)));
+    let changes: Vec<&CompiledRule> = first
+        .iter()
+        .copied()
+        .filter(|r| r.headers.is_some() && everywhere(r))
+        .collect();
+    let respond = first
+        .iter()
+        .copied()
+        .find(|r| r.respond.is_some() && everywhere(r));
+    if let (Some(r), Some(_)) = (respond, route) {
+        return Err(Blocked::by(BlockReason::RouteConflict, &r.id));
+    }
     Ok(Decision {
-        rule: route_rule.unwrap_or(first[0]),
+        rule: respond.or(route_rule).unwrap_or(first[0]),
         matched,
+        changes,
+        respond,
         route,
         allow_private,
         unscannable,
@@ -245,6 +264,10 @@ pub struct Verdict<'e> {
     pub route: Option<&'e CompiledRoute>,
     /// A matching allow that blocks bodies that cannot be scanned.
     pub unscannable: Option<&'e CompiledRule>,
+    /// Allows whose header changes apply, in rule order (see [`apply_changes`]).
+    pub changes: Vec<&'e CompiledRule>,
+    /// An allow that answers the request with a fixed response instead of sending it.
+    pub respond: Option<&'e CompiledRule>,
     /// Whether internal addresses may be reached: only when the rules of every reading of the
     /// path allow it, which may be more than `rule` says.
     allow_private: bool,
@@ -275,6 +298,21 @@ impl Verdict<'_> {
                 tls: head.tls,
                 path_and_query: std::borrow::Cow::Borrowed(head.path_and_query),
             },
+        }
+    }
+}
+
+/// Applies the header changes of a verdict, in rule order: removals, then values set (replacing
+/// every header of that name). Header names are lower case.
+pub fn apply_changes(verdict: &Verdict<'_>, headers: &mut Vec<(String, Vec<u8>)>) {
+    for rule in &verdict.changes {
+        let Some(changes) = &rule.headers else {
+            continue;
+        };
+        headers.retain(|(n, _)| !changes.remove.iter().any(|r| r.eq_ignore_ascii_case(n)));
+        for (name, value) in &changes.set {
+            headers.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
+            headers.push((name.clone(), value.as_bytes().to_vec()));
         }
     }
 }
@@ -554,6 +592,10 @@ impl Effective {
             Ok(d) => (d.route, d.allow_private, d.unscannable),
             Err(_) => (None, false, None),
         };
+        let (changes, respond) = match &decided {
+            Ok(d) => (d.changes.clone(), d.respond),
+            Err(_) => (vec![], None),
+        };
         let matched: Vec<&CompiledRule> = match &decided {
             Ok(d) => d.matched.clone(),
             Err(_) => vec![],
@@ -588,8 +630,9 @@ impl Effective {
         }
         if let Some(rw) = owner.rule() {
             let refuse = || Err(Blocked::by(BlockReason::RewriteRequired, &rw.id));
-            // Validation keeps routes off owned requests; never send one elsewhere.
-            if route.is_some() {
+            // Validation keeps routes and responses off owned requests; never send one elsewhere
+            // or answer it in the broker's place.
+            if route.is_some() || respond.is_some() {
                 return refuse();
             }
             // Monitor mode would neither rewrite nor inject consistently.
@@ -616,6 +659,8 @@ impl Effective {
                 rewrite: Some(rw),
                 route: None,
                 unscannable,
+                changes,
+                respond: None,
                 allow_private,
             });
         }
@@ -627,6 +672,8 @@ impl Effective {
                 rewrite: None,
                 route,
                 unscannable,
+                changes,
+                respond,
                 allow_private,
             }),
             // Monitor relaxes the rules for ports 80 and 443 only; other ports stay enforced.
@@ -638,6 +685,8 @@ impl Effective {
                     rewrite: None,
                     route: None,
                     unscannable: None,
+                    changes: vec![],
+                    respond: None,
                     allow_private: false,
                 })
             }

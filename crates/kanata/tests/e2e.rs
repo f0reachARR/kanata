@@ -83,6 +83,10 @@ route = { to = "https://localhost/cache", allow_private = true, assertion = true
 name = "plain"
 hosts = ["plain.test"]
 route = { to = "http://127.0.0.1/mirror", allow_private = true }
+headers = { set = { "x-team" = "a" }, remove = ["cookie"] }
+[[rulesets.routes.allow]]
+hosts = ["old.test"]
+respond = { status = 301, headers = { location = "https://registry.test/" }, body = "moved" }
 [[rulesets.routes.allow]]
 name = "public-only"
 hosts = ["public.test"]
@@ -372,6 +376,26 @@ async fn sends_routed_requests_to_their_target() {
     .await;
     assert_eq!(reply.status, 200, "{:?}", reply.body);
     assert!(reply.body["headers"].get("upgrade").is_none());
+
+    // A rule's fixed response answers without sending anything.
+    let reply = send(env.http(), None, "old.test", "GET", "/x", &[], "").await;
+    assert_eq!(reply.status, 301);
+    assert_eq!(reply.headers["location"], "https://registry.test/");
+    assert_eq!(reply.body, "moved");
+
+    // Header changes of the matching rule apply before the request is sent.
+    let reply = send(
+        env.http(),
+        None,
+        "plain.test",
+        "GET",
+        "/echo",
+        &[("cookie", "a=b"), ("x-team", "client")],
+        "",
+    )
+    .await;
+    assert_eq!(reply.body["headers"]["x-team"], "a");
+    assert!(reply.body["headers"].get("cookie").is_none());
 
     // A plain HTTP target gets its own name in Host.
     let reply = send(env.http(), None, "plain.test", "GET", "/echo", &[], "").await;
