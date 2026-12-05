@@ -55,6 +55,30 @@ fn address(answer: &Message) -> IpAddr {
     }
 }
 
+/// Starts a TLS handshake with `sni` (none when `None`) and checks that the proxy closes the
+/// connection instead of answering it.
+async fn tls_closed(at: SocketAddr, sni: Option<&str>) {
+    let tcp = tokio::net::TcpStream::connect(at).await.unwrap();
+    let mut config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(rustls::RootCertStore::empty())
+    .with_no_client_auth();
+    config.enable_sni = sni.is_some();
+    let name = sni.unwrap_or("unsent.example").to_string();
+    let handshake = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
+        .connect(name.try_into().unwrap(), tcp)
+        .await;
+    let error = handshake.expect_err("the handshake must not complete");
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::UnexpectedEof,
+        "closed, not answered: {error}"
+    );
+}
+
 #[tokio::test]
 async fn names_connections_by_fake_addresses() {
     let dir = tempfile::tempdir().unwrap();
@@ -137,25 +161,8 @@ audit = "{{dir}}/audit.jsonl"
     assert_eq!(reply.body["reason"], "dns-host-mismatch");
 
     // TLS naming another host in the SNI: closed after the ClientHello, with both names logged.
-    let tcp = tokio::net::TcpStream::connect((web, running.https[0].port()))
-        .await
-        .unwrap();
-    let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(rustls::RootCertStore::empty())
-    .with_no_client_auth();
-    let handshake = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
-        .connect("other.example".try_into().unwrap(), tcp)
-        .await;
-    let error = handshake.expect_err("the handshake must not complete");
-    assert_eq!(
-        error.kind(),
-        std::io::ErrorKind::UnexpectedEof,
-        "closed, not answered: {error}"
-    );
+    let at = SocketAddr::new(web, running.https[0].port());
+    tls_closed(at, Some("other.example")).await;
     let log = std::fs::read_to_string(dir.path().join("requests.jsonl")).unwrap();
     let record = log
         .lines()
@@ -167,6 +174,16 @@ audit = "{{dir}}/audit.jsonl"
         record.contains("\"reason\":\"dns-host-mismatch\""),
         "{record}"
     );
+
+    // TLS without SNI: no certificate to answer with, so closed too.
+    tls_closed(at, None).await;
+    let log = std::fs::read_to_string(dir.path().join("requests.jsonl")).unwrap();
+    let record = log
+        .lines()
+        .find(|l| l.contains("\"reason\":\"no-sni\""))
+        .unwrap_or_else(|| panic!("no record of the missing SNI:\n{log}"));
+    assert!(record.contains("\"kind\":\"blocked\""), "{record}");
+    assert!(record.contains("\"host\":\"web.example\""), "{record}");
 
     // An address of the range that was never given out.
     let unknown = SocketAddr::new("127.100.200.200".parse().unwrap(), running.http[0].port());

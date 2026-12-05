@@ -23,8 +23,6 @@ use crate::settings;
 const LEAF_VALIDITY: Duration = Duration::from_secs(7 * 86400);
 const LEAF_REUSE: Duration = Duration::from_secs(5 * 86400);
 const LEAF_CACHE: usize = 4096;
-/// The name used when the client sends no SNI (the request is then refused over HTTP).
-const NO_SNI_NAME: &str = "kanata.invalid";
 
 pub struct Ca {
     issuer: Issuer<'static, KeyPair>,
@@ -149,10 +147,8 @@ pub struct Resolver(pub Arc<Ca>);
 
 impl ResolvesServerCert for Resolver {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        let name = hello
-            .server_name()
-            .unwrap_or(NO_SNI_NAME)
-            .to_ascii_lowercase();
+        // The proxy closes connections without SNI before the handshake.
+        let name = hello.server_name()?.to_ascii_lowercase();
         match self.0.certificate(&name) {
             Ok(key) => Some(key),
             Err(error) => {

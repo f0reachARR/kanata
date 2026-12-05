@@ -115,7 +115,7 @@ Blocked requests are answered with this JSON and the header `x-kanata-reason`:
 | Code | Status | Why |
 | --- | --- | --- |
 | `not-allowed`, `path-denied`, `bad-path` | 403 | Traffic rules |
-| `no-sni`, `sni-host-mismatch` | 403 | No SNI, or SNI and Host disagree |
+| `no-sni`, `sni-host-mismatch` | 403 | No SNI (the proxy closes such connections, see below), or SNI and Host disagree |
 | `placeholder-to-unbound-host` | 403 | A placeholder sent where it is not injected |
 | `client-unknown`, `client-expired` | 403 | The source matches no client, or it expired |
 | `private-address` | 403 | The name resolves to an internal address |
@@ -133,6 +133,7 @@ Besides `allowed`, `monitored` and `blocked`, request records have the decisions
 giving a value).
 
 Connections refused without an answer over HTTP are logged as connection records with the kind
-`blocked`: ports other than 80 and 443 have no HTTP to answer on, and a TLS connection whose SNI
-names another host than the fake-ip name (`dns-host-mismatch`) is closed after the ClientHello
-on every port, with the fake-ip name as `host` and the SNI as `sni`.
+`blocked`: ports other than 80 and 443 have no HTTP to answer on. TLS connections are closed
+after the ClientHello on every port when they send no SNI (`no-sni`, or the reason the
+connection was already refused for) or when the SNI names another host than the fake-ip name
+(`dns-host-mismatch`, with the fake-ip name as `host` and the SNI as `sni`).

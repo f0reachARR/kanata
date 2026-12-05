@@ -5,7 +5,8 @@
 //! relay `tunnel` connections; otherwise read the first bytes. TLS is either relayed without
 //! decrypting (`passthrough`, decided by SNI) or decrypted with a certificate for the SNI; plain
 //! bytes are read as HTTP. Connections that are refused are still answered over HTTP when
-//! possible so that the client sees the reason.
+//! possible so that the client sees the reason; TLS without SNI, or with an SNI that is not the
+//! fake-ip name, is closed after the ClientHello.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -297,6 +298,17 @@ async fn handle(
         sni = tokio::time::timeout(timeout, read_client_hello(&mut stream, &mut buf))
             .await
             .context("TLS handshake timed out")??;
+        // Without SNI there is no name to issue a certificate for, so a refusal could not be
+        // answered over HTTP to a client that checks it: close, on every port.
+        if sni.is_none() {
+            let b = blocked
+                .clone()
+                .unwrap_or_else(|| Blocked::new(BlockReason::NoSni));
+            app.metrics
+                .request(Decision::Blocked, Some(b.reason.into()));
+            app.logger.connection(refused(dns_name.as_deref(), &b));
+            return Ok(());
+        }
         if blocked.is_none()
             && let (Some(effective), Some(name)) = (&effective, &sni)
         {
