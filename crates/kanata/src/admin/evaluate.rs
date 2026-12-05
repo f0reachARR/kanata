@@ -52,7 +52,14 @@ pub(super) async fn validate(
     };
     let (snapshot, mut report) = compile(&config, &app.policy_settings);
     diff_warnings(current, &config, &mut report);
-    let affected = snapshot.map(|s| base.affected(&s)).unwrap_or_default();
+    let (affected, growth) = snapshot
+        .map(|s| {
+            (
+                base.affected(&s),
+                base.reach_growth(&s, &app.policy_settings),
+            )
+        })
+        .unwrap_or_default();
     let status = if report.is_ok() {
         StatusCode::OK
     } else {
@@ -64,6 +71,7 @@ pub(super) async fn validate(
             "errors": report.errors,
             "warnings": report.warnings,
             "affected_clients": affected,
+            "reach_growth": growth,
         })),
     )
         .into_response())
@@ -321,6 +329,23 @@ fn evaluation(
         }
     }
     out
+}
+
+/// `GET /v1/clients/{name}/reach`: where each of the client's secrets may be written.
+pub(super) async fn reach(State(app): State<Arc<App>>, UrlPath(name): UrlPath<String>) -> Answer {
+    let snapshot = app.snapshot();
+    let client = snapshot
+        .client(&name)
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, format!("no client named {name:?}")))?;
+    Ok(with_etag(
+        Json(json!({
+            "client": name,
+            "generation": snapshot.generation,
+            "reach": client.effective.reach(),
+        }))
+        .into_response(),
+        snapshot.generation,
+    ))
 }
 
 pub(super) async fn effective(

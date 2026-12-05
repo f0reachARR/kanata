@@ -202,8 +202,8 @@ pub fn document() -> Value {
             "summary": "Validate a configuration or one change without applying it",
             "requestBody": json_body(schema_ref("ValidateInput")),
             "responses": {
-                "200": ok("No errors.", object("`errors`, `warnings` and `affected_clients`")),
-                "422": ok("Errors.", object("`errors`, `warnings` and `affected_clients`")),
+                "200": ok("No errors.", object("`errors`, `warnings`, `affected_clients` and `reach_growth`")),
+                "422": ok("Errors.", object("`errors`, `warnings`, `affected_clients` and `reach_growth`")),
             },
         }}),
     );
@@ -224,9 +224,22 @@ pub fn document() -> Value {
         json!({
             "parameters": [param("name", "path", "The client (or `~<address>`).", json!({ "type": "string" }))],
             "get": {
-                "summary": "The rules in effect for a client, in evaluation order",
+                "summary": "The rules in effect for a client",
                 "responses": {
                     "200": ok("Rules with their origin and `ineffective`.", object("`client`, `generation`, `effective`")),
+                    "404": error("No such client."),
+                },
+            },
+        }),
+    );
+    path(
+        "/v1/clients/{name}/reach",
+        json!({
+            "parameters": [param("name", "path", "The client (or `~<address>`).", json!({ "type": "string" }))],
+            "get": {
+                "summary": "Where each of the client's secrets may be written, and its routes",
+                "responses": {
+                    "200": ok("The reach.", object("`client`, `generation`, `reach` (`secrets`, `routes`)")),
                     "404": error("No such client."),
                 },
             },

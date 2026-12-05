@@ -251,6 +251,41 @@ async fn validates_evaluates_and_shows_effective_rules() {
         reply.body["effective"]["rules"][0]["id"],
         "guard/allow/local"
     );
+    // The reach: no secrets yet; a configuration that injects one says where it would go.
+    let reply = admin.get("/v1/clients/me/reach").await.unwrap();
+    assert_eq!(reply.body["reach"]["secrets"], json!([]), "{}", reply.body);
+    let config = json!({
+        "api_version": "v1",
+        "secret_sources": { "b": { "type": "grpc", "endpoint": "unix:/nonexistent/broker.sock" } },
+        "secrets": { "k": { "source": "b", "ref": "key" } },
+        "rulesets": {
+            "guard": { "allow": [{ "name": "local", "hosts": ["localhost"], "allow_private": true }] },
+            "api": {
+                "slots": { "key": { "placeholder": "k-{id}" } },
+                "inject": [{ "slot": "key", "hosts": ["api.example.com"], "header": "x-api-key" }]
+            }
+        },
+        "profiles": { "p": { "rulesets": ["guard", "api"], "secrets": { "api.key": "k" } } },
+        "clients": [{ "name": "me", "source": "127.0.0.1/32", "profile": "p" }]
+    });
+    let reply = admin
+        .request(
+            "POST",
+            "/v1/validate",
+            &[],
+            Some(json!({ "config": config })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        reply.body["reach_growth"][0]["secret"], "k",
+        "{}",
+        reply.body
+    );
+    assert_eq!(
+        reply.body["reach_growth"][0]["added"][0]["hosts"],
+        json!(["api.example.com"])
+    );
     let reply = admin.get("/v1/capabilities").await.unwrap();
     assert!(
         reply.body["features"]

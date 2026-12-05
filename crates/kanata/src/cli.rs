@@ -210,6 +210,37 @@ pub fn print_report(body: &Value) -> bool {
     for w in list("warnings") {
         eprintln!("warning: {}", describe(&w));
     }
+    for g in body
+        .get("reach_growth")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let hosts: Vec<String> = g["added"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|d| {
+                let hosts: Vec<&str> = d["hosts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                format!(
+                    "{} ({})",
+                    hosts.join(" "),
+                    d["via"].as_str().unwrap_or_default()
+                )
+            })
+            .collect();
+        eprintln!(
+            "reach grows: secret {} of client {} also goes to {}",
+            g["secret"].as_str().unwrap_or_default(),
+            g["client"].as_str().unwrap_or_default(),
+            hosts.join(", ")
+        );
+    }
     if let Some(a) = body.get("affected_clients").and_then(Value::as_array) {
         let names: Vec<&str> = a.iter().filter_map(Value::as_str).collect();
         eprintln!(

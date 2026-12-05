@@ -1,7 +1,8 @@
 # Design: stacked rules, routes to a cache, and assertions
 
-Status: proposal. Steps 1 and 2 of the plan (routes without assertions, stacked rules) are
-implemented, as [configuration.md](../configuration.md) describes; the rest is not. Existing
+Status: proposal. Steps 1 to 3 of the plan (routes without assertions, stacked rules, secret
+reach) are implemented, as [configuration.md](../configuration.md) and [api.md](../api.md)
+describe; the rest is not. Existing
 configurations and the broker protocol need not stay compatible: rules, rewrite kinds and broker
 messages may be replaced. The user documentation ([configuration.md](../configuration.md),
 [deployment.md](../deployment.md)) describes the current behavior.
@@ -168,7 +169,7 @@ secret signing-key
   └─ broker hmac → api.example.com:443
 ```
 
-It is shown by `kanata flow CLIENT` and the admin API, and `kanata diff` reports secrets whose
+It is shown by `kanata reach CLIENT` and the admin API (`GET /v1/clients/{name}/reach`), and `kanata diff` reports secrets whose
 reach grows. Routes forward the client's headers as sent, which may include the client's own
 credentials; the output says so for every route.
 
@@ -262,7 +263,7 @@ Changes to [deployment.md](../deployment.md#invariants):
 
 1. `route` without real values (done).
 2. Stacked rules, replacing `rules`, with the checks above.
-3. Secret reach: computation, `kanata flow`, the admin API (`openapi.rs`), `diff`.
+3. Secret reach: computation, `kanata reach`, the admin API (`openapi.rs`), `diff`.
 4. `via_routes`, with TLS enforced.
 5. Assertions: signing, keys, JWKS through the admin API and CLI, removal of client-sent
    headers, the specification and test vectors. The cache server can start here.

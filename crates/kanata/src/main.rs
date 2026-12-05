@@ -87,6 +87,8 @@ enum Command {
     },
     /// Show the rules in effect for a client (their order does not change decisions).
     Effective { client: String },
+    /// Show where each of a client's secrets may be written, and its routes.
+    Reach { client: String },
     /// Show recent requests.
     Logs {
         #[arg(long)]
@@ -212,6 +214,11 @@ fn main() -> Result<()> {
             .map(|_| true),
             Command::Effective { client: c } => {
                 cli::show(&admin()?, &format!("/v1/clients/{}/effective", segment(&c)))
+                    .await
+                    .map(|_| true)
+            }
+            Command::Reach { client: c } => {
+                cli::show(&admin()?, &format!("/v1/clients/{}/reach", segment(&c)))
                     .await
                     .map(|_| true)
             }

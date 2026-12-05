@@ -58,14 +58,18 @@ applying; a stale `If-Match` fails with 412 as it would without it. In `static` 
 A successful change returns:
 
 ```json
-{ "generation": 13, "report": { "errors": [], "warnings": [] }, "affected_clients": ["ws-12"], "dry_run": false }
+{ "generation": 13, "report": { "errors": [], "warnings": [] }, "affected_clients": ["ws-12"],
+  "reach_growth": [], "dry_run": false }
 ```
+
+`reach_growth` lists, per client and secret, the destinations a secret's real value gains with
+the change (see the reach below). Callers may require confirmation when it is not empty.
 
 ## Checking before changing
 
 `POST /v1/validate` validates a whole configuration (`{"config": {...}}`) or one change
 (`{"kind": "rulesets", "name": "guard", "resource": {...}}`, `"resource": null` to delete) and
-returns `errors`, `warnings` and `affected_clients`. Warnings carry the rule, the related rule
+returns `errors`, `warnings`, `affected_clients` and `reach_growth`. Warnings carry the rule, the related rule
 and the affected clients and profiles as data.
 
 `POST /v1/evaluate` tells what would happen to a request, without fetching any secret:
@@ -84,6 +88,15 @@ the target of a routed request) and the planned injections with the chosen secre
 `GET /v1/clients/{name}/effective` returns the rules in effect for a client (their order does not
 change decisions), with their origin (`ruleset`, `index`, `derived_from`) and `ineffective` for
 allows that a deny always overrides. The evaluation lists every matching allow in `matched`.
+
+`GET /v1/clients/{name}/reach` (`kanata reach CLIENT`) tells where each of the client's secrets
+may be written, from the configuration alone: for each secret, the inject rules (`via: inject`)
+and rewrite rules (`via: rewrite`, through the broker) with their hosts, ports, methods and paths,
+whether plain HTTP is included, the assignment conditions (`when`) under which it is the secret
+chosen, and `denied` when a deny covers every such request. It is an upper bound: other denies
+and restrict rules may block more. It also lists the client's routes (`routes`), whose targets
+get the client's headers as sent, including credentials the client holds itself. Names only: the
+values never appear.
 
 ## Secrets and placeholders
 

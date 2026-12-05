@@ -93,6 +93,7 @@ const CAPABILITIES: &[&str] = &[
     "validate",
     "evaluate",
     "effective",
+    "reach",
     "history",
     "openapi",
     "admin.mtls",
@@ -112,7 +113,7 @@ pub use listen::{Peer, TlsListener, serve, serve_tls};
 pub use placeholders::RegisterInput;
 
 use config::{delete_resource, get_config, get_resource, list_resources, put_config, put_resource};
-use evaluate::{effective, evaluate, validate};
+use evaluate::{effective, evaluate, reach, validate};
 use history::{history, history_version, nodes, rollback};
 use logs::logs;
 use placeholders::{list_placeholders, register_placeholder};
@@ -137,6 +138,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/v1/rollback", post(rollback))
         .route("/v1/nodes", get(nodes))
         .route("/v1/clients/{name}/effective", get(effective))
+        .route("/v1/clients/{name}/reach", get(reach))
         .route(
             "/v1/placeholders",
             get(list_placeholders).post(register_placeholder),

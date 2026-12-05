@@ -108,6 +108,7 @@ Clients must trust the proxy's CA (`http://proxy.internal/ca.pem`).
 | `kanata apply FILE` | Apply a configuration (managed mode), `--dry-run` to only check |
 | `kanata eval --client C URL` | Evaluate a request without sending it |
 | `kanata effective CLIENT` | Show a client's rules, with their origins and allows that never take effect |
+| `kanata reach CLIENT` | Show where each of a client's secrets may be written, and its routes |
 | `kanata logs [-f]` | Show recent requests (`--client`, `--decision`) |
 | `kanata secrets [refresh NAME]` | Show the state of secrets, or drop a cached value |
 | `kanata placeholders`, `history`, `rollback` | Placeholders, configuration history, rollback |

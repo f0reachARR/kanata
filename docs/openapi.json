@@ -431,7 +431,7 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "description": "`errors`, `warnings` and `affected_clients`"
+                  "description": "`errors`, `warnings`, `affected_clients` and `reach_growth`"
                 }
               }
             },
@@ -442,7 +442,7 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "description": "`errors`, `warnings` and `affected_clients`"
+                  "description": "`errors`, `warnings`, `affected_clients` and `reach_growth`"
                 }
               }
             },
@@ -502,7 +502,7 @@
         }
       ],
       "get": {
-        "summary": "The rules in effect for a client, in evaluation order",
+        "summary": "The rules in effect for a client",
         "responses": {
           "200": {
             "content": {
@@ -514,6 +514,45 @@
               }
             },
             "description": "Rules with their origin and `ineffective`."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "No such client."
+          }
+        }
+      }
+    },
+    "/v1/clients/{name}/reach": {
+      "parameters": [
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "description": "The client (or `~<address>`).",
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "get": {
+        "summary": "Where each of the client's secrets may be written, and its routes",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "`client`, `generation`, `reach` (`secrets`, `routes`)"
+                }
+              }
+            },
+            "description": "The reach."
           },
           "404": {
             "content": {
@@ -2054,6 +2093,13 @@
               "type": "string"
             }
           },
+          "reach_growth": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReachGrowth"
+            },
+            "description": "Destinations that clients' secrets gain with the change."
+          },
           "dry_run": {
             "type": "boolean"
           }
@@ -2062,9 +2108,124 @@
           "generation",
           "report",
           "affected_clients",
+          "reach_growth",
           "dry_run"
         ],
         "description": "The result of a (possibly dry-run) change."
+      },
+      "ReachGrowth": {
+        "type": "object",
+        "properties": {
+          "client": {
+            "type": "string"
+          },
+          "secret": {
+            "type": "string"
+          },
+          "added": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Destination"
+            }
+          }
+        },
+        "required": [
+          "client",
+          "secret",
+          "added"
+        ],
+        "description": "Destinations a secret gained from one configuration to the next, for one client."
+      },
+      "Destination": {
+        "type": "object",
+        "properties": {
+          "via": {
+            "$ref": "#/components/schemas/Via"
+          },
+          "rule": {
+            "type": "string",
+            "description": "The inject or rewrite rule (and, for `route`, the routed rule after `->`)."
+          },
+          "slot": {
+            "type": "string",
+            "description": "`<ruleset>.<slot>`."
+          },
+          "hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "ports": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "uint16",
+              "minimum": 0,
+              "maximum": 65535
+            }
+          },
+          "methods": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "plaintext": {
+            "type": "boolean",
+            "description": "Also over plain HTTP."
+          },
+          "when": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "The assignment conditions under which this secret is the one chosen."
+          },
+          "denied": {
+            "type": "boolean",
+            "description": "A deny covers every request of the rule: the secret never goes there."
+          }
+        },
+        "required": [
+          "via",
+          "rule",
+          "slot",
+          "hosts",
+          "ports",
+          "methods",
+          "paths",
+          "plaintext",
+          "when",
+          "denied"
+        ],
+        "description": "One place a secret may be written to."
+      },
+      "Via": {
+        "oneOf": [
+          {
+            "type": "string",
+            "const": "inject",
+            "description": "Written by an inject rule into requests to its hosts."
+          },
+          {
+            "type": "string",
+            "const": "route",
+            "description": "Written by an inject rule with `via_routes` into requests sent to a route's target."
+          },
+          {
+            "type": "string",
+            "const": "rewrite",
+            "description": "Given to the broker of a rewrite rule, which writes it into the requests it owns."
+          }
+        ],
+        "description": "How a secret reaches a destination."
       },
       "ValidateInput": {
         "type": "object",

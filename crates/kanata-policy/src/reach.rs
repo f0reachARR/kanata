@@ -1,0 +1,430 @@
+//! Where each secret's real value can go, computed from the configuration alone.
+//!
+//! The reach is an upper bound: a destination is listed when an inject or rewrite rule may write
+//! the secret there, even if a deny or restrict rule blocks every such request (those are marked
+//! `denied` when a single deny covers the rule). Real values never appear here, only names.
+
+use std::collections::BTreeMap;
+
+use serde::Serialize;
+
+use crate::compile::{Effective, Snapshot};
+use crate::config::{Action, AssignmentEntry};
+use crate::host::list_covers;
+use crate::path;
+
+/// How a secret reaches a destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Via {
+    /// Written by an inject rule into requests to its hosts.
+    Inject,
+    /// Written by an inject rule with `via_routes` into requests sent to a route's target.
+    Route,
+    /// Given to the broker of a rewrite rule, which writes it into the requests it owns.
+    Rewrite,
+}
+
+/// One place a secret may be written to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+pub struct Destination {
+    pub via: Via,
+    /// The inject or rewrite rule (and, for `route`, the routed rule after `->`).
+    pub rule: String,
+    /// `<ruleset>.<slot>`.
+    pub slot: String,
+    pub hosts: Vec<String>,
+    pub ports: Vec<u16>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub methods: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    /// Also over plain HTTP.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub plaintext: bool,
+    /// The assignment conditions under which this secret is the one chosen.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub when: BTreeMap<String, String>,
+    /// A deny covers every request of the rule: the secret never goes there.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub denied: bool,
+}
+
+impl Destination {
+    /// The same place, whatever the rules are named (to compare two configurations).
+    fn same_place(&self, other: &Destination) -> bool {
+        self.via == other.via
+            && self.hosts == other.hosts
+            && self.ports == other.ports
+            && self.methods == other.methods
+            && self.paths == other.paths
+            && self.plaintext == other.plaintext
+    }
+}
+
+/// Where one secret may go.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+pub struct SecretReach {
+    pub secret: String,
+    pub destinations: Vec<Destination>,
+}
+
+/// A route of the client: the client's headers, including any credentials it holds, go to the
+/// target as sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+pub struct RouteReach {
+    pub rule: String,
+    pub hosts: Vec<String>,
+    pub to: String,
+}
+
+/// The reach of one client or profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+pub struct Reach {
+    pub secrets: Vec<SecretReach>,
+    pub routes: Vec<RouteReach>,
+}
+
+/// Destinations a secret gained from one configuration to the next, for one client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+pub struct ReachGrowth {
+    pub client: String,
+    pub secret: String,
+    pub added: Vec<Destination>,
+}
+
+impl Effective {
+    /// Where each assigned secret may be written, and the client's routes.
+    pub fn reach(&self) -> Reach {
+        let mut by_secret: BTreeMap<String, Vec<Destination>> = BTreeMap::new();
+        let denied =
+            |hosts: &[String], ports: &[u16], methods: &[String], patterns: &[Vec<String>]| {
+                self.rules.iter().any(|d| {
+                    d.action == Action::Deny
+                        && d.unless.is_none()
+                        && list_covers(&d.hosts, hosts)
+                        && ports.iter().all(|p| d.ports.contains(p))
+                        && (d.methods.is_empty()
+                            || (!methods.is_empty()
+                                && methods.iter().all(|m| d.methods.contains(m))))
+                        && path::patterns_cover(&d.path_patterns, patterns)
+                })
+            };
+        let mut add = |entry: &AssignmentEntry, dest: Destination| {
+            by_secret
+                .entry(entry.secret.clone())
+                .or_default()
+                .push(Destination {
+                    when: entry.when.clone(),
+                    ..dest
+                });
+        };
+        for inject in &self.injects {
+            let is_denied = denied(
+                &inject.hosts,
+                &inject.ports,
+                &inject.methods,
+                &inject.path_patterns,
+            );
+            for entry in &inject.assignment {
+                add(
+                    entry,
+                    Destination {
+                        via: Via::Inject,
+                        rule: inject.id.clone(),
+                        slot: inject.slot.clone(),
+                        hosts: inject.hosts.clone(),
+                        ports: inject.ports.clone(),
+                        methods: inject.methods.clone(),
+                        paths: inject.paths.clone(),
+                        plaintext: inject.plaintext,
+                        when: BTreeMap::new(),
+                        denied: is_denied,
+                    },
+                );
+            }
+        }
+        for rw in &self.rewrites {
+            let is_denied = denied(&rw.hosts, &[443], &[], &rw.path_patterns);
+            for entry in &rw.assignment {
+                add(
+                    entry,
+                    Destination {
+                        via: Via::Rewrite,
+                        rule: rw.id.clone(),
+                        slot: rw.slot.clone(),
+                        hosts: rw.hosts.clone(),
+                        ports: vec![443],
+                        methods: vec![],
+                        paths: rw.paths.clone(),
+                        plaintext: false,
+                        when: BTreeMap::new(),
+                        denied: is_denied,
+                    },
+                );
+            }
+        }
+        let routes = self
+            .rules
+            .iter()
+            .filter_map(|r| {
+                r.route.as_ref().map(|route| RouteReach {
+                    rule: r.id.clone(),
+                    hosts: r.hosts.clone(),
+                    to: route.to.clone(),
+                })
+            })
+            .collect();
+        Reach {
+            secrets: by_secret
+                .into_iter()
+                .map(|(secret, destinations)| SecretReach {
+                    secret,
+                    destinations,
+                })
+                .collect(),
+            routes,
+        }
+    }
+}
+
+/// The destinations each client's secrets gained from `old` to `new` (a client new in `new`
+/// gains all of its destinations).
+pub fn reach_growth(old: Option<&Snapshot>, new: &Snapshot) -> Vec<ReachGrowth> {
+    let mut out = Vec::new();
+    for client in &new.clients {
+        let before = old
+            .and_then(|o| o.client(&client.name))
+            .map(|c| c.effective.reach());
+        let after = client.effective.reach();
+        for secret in after.secrets {
+            let known: Vec<&Destination> = before
+                .as_ref()
+                .and_then(|b| b.secrets.iter().find(|s| s.secret == secret.secret))
+                .map(|s| s.destinations.iter().collect())
+                .unwrap_or_default();
+            let added: Vec<Destination> = secret
+                .destinations
+                .into_iter()
+                .filter(|d| !known.iter().any(|k| k.same_place(d)))
+                .collect();
+            if !added.is_empty() {
+                out.push(ReachGrowth {
+                    client: client.name.clone(),
+                    secret: secret.secret,
+                    added,
+                });
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compile::{DnsMode, Settings};
+    use crate::eval::{Body, Head, Placeholder};
+    use crate::testutil;
+
+    const CONFIG: &str = r#"
+api_version = "v1"
+[secret_sources.env]
+type = "env"
+[secret_sources.b]
+type = "grpc"
+endpoint = "unix:/run/broker.sock"
+[secrets.k12]
+source = "env"
+ref = "KANATA_K12"
+[secrets.kdef]
+source = "env"
+ref = "KANATA_KDEF"
+[secrets.gh]
+source = "env"
+ref = "KANATA_GH"
+[secrets.s]
+source = "b"
+ref = "claude"
+[rulesets.kintone.slots.token]
+placeholder = "kintone-{id}"
+[[rulesets.kintone.inject]]
+slot = "token"
+hosts = ["*.cybozu.com"]
+paths = ["/k/v1/**"]
+header = "x-cybozu-api-token"
+keys = { app = ["query.app"] }
+[rulesets.github.slots.token]
+placeholder = "ghp_{id}"
+[[rulesets.github.inject]]
+slot = "token"
+hosts = ["api.github.com"]
+header = "authorization"
+[[rulesets.github.inject]]
+slot = "token"
+hosts = ["uploads.github.com"]
+in = "query"
+param = "token"
+plaintext = true
+[[rulesets.github.deny]]
+hosts = ["uploads.github.com"]
+[rulesets.claude.slots.session]
+fields = { access_token = "at-{id}", refresh_token = "rt-{id}" }
+[[rulesets.claude.rewrite]]
+name = "token"
+kind = "exchange"
+slot = "session"
+hosts = ["idp.example"]
+paths = ["/oauth/token"]
+[[rulesets.cache.allow]]
+name = "via-cache"
+hosts = ["registry.example"]
+route = { to = "https://cache.internal/registry" }
+[profiles.p]
+rulesets = ["kintone", "github", "claude", "cache"]
+[profiles.p.secrets]
+"kintone.token" = [{ when = { app = "12" }, secret = "k12" }, { secret = "kdef" }]
+"github.token" = "gh"
+"claude.session" = "s"
+[[clients]]
+name = "c"
+source = "10.0.0.0/24"
+profile = "p"
+"#;
+
+    fn settings() -> Settings {
+        Settings {
+            dns_mode: DnsMode::FakeIp,
+            interception: true,
+            env_refs: vec!["KANATA_".into()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn lists_where_each_secret_goes() {
+        let e = testutil::effective(CONFIG, &settings(), "c");
+        let reach = e.reach();
+        let names: Vec<&str> = reach.secrets.iter().map(|s| s.secret.as_str()).collect();
+        assert_eq!(names, ["gh", "k12", "kdef", "s"]);
+        let gh = &reach.secrets[0].destinations;
+        assert_eq!(gh.len(), 2);
+        assert_eq!(gh[0].hosts, ["api.github.com"]);
+        assert!(!gh[0].denied);
+        // Over plain HTTP too, but every request is denied.
+        assert!(gh[1].plaintext && gh[1].denied);
+        let k12 = &reach.secrets[1].destinations[0];
+        assert_eq!(k12.when["app"], "12");
+        assert_eq!(reach.secrets[3].destinations[0].via, Via::Rewrite);
+        assert_eq!(reach.routes[0].to, "https://cache.internal/registry");
+    }
+
+    #[test]
+    fn growth_names_new_destinations_only() {
+        let old = testutil::snapshot(CONFIG, &settings());
+        let new = testutil::snapshot(
+            &CONFIG.replace(
+                "hosts = [\"api.github.com\"]",
+                "hosts = [\"api.github.com\", \"github.com\"]",
+            ),
+            &settings(),
+        );
+        assert!(reach_growth(Some(&old), &old).is_empty());
+        let growth = reach_growth(Some(&old), &new);
+        assert_eq!(growth.len(), 1);
+        assert_eq!(
+            (growth[0].client.as_str(), growth[0].secret.as_str()),
+            ("c", "gh")
+        );
+        assert_eq!(growth[0].added[0].hosts, ["api.github.com", "github.com"]);
+    }
+
+    /// A host and a path that fit patterns.
+    fn example_host(pattern: &str) -> String {
+        match pattern.strip_prefix("*.") {
+            Some(suffix) => format!("a.{suffix}"),
+            None => pattern.to_string(),
+        }
+    }
+
+    fn example_path(patterns: &[String]) -> String {
+        patterns
+            .first()
+            .map(|p| p.replace("**", "x").replace('*', "x"))
+            .unwrap_or_else(|| "/x".into())
+    }
+
+    /// Whatever the planner writes into a request is within the reach.
+    #[test]
+    fn plans_stay_within_the_reach() {
+        let e = testutil::effective(CONFIG, &settings(), "c");
+        let reach = e.reach();
+        let placeholders: Vec<Placeholder> = [
+            ("kintone.token", "kintone-AAAAAAAAAAAAAAAA"),
+            ("github.token", "ghp_BBBBBBBBBBBBBBBB"),
+        ]
+        .into_iter()
+        .map(|(slot, value)| Placeholder {
+            slot: slot.into(),
+            field: String::new(),
+            value: value.into(),
+        })
+        .collect();
+        let mut planned = 0;
+        for inject in &e.injects {
+            for host in inject.hosts.iter().map(|h| example_host(h)) {
+                for (&port, tls) in inject.ports.iter().zip([true, false]) {
+                    for app in ["12", "99"] {
+                        let ph = &placeholders
+                            .iter()
+                            .find(|p| p.slot == inject.slot)
+                            .unwrap()
+                            .value;
+                        let path = format!("{}?app={app}&token={ph}", example_path(&inject.paths));
+                        let headers = vec![
+                            (
+                                "authorization".to_string(),
+                                format!("Bearer {ph}").into_bytes(),
+                            ),
+                            ("x-cybozu-api-token".to_string(), ph.clone().into_bytes()),
+                        ];
+                        let head = Head {
+                            host: &host,
+                            sni: tls.then_some(host.as_str()),
+                            tls,
+                            port,
+                            dns_name: None,
+                            method: "GET",
+                            path_and_query: &path,
+                            headers: &headers,
+                        };
+                        let Ok(verdict) = e.check(&head) else {
+                            continue;
+                        };
+                        let Ok(plan) = e.plan(&head, &verdict, Body::Empty, &placeholders) else {
+                            continue;
+                        };
+                        for item in &plan.items {
+                            planned += 1;
+                            let secret = reach
+                                .secrets
+                                .iter()
+                                .find(|s| s.secret == item.secret)
+                                .unwrap_or_else(|| panic!("{} has no reach", item.secret));
+                            assert!(
+                                secret.destinations.iter().any(|d| {
+                                    crate::host::host_matches(&host, &d.hosts)
+                                        && d.ports.contains(&port)
+                                        && (tls || d.plaintext)
+                                }),
+                                "{} written to {host}:{port} outside its reach",
+                                item.secret
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(planned > 0);
+    }
+}
