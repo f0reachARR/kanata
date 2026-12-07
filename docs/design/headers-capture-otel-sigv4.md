@@ -309,8 +309,9 @@ secrets = { "aws.creds" = "aws-team-a" }
   with its cache, `max_stale` and audit, and the broker is a stateless signer. The reach lists
   the secret with `via: broker`.
 - Runs last, after header changes, routes and injection, on the request as it will be sent.
-- Does not own: a request the rule does not match (another host) goes out with the client's
-  placeholder signature, which AWS refuses. Nothing leaks, but it fails late.
+- Does not own: a request to another host carries the placeholder and is refused by kanata
+  (`placeholder-to-unbound-host`); one to a listed host outside the rule's ports or paths goes
+  out with the client's placeholder signature, which AWS refuses. Nothing leaks.
 - Gaps: unread bodies (gap 1) and placeholders (gap 2).
 
 Decision: **B**, for credentials from kanata's existing sources and a broker without state. A
@@ -367,8 +368,8 @@ placeholder alphabet) without validating its length.
 
 ### Limits
 
-Broker rules and sign rules share the per-client limits of sign rewrites: by default 32 at a
-time, 100 per second, burst 200. Busy S3 clients may exceed them (`rate-limited`), so they are
+Broker rules use the per-client limits of sign rewrites, counted separately from them: by
+default 32 at a time, 100 per second, burst 200. Busy S3 clients may exceed them (`rate-limited`), so they are
 settings (decided and implemented): `limits.sign_rate`, `limits.sign_burst`,
 `limits.sign_concurrency`, and likewise `limits.exchange_*` for exchanges.
 
