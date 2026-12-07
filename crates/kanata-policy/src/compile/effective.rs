@@ -432,7 +432,7 @@ fn warn_overridden(
         (Some(d), true) => (
             IssueCode::DerivedRuleDenied,
             format!(
-                "derived rule {} is always denied by {}; its injection never happens",
+                "derived rule {} is always denied by {}; its injection only happens through routes to its hosts",
                 rule.id, d.id
             ),
             d,
