@@ -2,7 +2,7 @@
 //!
 //! The reach is an upper bound: a destination is listed when an inject or rewrite rule may write
 //! the secret there, even if a deny or restrict rule blocks every such request (those are marked
-//! `denied` when a single deny covers the rule). Real values never appear here, only names.
+//! `denied` when a single deny covers the rule and no route targets it). Real values never appear here, only names.
 
 use std::collections::BTreeMap;
 
@@ -45,7 +45,8 @@ pub struct Destination {
     /// The assignment conditions under which this secret is the one chosen.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub when: BTreeMap<String, String>,
-    /// A deny covers every request of the rule: the secret never goes there.
+    /// A deny covers every request of the rule and no route targets it: the secret never goes
+    /// there.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub denied: bool,
 }
@@ -97,18 +98,28 @@ impl Effective {
     /// Where each assigned secret may be written, and the client's routes.
     pub fn reach(&self) -> Reach {
         let mut by_secret: BTreeMap<String, Vec<Destination>> = BTreeMap::new();
+        // Denies apply to the host the client names, so a route to these hosts reaches them
+        // past any deny on them.
+        let routed_to = |hosts: &[String], ports: &[u16]| {
+            self.rules.iter().any(|r| {
+                r.route.as_ref().is_some_and(|route| {
+                    ports.contains(&route.port) && crate::host::host_matches(&route.host, hosts)
+                })
+            })
+        };
         let denied =
             |hosts: &[String], ports: &[u16], methods: &[String], patterns: &[Vec<String>]| {
-                self.rules.iter().any(|d| {
-                    d.action == Action::Deny
-                        && d.unless.is_none()
-                        && list_covers(&d.hosts, hosts)
-                        && ports.iter().all(|p| d.ports.contains(p))
-                        && (d.methods.is_empty()
-                            || (!methods.is_empty()
-                                && methods.iter().all(|m| d.methods.contains(m))))
-                        && path::patterns_cover(&d.path_patterns, patterns)
-                })
+                !routed_to(hosts, ports)
+                    && self.rules.iter().any(|d| {
+                        d.action == Action::Deny
+                            && d.unless.is_none()
+                            && list_covers(&d.hosts, hosts)
+                            && ports.iter().all(|p| d.has_port(*p))
+                            && (d.methods.is_empty()
+                                || (!methods.is_empty()
+                                    && methods.iter().all(|m| d.methods.contains(m))))
+                            && path::patterns_cover(&d.path_patterns, patterns)
+                    })
             };
         let mut add = |entry: &AssignmentEntry, dest: Destination| {
             by_secret
@@ -400,6 +411,46 @@ profile = "p"
         assert_eq!(growth[0].added[0].hosts, ["uploads.github.com"]);
     }
 
+    /// A route to a denied inject host reaches it: denies apply to the host the client names.
+    #[test]
+    fn routes_reach_past_denies_on_their_target() {
+        let routed = CONFIG.replace(
+            "[profiles.p]",
+            "[[rulesets.cache.allow]]\nname = \"to-uploads\"\nhosts = [\"other.example\"]\n\
+             route = { to = \"https://uploads.github.com\" }\n[profiles.p]",
+        );
+        let e = testutil::effective(&routed, &settings(), "c");
+        let gh = &e.reach().secrets[0].destinations;
+        assert!(gh[1].hosts == ["uploads.github.com"] && !gh[1].denied);
+        // The plan does write the value there.
+        let ph = Placeholder {
+            slot: "github.token".into(),
+            field: String::new(),
+            value: "ghp_BBBBBBBBBBBBBBBB".into(),
+        };
+        let path = format!("/x?token={}", ph.value);
+        let head = Head {
+            host: "other.example",
+            sni: Some("other.example"),
+            tls: true,
+            port: 443,
+            dns_name: None,
+            method: "GET",
+            path_and_query: &path,
+            headers: &[],
+        };
+        let verdict = e.check(&head).unwrap();
+        let plan = e
+            .plan(&head, &verdict, Body::Empty, std::slice::from_ref(&ph))
+            .unwrap();
+        assert_eq!(plan.items.len(), 1);
+        let growth = reach_growth(
+            Some(&testutil::snapshot(CONFIG, &settings())),
+            &testutil::snapshot(&routed, &settings()),
+        );
+        assert_eq!(growth[0].added[0].hosts, ["uploads.github.com"]);
+    }
+
     /// A host and a path that fit patterns.
     fn example_host(pattern: &str) -> String {
         match pattern.strip_prefix("*.") {
@@ -481,7 +532,8 @@ profile = "p"
                                 .unwrap_or_else(|| panic!("{} has no reach", item.secret));
                             assert!(
                                 secret.destinations.iter().any(|d| {
-                                    crate::host::host_matches(&to.host, &d.hosts)
+                                    !d.denied
+                                        && crate::host::host_matches(&to.host, &d.hosts)
                                         && d.ports.contains(&to.port)
                                         && (to.tls || d.plaintext)
                                 }),
