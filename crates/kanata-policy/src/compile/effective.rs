@@ -202,7 +202,12 @@ fn manual_rule(
         index: Some(index),
         derived_from: vec![],
         hosts: hosts.iter().map(|h| h.to_ascii_lowercase()).collect(),
-        ports: rule_ports(ports),
+        // A deny or restrict without ports applies on every port.
+        ports: if matches!(action, Action::Deny | Action::Restrict) {
+            ports.to_vec()
+        } else {
+            rule_ports(ports)
+        },
         methods: methods.iter().map(|m| m.to_ascii_uppercase()).collect(),
         paths: paths.to_vec(),
         action,

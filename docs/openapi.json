@@ -2194,7 +2194,7 @@
           },
           "denied": {
             "type": "boolean",
-            "description": "A deny covers every request of the rule: the secret never goes there."
+            "description": "A deny covers every request of the rule and no route targets it: the secret never goes\nthere."
           }
         },
         "required": [
