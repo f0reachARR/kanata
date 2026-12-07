@@ -176,7 +176,10 @@ API, the caller should check:
 1. Real values leave the proxy only in injected requests to upstreams (including route targets of
    inject rules with `via_routes`), to brokers in the steps of a rewrite, and to the broker of a
    broker rule (the values of its slots, and whatever was injected into the requests it gets):
-   never in the admin API, logs, metrics, responses to clients, assertions, or on disk.
+   never in the admin API, logs, metrics, responses to clients, assertions, or on disk. The one
+   exception is request bodies logged by `log_body`: they are what the client sent, and may
+   contain real values the client obtained elsewhere (see "Not protected"); kanata writes none
+   of its values into them.
 2. Clients reach neither the admin API, nor the secret sources, nor the proxy host's metadata
    endpoint.
 3. When the configuration cannot be used, the client is unknown, or fetching a value fails, the

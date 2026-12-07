@@ -77,6 +77,7 @@ env_refs = ["KANATA_SECRET_"]          # what `env` sources may read
 file = "/var/log/kanata/requests.jsonl"  # standard output when omitted; reopened on SIGHUP
 audit = "/var/log/kanata/audit.jsonl"
 memory = 1000                            # recent records per client for GET /v1/logs
+body_max = 16384                         # bytes of a body logged by `log_body` (at most limits.body_scan)
 
 [limits]
 body_scan = 1048576        # bodies up to this size are inspected
@@ -243,6 +244,7 @@ mode = "passthrough"
 | `headers` | allow | `{ set = { name = "value" }, remove = ["name"] }`: change the request's headers (below) |
 | `headers` | restrict | `["name", "prefix-*"]`: the only headers of the client's that go to the hosts (below) |
 | `respond` | allow | `{ status, headers, body }`: answer with this response instead of sending the request (below) |
+| `log_body` | allow | `true`: write the body the client sent into the request log (below). With several matching allows, one is enough |
 | `mode` | relay | Required. `passthrough` (relay TLS without decrypting) or `tunnel` (relay any TCP by name; needs `fake-ip`) |
 
 Relay rules are decided before HTTP is read and must not overlap other rules (a deny or restrict
@@ -279,6 +281,41 @@ headers = ["authorization", "content-type", "accept", "user-agent", "openai-*"]
   mode too, like header changes.
 - Request records name the headers removed in `stripped_headers` (names only), and `kanata eval`
   shows them.
+
+#### Logging bodies (`log_body`)
+
+```toml
+[[rulesets.anthropic.allow]]
+hosts = ["api.anthropic.com"]
+methods = ["POST"]
+paths = ["/v1/messages"]
+log_body = true
+```
+
+The first record of a request that a `log_body` allow matches has `body`: the body **as the
+client sent it** (before injection, header changes or brokers), up to `log.body_max` bytes, with
+each of the client's placeholders replaced by `<placeholder:<ruleset>.<slot>[.<field>]>`.
+
+```json
+"body": { "text": "{\"model\":...", "bytes": 16384, "truncated": true }
+```
+
+- UTF-8 is logged as `text`, anything else as `base64`. A body with `content-encoding` is not
+  logged (`"skipped": "compressed"`). Requests refused after the body was read (a placeholder sent
+  where it is not bound, say) are logged with it too.
+- When the body is inspected anyway (the client holds placeholders), the start of what was read is
+  logged. Otherwise it is read only up to `log.body_max`, and not inspected; the rest goes on as it
+  comes. Logging never changes what is injected or refused.
+- Bodies are written to the request log only: records kept in memory for `GET /v1/logs` and
+  streamed to followers keep `bytes` and `truncated` without the bytes.
+- Requests a rewrite rule owns (credential endpoints) are never logged, and a `log_body` allow
+  that may match them is refused (`log-body-rewrite`).
+- Responses are not logged.
+
+kanata writes none of its values into what it logs, but the body is the client's data: prompts,
+files, the client's own credentials, and real values the client obtained elsewhere (an API that
+echoes a value, an endpoint that issues credentials). Treat access to the request log
+accordingly.
 
 #### Header changes and fixed responses
 

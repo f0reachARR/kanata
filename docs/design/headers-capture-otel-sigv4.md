@@ -1,9 +1,17 @@
 # Design: header allowlists, body capture, OpenTelemetry export, SigV4 through a broker
 
 Status: implemented: SigV4 through a broker rule (option B), settings for the per-client
-rewrite limits, and the header allowlist, with the differences listed below. Proposed: body
-capture and OpenTelemetry export. Decisions taken: invariant 1 is relaxed only for body capture,
+rewrite limits, the header allowlist and body capture, with the differences listed below.
+Proposed: OpenTelemetry export. Decisions taken: invariant 1 is relaxed only for body capture,
 and header allowlists are per host (no per-path lists for now).
+
+Differences from this design in the body capture implementation:
+
+- The record has `text` or `base64`, not `text` with an `encoding` key.
+- `log.body_max` above `limits.body_scan` is not refused; the smaller of the two applies.
+- A body whose length is over the inspection limit is still read up to `log.body_max` to be
+  logged (it used to be passed on without reading any of it).
+- Records streamed to followers of `GET /v1/logs` leave the bytes out too.
 
 Differences from this design in the header allowlist implementation:
 
