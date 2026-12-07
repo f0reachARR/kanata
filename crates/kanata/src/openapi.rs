@@ -214,7 +214,7 @@ pub fn document() -> Value {
             "description": "A request log line is accepted as is.",
             "requestBody": json_body(schema_ref("EvalInput")),
             "responses": {
-                "200": ok("The decision.", object("`decision`, `reason`, `rule`, `connection`, `candidates`, `plan`, ...")),
+                "200": ok("The decision.", object("`decision`, `reason`, `rule`, `connection`, `stripped_headers`, `candidates`, `plan`, ...")),
                 "404": error("No such client."),
             },
         }}),

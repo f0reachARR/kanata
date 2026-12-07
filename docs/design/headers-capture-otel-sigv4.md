@@ -376,7 +376,7 @@ protocol is not kept compatible.
 
 Broker rules do not make their slots issue placeholders today. With `placeholders = true`, the
 rule's slots issue placeholders (and their `hints`), and such a placeholder may go to the requests
-the broker rule gets (its hosts, ports and paths, over TLS), like an inject rule's destinations.
+the broker rule's hosts (any port, path or method, as implemented), like an inject rule's.
 Elsewhere it is blocked with `placeholder-to-unbound-host`, as today. The secret key needs no
 placeholder: the signature made with it is thrown away, so the client may use any value (a fixed
 hint such as `AWS_SECRET_ACCESS_KEY=unused` could be documented).

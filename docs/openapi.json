@@ -470,7 +470,7 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "description": "`decision`, `reason`, `rule`, `connection`, `candidates`, `plan`, ..."
+                  "description": "`decision`, `reason`, `rule`, `connection`, `stripped_headers`, `candidates`, `plan`, ..."
                 }
               }
             },
@@ -1631,7 +1631,7 @@
             "items": {
               "type": "string"
             },
-            "description": "The client's request headers that may go to the hosts: names, or prefixes ending in `*`.\nEvery other header the client sent is removed (framing, hop-by-hop, `content-encoding`,\n`sec-websocket-*` and headers written by the client's inject rules are always kept)."
+            "description": "The client's request headers that may go to the hosts: names, or prefixes ending in `*`.\nEvery other header the client sent is removed. Always kept: framing, hop-by-hop,\n`trailer`, `content-encoding`, `sec-websocket-*`, and what the client's inject rules for\nthe host read (the header they write, their keys' headers, `content-type` for body keys or\nbody injection)."
           }
         },
         "required": [
