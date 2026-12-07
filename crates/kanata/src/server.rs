@@ -72,8 +72,11 @@ pub async fn start(settings: Settings) -> Result<Running> {
         settings.log.audit.as_ref(),
         settings.log.memory,
     )?;
+    let mut otlp_task = None;
     if let Some(otlp) = &settings.log.otlp {
-        logger = logger.with_otlp(crate::otlp::Otlp::start(otlp).context("log.otlp")?);
+        let (otlp, task) = crate::otlp::Otlp::start(otlp).context("log.otlp")?;
+        logger = logger.with_otlp(otlp);
+        otlp_task = Some(task);
     }
     let logger = Arc::new(logger);
     let upstream = upstream::Upstream::new(&settings)?;
@@ -94,6 +97,9 @@ pub async fn start(settings: Settings) -> Result<Running> {
     app.load().await?;
     app.purge_former_default_clients().await?;
     let mut tasks = Tasks::default();
+    if let Some(task) = otlp_task {
+        tasks.spawn("exporting logs over OTLP", task);
+    }
     tasks.spawn("watching the store", app.clone().watch_store());
     source::startup(&app).await?;
 

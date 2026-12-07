@@ -437,8 +437,10 @@ impl Settings {
             anyhow::bail!("dns.range6 must be an IPv6 range of /126 or larger");
         }
         if let Some(otlp) = &self.log.otlp {
-            if !(otlp.endpoint.starts_with("https://") || otlp.endpoint.starts_with("http://")) {
-                anyhow::bail!("log.otlp.endpoint must be an http:// or https:// URL");
+            if !crate::otlp::valid_endpoint(&otlp.endpoint) {
+                anyhow::bail!(
+                    "log.otlp.endpoint must be an http:// or https:// URL with a host and no query"
+                );
             }
             if otlp.queue == 0 {
                 anyhow::bail!("log.otlp.queue must be 1 or more");

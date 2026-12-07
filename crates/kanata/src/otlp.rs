@@ -1,17 +1,20 @@
 //! Export of log records to an OpenTelemetry collector (OTLP, gRPC or HTTP/protobuf).
 //!
-//! Every record written to the request or audit log is also converted into an OTLP log record
-//! with the same fields (as attributes prefixed `kanata.`). Records go through a bounded queue
-//! and are sent in batches in the background: the request path never waits for the collector,
-//! and when the queue is full records are dropped for OTLP only (the log files still have them).
+//! Every line written to the request or audit log is also queued, as it is, and converted in
+//! the background into an OTLP log record with the same fields (as attributes prefixed
+//! `kanata.`), then sent in batches. The request path only copies the line: it never waits for
+//! the collector, and when the queue is full (by records or bytes) lines are dropped for OTLP
+//! only (the log files still have them).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context as _, Result};
-use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::logs::v1::logs_service_client::LogsServiceClient;
+use opentelemetry_proto::tonic::collector::logs::v1::{
+    ExportLogsPartialSuccess, ExportLogsServiceRequest, ExportLogsServiceResponse,
+};
 use opentelemetry_proto::tonic::common::v1::{
     AnyValue, ArrayValue, InstrumentationScope, KeyValue, KeyValueList, any_value,
 };
@@ -26,6 +29,8 @@ const BATCH: usize = 512;
 /// Encoded bytes of the records of one export at most: below the 4 MiB that collectors commonly
 /// accept per gRPC message, with logged bodies of 16 KiB.
 const BATCH_BYTES: usize = 3 << 20;
+/// Bytes of lines waiting to be sent at most (with `queue` records at most).
+const QUEUE_BYTES: usize = 64 << 20;
 /// How long records wait to be sent with others.
 const FLUSH: Duration = Duration::from_secs(1);
 /// One export, connecting included.
@@ -43,7 +48,9 @@ pub struct Counters {
 
 /// The sending side: cheap to call from the request path.
 pub struct Otlp {
-    tx: mpsc::Sender<LogRecord>,
+    tx: mpsc::Sender<Vec<u8>>,
+    /// Bytes of the lines in the queue.
+    queued: Arc<AtomicUsize>,
     pub counters: Arc<Counters>,
 }
 
@@ -63,13 +70,17 @@ enum Exporter {
 }
 
 impl Otlp {
-    /// Reads the header values, prepares the client and starts sending in the background.
-    pub fn start(settings: &Settings) -> Result<Self> {
+    /// Reads the header values and prepares the client; the second value sends in the
+    /// background and runs as long as the proxy does.
+    pub fn start(settings: &Settings) -> Result<(Self, impl Future<Output = ()> + Send + 'static)> {
         let mut headers = Vec::new();
         for (name, from) in &settings.headers {
             let value = match from {
-                ValueFrom::Env(var) => std::env::var(var)
-                    .with_context(|| format!("log.otlp.headers.{name}: read ${var}"))?,
+                // Not `std::env::var`, whose error would show a value that is not UTF-8.
+                ValueFrom::Env(var) => std::env::var_os(var)
+                    .with_context(|| format!("log.otlp.headers.{name}: ${var} is not set"))?
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("log.otlp.headers.{name}: ${var} is not UTF-8"))?,
                 ValueFrom::File(path) => std::fs::read_to_string(path)
                     .with_context(|| format!("log.otlp.headers.{name}: read {}", path.display()))?
                     .trim_end()
@@ -88,7 +99,11 @@ impl Otlp {
                     tonic::transport::Endpoint::from_shared(settings.endpoint.clone())
                         .context("log.otlp.endpoint")?
                         .connect_timeout(EXPORT_TIMEOUT)
-                        .timeout(EXPORT_TIMEOUT);
+                        .timeout(EXPORT_TIMEOUT)
+                        // A connection that died silently is noticed before the next export.
+                        .http2_keep_alive_interval(Duration::from_secs(30))
+                        .keep_alive_timeout(Duration::from_secs(10))
+                        .tcp_keepalive(Some(Duration::from_secs(60)));
                 if settings.endpoint.starts_with("https://") {
                     let mut tls = tonic::transport::ClientTlsConfig::new().with_webpki_roots();
                     if let Some(pem) = &ca {
@@ -112,16 +127,13 @@ impl Otlp {
                 }
             }
             OtlpProtocol::HttpProtobuf => {
-                let mut builder = reqwest::Client::builder()
+                let builder = reqwest::Client::builder()
                     .timeout(EXPORT_TIMEOUT)
                     .redirect(reqwest::redirect::Policy::none())
                     // Directly, like the gRPC client: not through HTTP(S)_PROXY.
-                    .no_proxy();
-                if let Some(pem) = &ca {
-                    builder = builder.add_root_certificate(
-                        reqwest::Certificate::from_pem(pem).context("log.otlp.ca")?,
-                    );
-                }
+                    .no_proxy()
+                    // The same trust as the gRPC client: ring, webpki roots and `ca`.
+                    .tls_backend_preconfigured(tls_config(ca.as_deref())?);
                 let mut map = reqwest::header::HeaderMap::new();
                 for (n, v) in &headers {
                     map.insert(
@@ -156,13 +168,26 @@ impl Otlp {
         };
         let (tx, rx) = mpsc::channel(settings.queue);
         let counters = Arc::new(Counters::default());
-        tokio::spawn(run(exporter, resource, rx, counters.clone()));
-        Ok(Self { tx, counters })
+        let queued = Arc::new(AtomicUsize::new(0));
+        let task = run(exporter, resource, rx, queued.clone(), counters.clone());
+        Ok((
+            Self {
+                tx,
+                queued,
+                counters,
+            },
+            task,
+        ))
     }
 
-    /// Queues a record; drops it (and counts it) when the queue is full.
-    pub fn send(&self, record: LogRecord) {
-        if self.tx.try_send(record).is_err() {
+    /// Queues a log line (JSON, as written to a log); drops it (and counts it) when the queue
+    /// is full.
+    pub fn send(&self, line: &[u8]) {
+        let n = line.len();
+        if self.queued.fetch_add(n, Ordering::Relaxed) + n > QUEUE_BYTES
+            || self.tx.try_send(line.to_vec()).is_err()
+        {
+            self.queued.fetch_sub(n, Ordering::Relaxed);
             self.counters.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -181,32 +206,83 @@ impl Otlp {
     }
 }
 
-/// `/v1/logs` on an endpoint without a path.
-fn http_url(endpoint: &str) -> String {
-    let rest = endpoint.split_once("://").map_or(endpoint, |(_, r)| r);
-    if rest.trim_end_matches('/').contains('/') {
-        endpoint.to_string()
-    } else {
-        format!("{}/v1/logs", endpoint.trim_end_matches('/'))
+/// TLS for the HTTP exporter: ring, the webpki roots and `ca`, like the gRPC client.
+fn tls_config(ca: Option<&[u8]>) -> Result<rustls::ClientConfig> {
+    use rustls::pki_types::CertificateDer;
+    use rustls::pki_types::pem::PemObject as _;
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(pem) = ca {
+        for cert in CertificateDer::pem_slice_iter(pem) {
+            roots
+                .add(cert.context("log.otlp.ca")?)
+                .context("log.otlp.ca")?;
+        }
     }
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .context("TLS versions")?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(config)
+}
+
+/// `/v1/logs` on an endpoint without a path (checked to be an absolute URL without a query).
+fn http_url(endpoint: &str) -> String {
+    match endpoint.parse::<http::Uri>() {
+        Ok(uri) if matches!(uri.path(), "" | "/") => {
+            format!("{}/v1/logs", endpoint.trim_end_matches('/'))
+        }
+        _ => endpoint.to_string(),
+    }
+}
+
+/// Whether `endpoint` is an `http://` or `https://` URL with a host and no query.
+pub fn valid_endpoint(endpoint: &str) -> bool {
+    endpoint.parse::<http::Uri>().is_ok_and(|uri| {
+        matches!(uri.scheme_str(), Some("http" | "https"))
+            && uri.host().is_some_and(|h| !h.is_empty())
+            && uri.query().is_none()
+    })
 }
 
 async fn run(
     mut exporter: Exporter,
     resource: Resource,
-    mut rx: mpsc::Receiver<LogRecord>,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+    queued: Arc<AtomicUsize>,
     counters: Arc<Counters>,
 ) {
     use prost::Message as _;
     let mut reported: Option<Instant> = None;
+    let mut report = |error: &str| {
+        if reported.is_none_or(|t| t.elapsed() >= REPORT_EVERY) {
+            reported = Some(Instant::now());
+            tracing::warn!("cannot export logs to the OTLP collector: {error}");
+        }
+    };
+    // Lines are converted here, off the request path.
+    let convert = |line: Vec<u8>| {
+        queued.fetch_sub(line.len(), Ordering::Relaxed);
+        serde_json::from_slice::<serde_json::Value>(&line)
+            .ok()
+            .map(|value| record(&value))
+    };
     // A record that did not fit the previous batch starts the next one.
     let mut next: Option<LogRecord> = None;
     loop {
         let first = match next.take() {
             Some(record) => record,
             None => match rx.recv().await {
-                Some(record) => record,
-                None => break,
+                Some(line) => match convert(line) {
+                    Some(record) => record,
+                    None => continue,
+                },
+                // Every sender is gone: the proxy is stopping.
+                None => std::future::pending().await,
             },
         };
         let mut size = first.encoded_len();
@@ -214,7 +290,10 @@ async fn run(
         let deadline = tokio::time::Instant::now() + FLUSH;
         while batch.len() < BATCH {
             match tokio::time::timeout_at(deadline, rx.recv()).await {
-                Ok(Some(record)) => {
+                Ok(Some(line)) => {
+                    let Some(record) = convert(line) else {
+                        continue;
+                    };
                     size += record.encoded_len();
                     if size > BATCH_BYTES {
                         next = Some(record);
@@ -242,31 +321,43 @@ async fn run(
             }],
         };
         match export(&mut exporter, request).await {
-            Ok(()) => {
-                counters.exported.fetch_add(n, Ordering::Relaxed);
+            Ok(partial) => {
+                let rejected = partial
+                    .as_ref()
+                    .map_or(0, |p| p.rejected_log_records.clamp(0, n as i64) as u64);
+                counters.exported.fetch_add(n - rejected, Ordering::Relaxed);
+                counters.failed.fetch_add(rejected, Ordering::Relaxed);
+                if rejected > 0 {
+                    let message = partial.map(|p| p.error_message).unwrap_or_default();
+                    report(&format!(
+                        "the collector rejected {rejected} records: {message}"
+                    ));
+                }
             }
             Err(error) => {
                 counters.failed.fetch_add(n, Ordering::Relaxed);
-                if reported.is_none_or(|t| t.elapsed() >= REPORT_EVERY) {
-                    reported = Some(Instant::now());
-                    tracing::warn!("cannot export logs to the OTLP collector: {error:#}");
-                }
+                report(&format!("{error:#}"));
             }
         }
     }
 }
 
-async fn export(exporter: &mut Exporter, request: ExportLogsServiceRequest) -> Result<()> {
+/// Sends a batch; the collector's partial success, if it reported one.
+async fn export(
+    exporter: &mut Exporter,
+    request: ExportLogsServiceRequest,
+) -> Result<Option<ExportLogsPartialSuccess>> {
     match exporter {
         Exporter::Grpc { client, headers } => {
             let mut request = tonic::Request::new(request);
             for (n, v) in headers.iter() {
                 request.metadata_mut().insert(n.clone(), v.clone());
             }
-            client
+            let response = client
                 .export(request)
                 .await
                 .map_err(|s| anyhow::anyhow!("{}: {}", s.code(), s.message()))?;
+            Ok(response.into_inner().partial_success)
         }
         Exporter::Http {
             client,
@@ -281,12 +372,18 @@ async fn export(exporter: &mut Exporter, request: ExportLogsServiceRequest) -> R
                 .body(request.encode_to_vec())
                 .send()
                 .await?;
-            if !response.status().is_success() {
-                anyhow::bail!("the collector answered {}", response.status());
+            let status = response.status();
+            let body = response.bytes().await.unwrap_or_default();
+            if !status.is_success() {
+                // The collector's reason, cut short (a Status message, or text).
+                let reason: String = String::from_utf8_lossy(&body).chars().take(200).collect();
+                anyhow::bail!("the collector answered {status}: {reason}");
             }
+            Ok(ExportLogsServiceResponse::decode(body)
+                .ok()
+                .and_then(|r| r.partial_success))
         }
     }
-    Ok(())
 }
 
 fn string(s: &str) -> AnyValue {
@@ -357,7 +454,14 @@ pub fn record(line: &serde_json::Value) -> LogRecord {
             })
         })
         .collect();
-    for (field, name) in CONVENTIONS {
+    // Only records about a client's traffic have these meanings (`source` of a secret audit
+    // record is the secret source, say).
+    let conventions = if matches!(event, "request" | "connection" | "dns") {
+        CONVENTIONS
+    } else {
+        &[]
+    };
+    for (field, name) in conventions {
         if let Some(value) = fields.get(*field).and_then(any) {
             attributes.push(KeyValue {
                 key: (*name).to_string(),
@@ -417,6 +521,10 @@ mod tests {
         ));
         let ok = record(&serde_json::json!({ "event": "dns", "decision": "answered" }));
         assert_eq!(ok.severity_text, "INFO");
+        // A secret audit record's `source` is a secret source, not a client address.
+        let audit = record(&serde_json::json!({ "event": "secret", "source": "prod-ssm" }));
+        assert!(audit.attributes.iter().all(|a| a.key != "client.address"));
+        assert!(audit.attributes.iter().any(|a| a.key == "kanata.source"));
     }
 
     #[test]
@@ -424,5 +532,9 @@ mod tests {
         assert_eq!(http_url("http://c:4318"), "http://c:4318/v1/logs");
         assert_eq!(http_url("https://c:4318/"), "https://c:4318/v1/logs");
         assert_eq!(http_url("https://c/otlp/v1/logs"), "https://c/otlp/v1/logs");
+        assert!(valid_endpoint("https://c:4317"));
+        assert!(!valid_endpoint("http://"));
+        assert!(!valid_endpoint("https://c:4318?x=1"));
+        assert!(!valid_endpoint("c:4317"));
     }
 }

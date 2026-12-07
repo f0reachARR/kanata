@@ -2,8 +2,8 @@
 //!
 //! Records are JSON Lines. Header values and query values are never logged, and bodies only
 //! when an allow rule asks for them (`log_body`): the body as the client sent it, in the request
-//! log only. Recent records are also kept in memory per client for `GET /v1/logs`, and streamed
-//! to followers, without captured bodies.
+//! log (and its OTLP export) only. Recent records are also kept in memory per client for
+//! `GET /v1/logs`, and streamed to followers, without captured bodies.
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
@@ -532,12 +532,10 @@ impl Logger {
         }
     }
 
-    /// Sends a line, as written to a log, to the OTLP collector.
+    /// Queues a line, as written to a log, for the OTLP collector (converted off this path).
     fn export(&self, line: &[u8]) {
-        if let Some(otlp) = &self.otlp
-            && let Ok(value) = serde_json::from_slice::<serde_json::Value>(line)
-        {
-            otlp.send(crate::otlp::record(&value));
+        if let Some(otlp) = &self.otlp {
+            otlp.send(line);
         }
     }
 
