@@ -519,7 +519,13 @@ impl Effective {
                 Connection::Blocked(Blocked::new(BlockReason::DirectIp))
             };
         };
-        match self.rules.iter().find(|r| r.matches_host_port(host, port)) {
+        // Only rules naming the port decide on the connection: a deny or restrict without
+        // ports applies on every port, but only to requests (in `decide`).
+        match self
+            .rules
+            .iter()
+            .find(|r| r.ports.contains(&port) && crate::host::host_matches(host, &r.hosts))
+        {
             Some(r) if r.action == Action::Passthrough => Connection::Passthrough(r),
             Some(r) if r.action == Action::Tunnel => Connection::Tunnel(r),
             Some(_) => Connection::Http,

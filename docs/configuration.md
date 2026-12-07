@@ -237,7 +237,8 @@ mode = "passthrough"
 | `respond` | allow | `{ status, headers, body }`: answer with this response instead of sending the request (below) |
 | `mode` | relay | Required. `passthrough` (relay TLS without decrypting) or `tunnel` (relay any TCP by name; needs `fake-ip`) |
 
-Relay rules are decided before HTTP is read and must not overlap other rules. The order of
+Relay rules are decided before HTTP is read and must not overlap other rules (a deny or restrict
+without `ports` overlaps every relay on its hosts). The order of
 rulesets still ranks inject rules (the first to write a header or parameter wins) and rewrite
 rules (the first that matches owns the request). Request records
 name the deciding rule in `rule` (the deny that blocked, or the allow with a route, or the first
@@ -336,7 +337,7 @@ Every inject rule whose slot has a secret produces a **derived allow rule** with
 ports, methods and paths (id `<inject id>/allow`). Identical derived rules are merged. Like any
 allow, it does not reach past a deny or a `restrict`. Injection does not depend on which allow
 lets the request through. Validation warns when a deny covers a derived rule
-(`derived-rule-denied`: the injection never happens).
+(`derived-rule-denied`: the injection only happens through routes to its hosts).
 
 A placeholder is only replaced on the destinations of its slot's inject rules; a request carrying
 it to another host (in headers, the URL or the body) is blocked with
@@ -483,7 +484,7 @@ Errors stop a change. Warnings have stable codes; kanata never refuses a change 
 | Warning | Meaning |
 | --- | --- |
 | `rule-ineffective` | An allow that a deny without `unless` always overrides |
-| `derived-rule-denied` | A deny covers a derived rule: its injection never happens |
+| `derived-rule-denied` | A deny covers a derived rule: its injection only happens through routes to its hosts |
 | `derived-rule-routed` | A routed allow covers a derived rule: its injection never happens |
 | `route-conflict` | Allows with different routes may match the same requests (they are refused) |
 | `unused-ruleset` | No profile or client uses the ruleset |
