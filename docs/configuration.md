@@ -79,6 +79,16 @@ audit = "/var/log/kanata/audit.jsonl"
 memory = 1000                            # recent records per client for GET /v1/logs
 body_max = 16384                         # bytes of a body logged by `log_body` (at most limits.body_scan)
 
+# Every record (requests, connections, DNS, audit) is also sent to an OpenTelemetry collector.
+# [log.otlp]
+# endpoint = "https://otel-collector.internal:4317"   # http:// or https://
+# protocol = "grpc"                                    # or "http/protobuf" (/v1/logs appended)
+# headers = { authorization = { env = "KANATA_OTLP_AUTH" } }   # or { file = "/etc/kanata/otlp-token" }
+# ca = "/etc/kanata/otel-ca.pem"                       # extra CA for https://
+# service_name = "kanata"
+# resource = { "deployment.environment" = "prod" }
+# queue = 2048                                         # records waiting to be sent
+
 [limits]
 body_scan = 1048576        # bodies up to this size are inspected
 body_idle = "500ms"        # a body of unknown length pausing this long is forwarded uninspected (streaming)
@@ -99,6 +109,21 @@ exchange_concurrency = 4
 host = "ask.chloe.internal"
 to = "unix:/run/chloe/ask.sock"
 ```
+
+With `log.otlp`, every record written to the request or audit log is also an OTLP log record:
+the event (`request`, `connection`, `dns`, `config`, `secret`) is the body, each field an
+attribute named `kanata.<field>`, and `method`, `host`, `port`, `status` and `source` also go as
+`http.request.method`, `server.address`, `server.port`, `http.response.status_code` and
+`client.address`. Blocked requests and connections and failed secret fetches are `WARN`, the rest
+`INFO`. Records are the same as in the log files (bodies logged by `log_body` included), so they
+hold no values, header values or query values either. They are sent in batches in the
+background (at most a second late); the request path never waits for the collector, and when
+`queue` is full, records are dropped for OTLP only. `/metrics` counts them in
+`kanata_otlp_exported_total`, `kanata_otlp_failed_total` and `kanata_otlp_dropped_total`, and
+failures are logged at most once a minute. Header values are read at start, from the
+environment or a file, so that they stay out of the settings. The collector is reached directly
+from the proxy host (not through `upstream.proxy`). Records still queued when the proxy stops are
+lost.
 
 `SIGHUP` reopens the log files and, in `static` mode, reloads the configuration file (which is
 also reloaded when it changes). A file that does not validate is reported and the running
@@ -306,7 +331,7 @@ each of the client's placeholders replaced by `<placeholder:<ruleset>.<slot>[.<f
 - When the body is inspected anyway (the client holds placeholders), the start of what was read is
   logged. Otherwise it is read only up to `log.body_max`, and not inspected; the rest goes on as it
   comes. Logging never changes what is injected or refused.
-- Bodies are written to the request log only: records kept in memory for `GET /v1/logs` and
+- Bodies are written to the request log (and exported with `log.otlp`) only: records kept in memory for `GET /v1/logs` and
   streamed to followers keep `bytes` and `truncated` without the bytes.
 - Requests a rewrite rule owns (credential endpoints) are never logged, and a `log_body` allow
   that may match them is refused (`log-body-rewrite`).
@@ -314,8 +339,8 @@ each of the client's placeholders replaced by `<placeholder:<ruleset>.<slot>[.<f
 
 kanata writes none of its values into what it logs, but the body is the client's data: prompts,
 files, the client's own credentials, and real values the client obtained elsewhere (an API that
-echoes a value, an endpoint that issues credentials). Treat access to the request log
-accordingly.
+echoes a value, an endpoint that issues credentials). Treat access to the request log (and
+to the OTLP collector, which gets the same records) accordingly.
 
 #### Header changes and fixed responses
 

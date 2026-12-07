@@ -1,9 +1,18 @@
 # Design: header allowlists, body capture, OpenTelemetry export, SigV4 through a broker
 
 Status: implemented: SigV4 through a broker rule (option B), settings for the per-client
-rewrite limits, the header allowlist and body capture, with the differences listed below.
-Proposed: OpenTelemetry export. Decisions taken: invariant 1 is relaxed only for body capture,
-and header allowlists are per host (no per-path lists for now).
+rewrite limits, the header allowlist, body capture and OpenTelemetry export, with the
+differences listed below. Decisions taken: invariant 1 is relaxed only for body capture, and
+header allowlists are per host (no per-path lists for now).
+
+Differences from this design in the OpenTelemetry implementation:
+
+- Header values are `{ env = "..." }` or `{ file = "..." }`; a file's trailing white space is
+  dropped.
+- Built on the `opentelemetry-proto` types (with `tonic` for gRPC, `reqwest` for HTTP) rather than
+  the SDK, so that batching, the bounded queue and dropping stay in kanata.
+- Besides `kanata_otlp_dropped_total`, `/metrics` has `kanata_otlp_exported_total` and
+  `kanata_otlp_failed_total`; records carry `event_name` = `kanata.<event>`.
 
 Differences from this design in the body capture implementation:
 
