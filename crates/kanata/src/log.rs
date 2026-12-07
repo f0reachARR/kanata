@@ -260,47 +260,58 @@ impl CapturedBody {
         max: usize,
         placeholders: &[kanata_policy::eval::Placeholder],
     ) -> Self {
-        // A placeholder starting before `max` ends within this much; the rest is not looked at.
-        let longest = placeholders
+        let markers: Vec<(&[u8], String)> = placeholders
             .iter()
-            .map(|p| p.value.len())
-            .max()
-            .unwrap_or(0);
-        let window = &read[..read.len().min(max.saturating_add(longest))];
-        let more = more || window.len() < read.len();
-        let mut bytes = window.to_vec();
-        for p in placeholders {
-            if p.value.is_empty() {
-                continue;
-            }
-            let marker = if p.field.is_empty() {
-                format!("<placeholder:{}>", p.slot)
+            .filter(|p| !p.value.is_empty())
+            .map(|p| {
+                let marker = if p.field.is_empty() {
+                    format!("<placeholder:{}>", p.slot)
+                } else {
+                    format!("<placeholder:{}.{}>", p.slot, p.field)
+                };
+                (p.value.as_bytes(), marker)
+            })
+            .collect();
+        // One pass that stops once `max` bytes are written, so that what is logged is masked
+        // whatever the markers' lengths.
+        let mut out = Vec::with_capacity(max.min(read.len()));
+        let mut i = 0;
+        while i < read.len() && out.len() < max {
+            let rest = &read[i..];
+            if let Some((value, marker)) = markers.iter().find(|(v, _)| rest.starts_with(v)) {
+                out.extend_from_slice(marker.as_bytes());
+                i += value.len();
+            } else if more
+                && markers
+                    .iter()
+                    .any(|(v, _)| v.len() > rest.len() && v.starts_with(rest))
+            {
+                // The start of a placeholder cut by the end of what was read: left out.
+                break;
             } else {
-                format!("<placeholder:{}.{}>", p.slot, p.field)
-            };
-            bytes = replace_all(&bytes, p.value.as_bytes(), marker.as_bytes());
-        }
-        let truncated = more || bytes.len() > max;
-        bytes.truncate(max);
-        let (text, base64) = match std::str::from_utf8(&bytes) {
-            Ok(s) => (Some(s.to_string()), None),
-            // Cut in the middle of a character by the limit.
-            Err(e) if e.error_len().is_none() => (
-                Some(String::from_utf8_lossy(&bytes[..e.valid_up_to()]).into_owned()),
-                None,
-            ),
-            Err(_) => {
-                use base64::Engine as _;
-                (
-                    None,
-                    Some(base64::engine::general_purpose::STANDARD.encode(&bytes)),
-                )
+                out.push(read[i]);
+                i += 1;
             }
+        }
+        let truncated = more || i < read.len() || out.len() > max;
+        out.truncate(max);
+        let text = match std::str::from_utf8(&out) {
+            Ok(s) => Some(s.to_string()),
+            // Cut in the middle of a character by the limit: the character is left out.
+            Err(e) if truncated && e.error_len().is_none() => {
+                out.truncate(e.valid_up_to());
+                Some(String::from_utf8_lossy(&out).into_owned())
+            }
+            Err(_) => None,
         };
+        let base64 = text.is_none().then(|| {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD.encode(&out)
+        });
         Self {
             text,
             base64,
-            bytes: bytes.len(),
+            bytes: out.len(),
             truncated,
             skipped: None,
         }
@@ -322,21 +333,6 @@ impl CapturedBody {
             ..self.clone()
         }
     }
-}
-
-fn replace_all(haystack: &[u8], needle: &[u8], with: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(haystack.len());
-    let mut i = 0;
-    while i < haystack.len() {
-        if haystack[i..].starts_with(needle) {
-            out.extend_from_slice(with);
-            i += needle.len();
-        } else {
-            out.push(haystack[i]);
-            i += 1;
-        }
-    }
-    out
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -742,6 +738,30 @@ mod capture_tests {
         // A character cut by the limit is left out; bytes that are not UTF-8 go in base64.
         let c = CapturedBody::capture("aé".as_bytes(), false, 2, &[]);
         assert_eq!(c.text.as_deref(), Some("a"));
+        assert_eq!(c.bytes, 1);
+        // Not cut: a body ending in an incomplete character is not text.
+        let c = CapturedBody::capture(&[b'a', 0xc3], false, 10, &[]);
+        assert!(c.base64.is_some(), "{c:?}");
+        // Markers shorter than the placeholders they replace pull later bytes in: still masked.
+        let long = Placeholder {
+            slot: "a.k".into(),
+            field: String::new(),
+            value: "sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWX".into(),
+        };
+        let body = format!("{0} {0} {0} {0}", long.value);
+        for max in 1..body.len() {
+            for read in [max, max + 10, max + 40, body.len()] {
+                let read = read.min(body.len());
+                let c = CapturedBody::capture(
+                    &body.as_bytes()[..read],
+                    read < body.len(),
+                    max,
+                    std::slice::from_ref(&long),
+                );
+                let text = c.text.unwrap();
+                assert!(!text.contains("sk-ant-api03-ABC"), "{max}: {text}");
+            }
+        }
         let c = CapturedBody::capture(&[0xff, 0x00], true, 10, &[]);
         assert_eq!(c.base64.as_deref(), Some("/wA="));
         assert!(c.truncated);
