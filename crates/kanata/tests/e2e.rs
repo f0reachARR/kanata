@@ -89,6 +89,11 @@ name = "stripped"
 hosts = ["strip.test"]
 route = { to = "http://127.0.0.1/strip", allow_private = true }
 headers = { set = { "x-team" = "a" } }
+[[rulesets.routes.allow]]
+name = "logged"
+hosts = ["logged.test"]
+route = { to = "http://127.0.0.1/logged", allow_private = true }
+log_body = true
 [[rulesets.routes.restrict]]
 hosts = ["strip.test"]
 headers = ["accept", "x-keep-*"]
@@ -1019,4 +1024,36 @@ async fn removes_headers_a_restrict_rule_does_not_keep() {
         record.contains(r#""stripped_headers":["cookie","x-forwarded-for","x-team"]"#),
         "{record}"
     );
+}
+
+/// A client holding placeholders: the logged body is the one read for inspection, with its
+/// placeholders masked, also when the request is then refused.
+#[tokio::test]
+async fn logs_bodies_with_placeholders_masked() {
+    let env = start().await;
+    let placeholder = env.placeholder("api.key").await;
+    let reply = send(
+        env.http(),
+        None,
+        "logged.test",
+        "POST",
+        "/v1/messages",
+        &[("content-type", "application/json")],
+        &format!(r#"{{"key":"{placeholder}","q":"hi"}}"#),
+    )
+    .await;
+    // The placeholder is not bound to logged.test.
+    assert_eq!(reply.status, 403, "{:?}", reply.body);
+    let log = std::fs::read_to_string(env.dir.path().join("requests.jsonl")).unwrap();
+    let record: serde_json::Value = log
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|r| r["host"] == "logged.test")
+        .expect("a record");
+    assert_eq!(record["decision"], "blocked");
+    assert_eq!(
+        record["body"]["text"],
+        r#"{"key":"<placeholder:api.key>","q":"hi"}"#
+    );
+    assert!(!log.contains(&placeholder), "{log}");
 }

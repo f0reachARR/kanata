@@ -92,6 +92,8 @@ pub(super) async fn send(
 
     record.phase = RequestPhase::Started;
     app.logger.request(record.clone());
+    // A captured body is logged once, in the first record.
+    record.body = None;
     let (parts, incoming) = response.into_parts();
     let mut out = Response::from_parts(
         parts,
@@ -241,6 +243,7 @@ pub(super) fn relay_upgrade(
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
     app.logger.request(record.clone());
+    record.body = None;
     let upstream_upgrade = hyper::upgrade::on(&mut response);
     let app2 = app.clone();
     let source = ctx.source;

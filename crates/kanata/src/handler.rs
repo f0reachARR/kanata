@@ -196,7 +196,8 @@ pub async fn handle(ctx: Arc<ConnCtx>, req: Request<Incoming>) -> Response<Body>
         req.method() == http::Method::GET && is_websocket(req.headers()) && verdict.route.is_none();
     let downstream_upgrade = upgrade.then(|| hyper::upgrade::on(&mut req));
     let (parts, incoming) = req.into_parts();
-    let body = match read_body(&app, &effective, incoming).await {
+    let capture = verdict.log_body();
+    let (body, capture_only) = match read_body(&app, &effective, capture, incoming).await {
         Ok(r) => r,
         Err(error) => {
             record.error = Some(format!("read the request body: {error}"));
@@ -213,7 +214,9 @@ pub async fn handle(ctx: Arc<ConnCtx>, req: Request<Incoming>) -> Response<Body>
             );
         }
     };
+    // A body read only to be logged is not inspected: planning sees it as not read.
     let view = match &body {
+        _ if capture_only => BodyView::Skipped,
         RequestBody::Read(ReadBody::Empty) => BodyView::Empty,
         RequestBody::Read(ReadBody::Complete(b, _)) => BodyView::Complete(b),
         RequestBody::Read(ReadBody::TooLarge(..)) => BodyView::TooLarge,
@@ -237,6 +240,10 @@ pub async fn handle(ctx: Arc<ConnCtx>, req: Request<Incoming>) -> Response<Body>
             }
         }
     };
+    if capture {
+        let max = app.settings.log.body_max.min(app.settings.limits.body_scan);
+        record.body = captured(max, &headers, &body, &placeholders);
+    }
     let plan = match effective.plan(&head, &verdict, view, &placeholders) {
         Ok(p) => p,
         Err(blocked) => return refuse(&ctx, record, blocked, effective.hint.as_deref(), started),
@@ -521,22 +528,62 @@ fn assertion(
     Some(assertions.sign(&claims))
 }
 
-/// The body is read up to the limit when it has to be inspected; otherwise it is passed on as
-/// it comes.
+/// The body is read up to the limit when it has to be inspected; otherwise only up to
+/// `log.body_max` when it is to be logged (and then it is not inspected: the second value), and
+/// otherwise it is passed on as it comes.
 async fn read_body(
     app: &App,
     effective: &Effective,
+    capture: bool,
     incoming: Incoming,
-) -> Result<RequestBody, body::ReadError> {
-    if !effective.needs_body() {
-        return Ok(RequestBody::Unread(incoming));
-    }
+) -> Result<(RequestBody, bool), body::ReadError> {
+    let limits = &app.settings.limits;
+    let (limit, capture_only) = if effective.needs_body() {
+        (limits.body_scan, false)
+    } else if capture {
+        (app.settings.log.body_max.min(limits.body_scan), true)
+    } else {
+        return Ok((RequestBody::Unread(incoming), false));
+    };
+    // A body too large to be read is still read in part when it is to be logged.
+    let prefix = if capture {
+        app.settings.log.body_max.min(limit)
+    } else {
+        0
+    };
     let read = body::read_limited(
         incoming,
-        app.settings.limits.body_scan,
-        app.settings.limits.body_idle.0,
-        app.settings.limits.idle_timeout.0,
+        limit,
+        prefix,
+        limits.body_idle.0,
+        limits.idle_timeout.0,
     )
     .await?;
-    Ok(RequestBody::Read(read))
+    Ok((RequestBody::Read(read), capture_only))
+}
+
+/// The body the client sent, for the log: what was read of it, with placeholders masked. A
+/// compressed body is not captured.
+fn captured(
+    max: usize,
+    headers: &[(String, Vec<u8>)],
+    body: &RequestBody,
+    placeholders: &[eval::Placeholder],
+) -> Option<crate::log::CapturedBody> {
+    use crate::log::CapturedBody;
+    if headers.iter().any(|(n, _)| n == "content-encoding") {
+        return Some(CapturedBody::skipped("compressed"));
+    }
+    match body {
+        RequestBody::Read(ReadBody::Complete(b, _)) => {
+            Some(CapturedBody::capture(b, false, max, placeholders))
+        }
+        RequestBody::Read(ReadBody::TooLarge(prefix, _)) => Some(CapturedBody::capture(
+            &prefix.concat(),
+            true,
+            max,
+            placeholders,
+        )),
+        RequestBody::Read(ReadBody::Empty) | RequestBody::Unread(_) => None,
+    }
 }

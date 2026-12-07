@@ -56,10 +56,12 @@ pub enum ReadError {
 /// A body of unknown length that stops arriving for `idle` while not finished (a streaming
 /// request, where the client waits for the response before sending more) is not inspected
 /// either: what was read and the rest are forwarded as is. A body with a length is read to its
-/// end, and fails when nothing arrives for `stall`.
+/// end, and fails when nothing arrives for `stall`. A body whose length is over the limit is
+/// not read, except its first `prefix` bytes (or a little more), to be logged.
 pub async fn read_limited(
     mut body: Incoming,
     limit: usize,
+    prefix: usize,
     idle: std::time::Duration,
     stall: std::time::Duration,
 ) -> Result<ReadBody, ReadError> {
@@ -69,7 +71,19 @@ pub async fn read_limited(
     if let Some(len) = body.size_hint().exact()
         && len as usize > limit
     {
-        return Ok(ReadBody::TooLarge(vec![], body));
+        let mut chunks = Vec::new();
+        let mut total = 0;
+        while total < prefix {
+            let next = tokio::time::timeout(stall, body.frame())
+                .await
+                .map_err(|_| ReadError::Stalled)?;
+            let Some(frame) = next else { break };
+            if let Ok(data) = frame?.into_data() {
+                total += data.len();
+                chunks.push(data);
+            }
+        }
+        return Ok(ReadBody::TooLarge(chunks, body));
     }
     let mut chunks: Vec<Bytes> = Vec::new();
     let mut total = 0;

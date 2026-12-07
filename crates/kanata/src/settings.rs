@@ -249,6 +249,8 @@ pub struct Log {
     pub audit: Option<PathBuf>,
     /// Recent records kept in memory per client for `GET /v1/logs`.
     pub memory: usize,
+    /// Bytes of a request body captured by `log_body` (at most `limits.body_scan`).
+    pub body_max: usize,
 }
 
 impl Default for Log {
@@ -257,6 +259,7 @@ impl Default for Log {
             file: None,
             audit: None,
             memory: 1000,
+            body_max: 16 * 1024,
         }
     }
 }
