@@ -431,9 +431,14 @@ fn assertion(ctx: &ConnCtx, p: &Planned, record: &RequestRecord, w: &Written) ->
     let mut inj: Vec<String> = carried
         .iter()
         .map(|item| match &item.target {
-            eval::Target::Header { index } => format!(
+            // The inject rule's header: positions in the written headers move when a header
+            // is set.
+            eval::Target::Header { .. } => format!(
                 "header:{}",
-                w.headers.get(*index).map_or("", |(n, _)| n.as_str())
+                p.effective.injects[item.inject_index]
+                    .header
+                    .as_deref()
+                    .unwrap_or_default()
             ),
             eval::Target::SetHeader { name } => format!("header:{name}"),
             eval::Target::Query { param } => format!("query:{param}"),

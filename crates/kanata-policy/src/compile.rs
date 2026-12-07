@@ -101,6 +101,7 @@ pub struct CompiledRule {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub derived_from: Vec<String>,
     pub hosts: Vec<String>,
+    /// Empty for a deny or restrict rule that applies on every port.
     pub ports: Vec<u16>,
     /// For restrict rules: the methods and paths allowed on the hosts.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -135,8 +136,14 @@ impl CompiledRule {
         !self.derived_from.is_empty()
     }
 
+    /// Whether the rule applies on `port`. Deny and restrict rules without ports apply on every
+    /// port (their `ports` is empty).
+    pub fn has_port(&self, port: u16) -> bool {
+        self.ports.is_empty() || self.ports.contains(&port)
+    }
+
     pub fn matches_host_port(&self, host: &str, port: u16) -> bool {
-        self.ports.contains(&port) && crate::host::host_matches(host, &self.hosts)
+        self.has_port(port) && crate::host::host_matches(host, &self.hosts)
     }
 
     /// Whether the rule's conditions fit. `host` is normalized, `method` upper-case, `path`
@@ -167,7 +174,8 @@ impl CompiledRule {
     /// Whether every request this rule matches is matched by `other`.
     fn covered_by(&self, other: &CompiledRule) -> bool {
         list_covers(&other.hosts, &self.hosts)
-            && self.ports.iter().all(|p| other.ports.contains(p))
+            && (other.ports.is_empty()
+                || (!self.ports.is_empty() && self.ports.iter().all(|p| other.ports.contains(p))))
             && (other.methods.is_empty()
                 || (!self.methods.is_empty()
                     && self.methods.iter().all(|m| other.methods.contains(m))))
@@ -184,7 +192,9 @@ impl CompiledRule {
     }
 
     fn overlaps(&self, other: &CompiledRule) -> bool {
-        self.ports.iter().any(|p| other.ports.contains(p))
+        (self.ports.is_empty()
+            || other.ports.is_empty()
+            || self.ports.iter().any(|p| other.ports.contains(p)))
             && lists_overlap(&self.hosts, &other.hosts)
     }
 }
