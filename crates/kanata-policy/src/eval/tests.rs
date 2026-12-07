@@ -1728,3 +1728,45 @@ profile = "p"
     let e = testutil::effective(&text.replace("placeholders = true\n", ""), &settings(), "c");
     assert!(e.slots.is_empty());
 }
+
+/// TRACE is refused when a route sends the request to a broker rule's host, too.
+#[test]
+fn trace_is_refused_through_routes_to_broker_hosts() {
+    let text = r#"
+api_version = "v1"
+[secret_sources.b]
+type = "grpc"
+endpoint = "unix:/run/broker.sock"
+[secrets.k]
+source = "b"
+ref = "signing"
+[rulesets.svc.slots.key]
+placeholder = "k-{id}"
+[[rulesets.svc.allow]]
+hosts = ["api.example"]
+[[rulesets.svc.allow]]
+name = "via"
+hosts = ["alias.example"]
+route = { to = "https://api.example/v1" }
+[[rulesets.svc.broker]]
+name = "hmac"
+source = "b"
+slots = ["key"]
+hosts = ["api.example"]
+[profiles.p]
+rulesets = ["svc"]
+secrets = { "svc.key" = "k" }
+[[clients]]
+name = "c"
+source = "10.0.0.1"
+profile = "p"
+"#;
+    let e = testutil::effective(text, &settings(), "c");
+    let mut trace = Req::https("alias.example", "/x");
+    trace.method = "TRACE".into();
+    let blocked = e.check(&trace.head()).unwrap_err();
+    assert_eq!(blocked.reason, BlockReason::NotAllowed);
+    assert_eq!(blocked.rule.as_deref(), Some("svc/broker/hmac"));
+    // Other methods go through the route.
+    assert!(e.check(&Req::https("alias.example", "/x").head()).is_ok());
+}
