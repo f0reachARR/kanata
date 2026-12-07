@@ -113,19 +113,25 @@ to = "unix:/run/chloe/ask.sock"
 
 With `log.otlp`, every record written to the request or audit log is also an OTLP log record:
 the event (`request`, `connection`, `dns`, `config`, `secret`) is the body, each field an
-attribute named `kanata.<field>`, and `method`, `host`, `port`, `status` and `source` also go as
-`http.request.method`, `server.address`, `server.port`, `http.response.status_code` and
-`client.address`. Blocked requests and connections and failed secret fetches are `WARN`, the rest
+attribute named `kanata.<field>`, and for request, connection and DNS records `method`, `host`,
+`port`, `status` and `source` also go as `http.request.method`, `server.address`, `server.port`,
+`http.response.status_code` and `client.address`. Records that are blocked or carry an `error`
+(a failed secret fetch, an upstream that failed, a client that went away) are `WARN`, the rest
 `INFO`. Records are the same as in the log files (bodies logged by `log_body` included), so they
-hold no values, header values or query values either. They are sent in batches in the
-background (at most a second late); the request path never waits for the collector, and when
-`queue` is full, records are dropped for OTLP only. `/metrics` counts them in
-`kanata_otlp_exported_total`, `kanata_otlp_failed_total` and `kanata_otlp_dropped_total`, and
-failures are logged at most once a minute. A batch that fails is counted, not sent again. Batches
-hold at most 512 records and 3 MiB. Header values are read at start, from the
-environment or a file, so that they stay out of the settings. The collector is reached directly
-from the proxy host (not through `upstream.proxy` nor `HTTP(S)_PROXY`). Records still queued when the proxy stops are
-lost.
+hold no values, header values or query values either.
+
+The request path only queues the line: conversion and sending happen in the background, so the
+proxy never waits for the collector. Records wait up to a second to be sent with others, longer
+while an export is in progress (up to its 10-second timeout). A batch holds at most 512 records
+and 3 MiB. When `queue` records or 64 MiB are waiting, records are dropped for OTLP only (the log
+files still have them). A batch that fails, or records the collector rejects, are counted, not
+sent again; `/metrics` counts records in `kanata_otlp_exported_total`,
+`kanata_otlp_failed_total` and `kanata_otlp_dropped_total`, and failures are logged at most once
+a minute with the collector's reason. Records still queued when the proxy stops are lost.
+
+Header values are read at start, from the environment or a file, so that they stay out of the
+settings. Both protocols trust the webpki roots and `ca` (with the ring provider), and reach the
+collector directly from the proxy host (not through `upstream.proxy` nor `HTTP(S)_PROXY`).
 
 `SIGHUP` reopens the log files and, in `static` mode, reloads the configuration file (which is
 also reloaded when it changes). A file that does not validate is reported and the running

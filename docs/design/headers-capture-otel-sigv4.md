@@ -13,6 +13,10 @@ Differences from this design in the OpenTelemetry implementation:
   the SDK, so that batching, the bounded queue and dropping stay in kanata.
 - Besides `kanata_otlp_dropped_total`, `/metrics` has `kanata_otlp_exported_total` and
   `kanata_otlp_failed_total`; records carry `event_name` = `kanata.<event>`.
+- The queue holds log lines as written (converted in the background) and is bounded by bytes
+  (64 MiB) as well as records; semantic-convention names are given only on request, connection
+  and DNS records; any record with an `error` is `WARN`; records a collector rejects (partial
+  success) count as failed.
 
 Differences from this design in the body capture implementation:
 
