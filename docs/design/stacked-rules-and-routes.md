@@ -361,7 +361,8 @@ Order:
 - Brokers: whether the path stays fixed, or may change with the decision checked again on the
   request the broker returns. No use case found so far: signing schemes (HMAC, SigV4, OAuth 1.0a,
   presigned URLs) change headers or the query only, and APIs with credentials in the path
-  (webhook URLs, bot tokens) are better served by inject rules writing into the path.
+  (webhook URLs, bot tokens) would be better served by inject rules writing into the path, which
+  is not planned for now.
 - Whether routes need a path mapping beyond appending to a prefix (stripping a prefix). The
   first version only appends.
 - Whether lints and semantic diffs are wanted at all, which decides whether the SMT analysis
