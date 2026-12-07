@@ -120,8 +120,8 @@ registration with 409.
 ## Logs and health
 
 `GET /v1/logs?client=&decision=&limit=&follow=true` returns recent records as JSON Lines and,
-with `follow`, keeps streaming. Bodies logged by `log_body` are left out (only their `bytes` and
-`truncated`): they are in the request log file only. `GET /healthz`, `/readyz` and `/metrics` are served here and on
+with `follow`, keeps streaming. Bodies logged by `log_body` are left out (only their `bytes`,
+`truncated` and `skipped`): they are in the request log file only. `GET /healthz`, `/readyz` and `/metrics` are served here and on
 `admin.metrics`. The proxy is ready when its configuration is usable and its listeners are up; a
 secret source being down does not make it unready.
 

@@ -305,7 +305,8 @@ paths = ["/v1/messages"]
 log_body = true
 ```
 
-The first record of a request that a `log_body` allow matches has `body`: the body **as the
+The first record of a request that a `log_body` allow matches has `body` (unless the body is
+empty, a `respond` rule answers, or the request is refused before its body is read): the body **as the
 client sent it** (before injection, header changes or brokers), up to `log.body_max` bytes, with
 each of the client's placeholders replaced by `<placeholder:<ruleset>.<slot>[.<field>]>` where it
 appears as it is spelled (percent-encoded or JSON-escaped forms are not masked).
@@ -314,8 +315,8 @@ appears as it is spelled (percent-encoded or JSON-escaped forms are not masked).
 "body": { "text": "{\"model\":...", "bytes": 16384, "truncated": true }
 ```
 
-- UTF-8 is logged as `text`, anything else as `base64`. A body with `content-encoding` is not
-  logged (`"skipped": "compressed"`). Requests refused after the body was read (a placeholder sent
+- UTF-8 is logged as `text`, anything else as `base64`. A body the client sent with a
+  `content-encoding` other than `identity` is not logged (`"skipped": "compressed"`). Requests refused after the body was read (a placeholder sent
   where it is not bound, say) are logged with it too.
 - When the body is inspected anyway (the client holds placeholders), the start of what was read is
   logged. Otherwise it is read only up to `log.body_max`, and not inspected; the rest goes on as it
