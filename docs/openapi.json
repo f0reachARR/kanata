@@ -1454,7 +1454,7 @@
               "minimum": 0,
               "maximum": 65535
             },
-            "description": "Empty means 80 and 443."
+            "description": "Empty means every port."
           },
           "methods": {
             "type": "array",
@@ -1527,7 +1527,7 @@
               "minimum": 0,
               "maximum": 65535
             },
-            "description": "Empty means 80 and 443."
+            "description": "Empty means every port."
           },
           "methods": {
             "type": "array",
