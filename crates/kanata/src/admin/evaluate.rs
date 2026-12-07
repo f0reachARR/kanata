@@ -419,6 +419,11 @@ hosts = ["p.example"]
 mode = "passthrough"
 [[rulesets.r.allow]]
 hosts = ["b.example"]
+[[rulesets.r.allow]]
+hosts = ["c.example"]
+[[rulesets.r.restrict]]
+hosts = ["c.example"]
+headers = ["accept"]
 [rulesets.r.slots.key]
 placeholder = "k-{id}"
 [[rulesets.r.inject]]
@@ -496,6 +501,24 @@ profile = "p"
         // Header names alone: nothing to replace.
         let out = evaluate(json!({ "host": "a.example", "path": "/api/x", "headers": ["x-key"] }));
         assert_eq!(out["plan"], json!({ "items": [] }));
+    }
+
+    /// Headers a restrict rule's list removes are shown, and are gone before placeholders are
+    /// checked (a placeholder in a removed header never leaves).
+    #[test]
+    fn shows_stripped_headers() {
+        let out = evaluate(json!({
+            "host": "c.example",
+            "headers": { "accept": "*/*", "cookie": "a=b", "x-other": "k-abc" },
+        }));
+        assert_eq!(
+            out["stripped_headers"],
+            json!(["cookie", "x-other"]),
+            "{out}"
+        );
+        assert_eq!(out["decision"], "allowed", "{out}");
+        let out = evaluate(json!({ "host": "b.example", "headers": { "cookie": "a=b" } }));
+        assert!(out.get("stripped_headers").is_none(), "{out}");
     }
 
     #[test]
