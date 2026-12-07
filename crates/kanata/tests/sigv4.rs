@@ -204,10 +204,18 @@ impl Signer {
                 value: value.into_bytes(),
             })
             .collect();
+        // A broker that wrongly returns a body for one it did not get.
+        let body =
+            if request.body_omitted && header(&request.headers, "x-test-return-body").is_some() {
+                b"not the client's".to_vec()
+            } else {
+                request.body.clone()
+            };
         pb::RewriteResponse {
             state: vec![],
             message: Some(pb::rewrite_response::Message::Request(pb::HttpRequest {
                 headers,
+                body,
                 ..request
             })),
         }
@@ -351,6 +359,19 @@ impl Env {
         extra: &[(&str, &str)],
         body: &str,
     ) -> common::Reply {
+        self.send_signed_with(service, path, extra, body, false)
+            .await
+    }
+
+    /// [`Env::send_signed`]; `chunked` sends the body in four chunks, without a length.
+    async fn send_signed_with(
+        &self,
+        service: &str,
+        path: &str,
+        extra: &[(&str, &str)],
+        body: &str,
+        chunked: bool,
+    ) -> common::Reply {
         let placeholder = common::placeholder(self.running.http[0], "aws.creds").await;
         assert!(placeholder.starts_with("AKIA"), "{placeholder}");
         let mut headers: Vec<(String, String)> = vec![("host".into(), "localhost".into())];
@@ -376,9 +397,28 @@ impl Env {
             .filter(|(n, _)| n != "host")
             .map(|(n, v)| (n.as_str(), v.as_str()))
             .collect();
+        let ca = self.dir.path().join("state/ca.pem");
+        if chunked {
+            let size = body.len().div_ceil(4).max(1);
+            let chunks = body
+                .as_bytes()
+                .chunks(size)
+                .map(|c| String::from_utf8(c.to_vec()).unwrap())
+                .collect();
+            return common::send_chunks(
+                self.running.https[0],
+                Some(&ca),
+                "localhost",
+                "PUT",
+                path,
+                &headers,
+                chunks,
+            )
+            .await;
+        }
         send(
             self.running.https[0],
-            Some(&self.dir.path().join("state/ca.pem")),
+            Some(&ca),
             "localhost",
             "PUT",
             path,
@@ -592,4 +632,44 @@ async fn broker_rules_are_rate_limited_by_settings() {
         .await;
     assert_eq!(second.status, 503, "{:?}", second.body);
     assert_eq!(second.headers["x-kanata-reason"], "rate-limited");
+}
+
+/// A body of unknown length over the limit is streamed as it came, signed without it.
+#[tokio::test]
+async fn streams_unread_chunked_bodies() {
+    let env = start().await;
+    let body = "y".repeat(4096);
+    let reply = env
+        .send_signed_with(
+            "s3",
+            "/aws/bucket/chunked-upload",
+            &[("x-amz-content-sha256", "UNSIGNED-PAYLOAD")],
+            &body,
+            true,
+        )
+        .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    assert_eq!(reply.body["body"], body);
+    assert!(reply.body["headers"].get("content-length").is_none());
+    assert_eq!(verify(&reply.body, REAL_SECRET).key, REAL_KEY);
+}
+
+/// A broker that returns a body for an omitted one fails the request; nothing is sent.
+#[tokio::test]
+async fn a_body_for_an_omitted_one_fails() {
+    let env = start().await;
+    let body = "z".repeat(4096);
+    let reply = env
+        .send_signed(
+            "s3",
+            "/aws/bucket/object",
+            &[
+                ("x-amz-content-sha256", "UNSIGNED-PAYLOAD"),
+                ("x-test-return-body", "1"),
+            ],
+            &body,
+        )
+        .await;
+    assert_eq!(reply.status, 502, "{:?}", reply.body);
+    assert_eq!(reply.headers["x-kanata-reason"], "rewrite-failed");
 }

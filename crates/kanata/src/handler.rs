@@ -22,7 +22,7 @@ use crate::upstream::{Body, UpstreamError};
 use kanata_policy::eval::OpenConnection;
 
 mod broker;
-mod headers;
+pub(crate) mod headers;
 mod owned;
 mod respond;
 mod upstream;
@@ -578,12 +578,24 @@ fn captured(
         RequestBody::Read(ReadBody::Complete(b, _)) => {
             Some(CapturedBody::capture(b, false, max, placeholders))
         }
-        RequestBody::Read(ReadBody::TooLarge(prefix, _)) => Some(CapturedBody::capture(
-            &prefix.concat(),
-            true,
-            max,
-            placeholders,
-        )),
+        RequestBody::Read(ReadBody::TooLarge(prefix, _)) => {
+            // Enough of what was read for `max` bytes of output (markers may be shorter than the
+            // placeholders they replace), not all of it.
+            let longest = placeholders
+                .iter()
+                .map(|p| p.value.len())
+                .max()
+                .unwrap_or(0);
+            let need = max.saturating_mul(4).saturating_add(longest);
+            let mut read = Vec::with_capacity(need.min(1 << 20));
+            for chunk in prefix {
+                if read.len() >= need {
+                    break;
+                }
+                read.extend_from_slice(&chunk[..chunk.len().min(need - read.len())]);
+            }
+            Some(CapturedBody::capture(&read, true, max, placeholders))
+        }
         RequestBody::Read(ReadBody::Empty) | RequestBody::Unread(_) => None,
     }
 }

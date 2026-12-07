@@ -96,7 +96,8 @@ handshake_timeout = "10s"  # first bytes and the TLS handshake
 idle_timeout = "5m"        # waiting for (or reading) a request head, or for more of a body being inspected; closes connections (HTTP/1 and HTTP/2) with no request in flight
 upstream_timeout = "300s"  # from the end of the request body until the response head
 connect_timeout = "10s"
-# Per client: sign rewrites and broker rules, and exchange rewrites (beyond them: rate-limited).
+# Per client, beyond them: rate-limited. sign_* applies to sign rewrites and, counted
+# separately, to broker rules; exchange_* to exchange rewrites.
 sign_rate = 100.0          # per second
 sign_burst = 200
 sign_concurrency = 32      # at a time
@@ -299,19 +300,24 @@ headers = ["authorization", "content-type", "accept", "user-agent", "openai-*"]
   it does not name, so restrict rules with different `paths` on one host cannot give per-path
   lists. With only `headers`, a restrict rule blocks nothing.
 - Always kept, and refused in a list (`forbidden-header`): `host`, `content-length`,
-  `transfer-encoding`, `content-encoding`, hop-by-hop headers and `sec-websocket-*`. Headers that
-  the client's inject rules write for the request's host (or its route's target) are kept too, so
-  that a placeholder in them can be replaced; listing them is allowed.
+  `transfer-encoding`, `content-encoding`, hop-by-hop headers and `sec-websocket-*`. What the
+  client's inject rules for the request's host (or its route's target) read is kept too: the
+  header they write (so that a placeholder in it can be replaced), the headers their `keys` come
+  from, and `content-type` when they take `body_json` keys or write into the body. Listing them is
+  allowed.
 - Lists filter what the client sent, before header changes, injection and broker rules: what
   rules set, injected values and what a broker writes are never removed. They apply in monitor
   mode too, like header changes.
-- Only inject rules' headers are kept implicitly. On a host where a broker rule or a rewrite rule
+- Only what inject rules read is kept implicitly. On a host where a broker rule or a rewrite rule
   reads headers (a SigV4 broker reads `authorization` and `x-amz-*`, for example), the list must
   name them: requests are filtered before brokers get them.
+- Lists apply to the host the client names, like deny and restrict rules: a route from another
+  host to a guarded one is not filtered by the guarded host's lists. Request trailers are not
+  filtered.
 - Removal comes before the placeholder check: a placeholder in a removed header never leaves, so
   it is removed rather than refused with `placeholder-to-unbound-host`.
-- Request records name the headers removed in `stripped_headers` (names only), and `kanata eval`
-  shows them.
+- Request records name the headers removed in `stripped_headers` (names only), `kanata eval`
+  shows them, and `kanata effective` shows each restrict rule's list as `keep_headers`.
 
 #### Logging bodies (`log_body`)
 
@@ -337,8 +343,13 @@ appears as it is spelled (percent-encoded or JSON-escaped forms are not masked).
   where it is not bound, say) are logged with it too.
 - When the body is inspected anyway (the client holds placeholders), the start of what was read is
   logged. Otherwise it is read only up to `log.body_max`, and not inspected; the rest goes on as it
-  comes. Logging never changes what is injected or refused.
-- Bodies are written to the request log (and exported with `log.otlp`) only: records kept in memory for `GET /v1/logs` and
+  comes. Logging never changes what is injected or refused, but reading does change forwarding
+  as inspection does: a body of unknown length is held until `log.body_max` bytes arrive or it
+  pauses for `limits.body_idle` (a streaming upload starts late by up to that), a small one is
+  sent with a length, and a body that stops arriving is answered by kanata (408) rather than
+  forwarded.
+- Bodies are written to the request log (and exported with `log.otlp`) only: records kept in
+  memory for `GET /v1/logs` and
   streamed to followers keep `bytes` and `truncated` without the bytes.
 - Requests a rewrite rule owns (credential endpoints) are never logged, and a `log_body` allow
   that may match them is refused (`log-body-rewrite`).
@@ -580,8 +591,8 @@ without `when` is disabled (`broker-assignment`). Monitor mode calls no broker. 
 name the rule in `broker`, and the reach lists with `via: broker` the slots' secrets and the
 secrets of inject rules whose requests may reach the broker (directly or through a route). Broker
 rules make their slots issue placeholders only with `placeholders = true`; the existing `sign`
-and `exchange` rewrite kinds are unchanged. Broker rules share the per-client limits of `sign`
-rewrites (`limits.sign_*`; beyond them `rate-limited`).
+and `exchange` rewrite kinds are unchanged. Broker rules use the per-client limits of `sign`
+rewrites (`limits.sign_*`; beyond them `rate-limited`), counted separately from sign rewrites.
 
 A broker is trusted: the operator runs it, and it gets real values. kanata keeps the request's
 destination fixed, so that where values go stays known from the configuration, and checks
@@ -627,8 +638,11 @@ S3 need it). A larger or streaming body is omitted: the broker signs with the cl
 `x-amz-content-sha256` (`UNSIGNED-PAYLOAD`, `STREAMING-UNSIGNED-PAYLOAD-TRAILER` for
 `aws-chunked` uploads, or a hash the SDK computed) and the body goes on as it came. Uploads whose
 chunks the client signs (`STREAMING-AWS4-HMAC-SHA256-PAYLOAD`) cannot be signed again; such
-clients must turn chunked signing off. A request to an AWS host the broker rule does not list
-goes out with the client's signature, which AWS refuses.
+clients must turn chunked signing off. A request to an AWS host the broker rule does not list is
+refused by kanata (`placeholder-to-unbound-host`: the client's `authorization` holds the
+placeholder); one to a listed host outside the rule's ports or paths goes out with the client's
+signature, which AWS refuses. `TRACE` is refused on the hosts of broker rules, so that an
+upstream cannot echo what a broker added.
 
 With `if-read`, the client decides whether the broker sees the body: sending it large or slowly
 keeps it from the broker. So `if-read` suits only brokers that do not decide on the body's
