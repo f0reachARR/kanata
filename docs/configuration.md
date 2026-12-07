@@ -257,7 +257,8 @@ matching allow) and every matching allow in `rules`.
 
 A restrict rule with `headers` removes every header the client sent that the list does not name,
 before the request goes to its hosts. It is a guard: it does not allow the hosts, and other
-rulesets cannot widen it.
+rulesets cannot widen it for requests that name its hosts (a route from another host is not
+filtered, see below).
 
 ```toml
 [[rulesets.openai-guard.restrict]]
@@ -272,11 +273,12 @@ headers = ["authorization", "content-type", "accept", "user-agent", "openai-*"]
   it does not name, so restrict rules with different `paths` on one host cannot give per-path
   lists. With only `headers`, a restrict rule blocks nothing.
 - Always kept, and refused in a list (`forbidden-header`): `host`, `content-length`,
-  `transfer-encoding`, `content-encoding`, hop-by-hop headers and `sec-websocket-*`. What the
-  client's inject rules for the request's host (or its route's target) read is kept too: the
-  header they write (so that a placeholder in it can be replaced), the headers their `keys` come
-  from, and `content-type` when they take `body_json` keys or write into the body. Listing them is
-  allowed.
+  `transfer-encoding`, `trailer`, `content-encoding`, hop-by-hop headers and `sec-websocket-*`.
+  What the client's inject rules for the request's host (or its route's target) read is kept too:
+  the header they write (so that a placeholder in it can be replaced), the headers their `keys`
+  come from, and `content-type` when they take `body_json` keys or write into the body. Listing
+  them is allowed. These are matched by host only: on every path, port and method of the host,
+  whatever value the client sends in them passes.
 - Lists filter what the client sent, before header changes, injection and broker rules: what
   rules set, injected values and what a broker writes are never removed. They apply in monitor
   mode too, like header changes.
