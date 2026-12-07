@@ -1,7 +1,9 @@
 # Design: header allowlists, body capture, OpenTelemetry export, SigV4 through a broker
 
-Status: SigV4 through a broker rule (option B) is implemented, with the differences listed
-below; the header allowlist, body capture and OpenTelemetry export are proposed.
+Status: SigV4 through a broker rule (option B) and settings for the per-client rewrite limits
+are implemented, with the differences listed below; the header allowlist, body capture and
+OpenTelemetry export are proposed, with these decisions taken: invariant 1 is relaxed only for
+body capture, and header allowlists are per host (no per-path lists for now).
 
 Differences from this design in the SigV4 implementation:
 
@@ -174,9 +176,11 @@ per client. The in-memory record keeps `bytes` and `truncated` only.
 Bodies are the client's data: prompts, file contents, the client's own credentials. Capture is
 opt-in per rule, and log access must be treated accordingly. Statements that change with it:
 
-- Invariant 1 in [deployment.md](../deployment.md#invariants) ("never in ... logs") still holds
-  for values kanata writes, but needs a sentence: captured bodies are what the client sent, and
-  may contain real values the client obtained elsewhere (see above).
+- Invariant 1 in [deployment.md](../deployment.md#invariants) ("never in ... logs") is relaxed
+  **only for body capture** (decided): it keeps holding for every value kanata writes and for
+  every other log field, and gains one exception, worded along the lines of "except in request
+  bodies captured by `log_body`, which are what the client sent and may contain real values the
+  client obtained elsewhere". Nothing else in the invariant changes.
 - The header of `log.rs` ("Bodies, header values and query values are never logged") and the
   same statement wherever the log format is documented: bodies are logged only by `log_body`.
 - The AGENTS.md convention ("Real secret values must never reach clients, logs, ...") stays true
@@ -363,9 +367,10 @@ placeholder alphabet) without validating its length.
 
 ### Limits
 
-Broker rules and sign rules share the per-client limits of sign rewrites: 32 at a time, 100 per
-second, burst 200. Busy S3 clients may exceed them (`rate-limited`). Whether these become settings
-is an open question.
+Broker rules and sign rules share the per-client limits of sign rewrites: by default 32 at a
+time, 100 per second, burst 200. Busy S3 clients may exceed them (`rate-limited`), so they are
+settings (decided and implemented): `limits.sign_rate`, `limits.sign_burst`,
+`limits.sign_concurrency`, and likewise `limits.exchange_*` for exchanges.
 
 ### The broker itself
 
@@ -406,8 +411,8 @@ Each step is shippable on its own, with docs, schema, OpenAPI and tests in the s
 - **A profile-wide header allowlist**: too coarse; the headers an API needs differ by host.
 - **A table of its own for header allowlists** (`[[rulesets.x.keep_headers]]` with hosts, ports,
   methods, paths; not allowing, intersected): allows per-path lists, at the cost of one more rule
-  kind. Not chosen for now: lists per host seem enough, and `restrict` already says "nothing
-  but". Can be added later without changing restrict.
+  kind. Not needed for now (decided): lists per host are enough, and `restrict` already says
+  "nothing but". Can be added later without changing restrict.
 - **Union of matching allowlists**: a ruleset could undo another's guard by listing more
   headers. Rejected in favor of intersection.
 - **Capturing the body as sent** (after injection): needs scanning for real values, which is
@@ -425,7 +430,4 @@ Each step is shippable on its own, with docs, schema, OpenAPI and tests in the s
 - Whether placeholder masking in captured bodies should cover percent-encoded and JSON-escaped
   forms too (the same forms the placeholder check already finds).
 - Whether OTLP attributes should follow semantic conventions more fully than the few names above.
-- Whether the per-client limits of sign rewrites and broker rules (32 at a time, 100/s) become
-  settings, for S3-heavy clients.
 - Whether the test SigV4 broker should become a published example broker (a separate repository).
-- Whether per-path header allowlists are needed (a table of their own, see Alternatives).
