@@ -460,21 +460,23 @@ may_change = ["headers"]      # also "query", "body"
 | `name`, `source`, `slots`, `hosts` | Required |
 | `ports`, `paths` | Where the request is sent (a route's target for a routed request); ports default to 443, TLS only |
 | `may_change` | What the broker may change: `headers` (default), `query`, `body`. Method, scheme, host, port and path never change |
+| `body` | `required` (default): the broker gets the whole body, and a body over `limits.body_scan` or still streaming is refused (`rewrite-required`). `if-read`: such a body is not given to the broker (it is told so, `body_omitted`) and goes to the upstream as the client sent it, with the client's `content-length` and `content-encoding`; `may_change` may then not contain `body` |
+| `placeholders` | `true`: the slots issue placeholders (with their `hints`), which may go to the rule's hosts, like an inject rule's (any port, path or method of those hosts; elsewhere `placeholder-to-unbound-host`) |
 
 The broker gets the request as it will be sent (method, URL, headers without hop-by-hop,
 framing, `x-proxy-client` and `x-kanata-assertion`, body), so **every value inject rules wrote
 into it and every credential the client sent reach the broker too**, and the client's value of
 each slot (a slot without a value is left out; fetches are audited like injections). It returns
 the request to send, which goes with its length, or a response for the client (recorded as
-`answered`; a source's response for a slot answers the same way). A request that changes more than `may_change` allows, or an encoded body, fails with
-`rewrite-failed` (502); a body over `limits.body_scan` or still streaming is refused with
-`rewrite-required`. A request goes to one broker at most: broker rules may not overlap each
+`answered`; a source's response for a slot answers the same way). A request that changes more than `may_change` allows, a changed encoded body, or a body returned for an
+omitted one fails with `rewrite-failed` (502). A request goes to one broker at most: broker rules may not overlap each
 other or rewrite rules (`broker-overlap`). A broker whose slots are not each assigned one secret
 without `when` is disabled (`broker-assignment`). Monitor mode calls no broker. Request records
 name the rule in `broker`, and the reach lists with `via: broker` the slots' secrets and the
 secrets of inject rules whose requests may reach the broker (directly or through a route). Broker
-rules do not make their slots issue placeholders; the existing `sign` and `exchange` rewrite
-kinds are unchanged.
+rules make their slots issue placeholders only with `placeholders = true`; the existing `sign`
+and `exchange` rewrite kinds are unchanged. Broker rules share the per-client limits of `sign`
+rewrites (32 at a time, 100 per second, burst 200; beyond them `rate-limited`).
 
 A broker is trusted: the operator runs it, and it gets real values. kanata keeps the request's
 destination fixed, so that where values go stays known from the configuration, and checks
@@ -485,6 +487,54 @@ the client; a broker that writes values as they are, rather than signatures, kee
 such places). An assertion's `inj` says where kanata wrote carried values before the broker
 ran. A request that cannot be built from what the broker returned is the broker's failure
 (`rewrite-failed`); the upstream's failures stay the upstream's.
+
+#### AWS SigV4 through a broker rule
+
+kanata does not sign AWS requests itself; a broker does
+([examples/rulesets/aws.toml](../examples/rulesets/aws.toml)). The client's AWS SDK signs with
+its placeholder access key (`AWS_ACCESS_KEY_ID` from the slot's hints, any secret key), and the
+broker rule hands the request with the slot's real value to the broker, which signs it again:
+
+```toml
+[secrets.aws-team-a]
+source = "prod-ssm"            # any source; the value is JSON with the credentials
+ref = "/agents/team-a/aws"
+
+[rulesets.aws.slots.creds]
+placeholder = "AKIA{id}"
+hints = { env = ["AWS_ACCESS_KEY_ID"] }
+
+[[rulesets.aws.allow]]
+hosts = ["bedrock-runtime.us-east-1.amazonaws.com", "s3.us-east-1.amazonaws.com", "*.s3.us-east-1.amazonaws.com"]
+
+[[rulesets.aws.broker]]
+name = "sigv4"
+source = "aws-signer"          # the grpc broker that signs
+slots = ["creds"]
+hosts = ["bedrock-runtime.us-east-1.amazonaws.com", "s3.us-east-1.amazonaws.com", "*.s3.us-east-1.amazonaws.com"]
+may_change = ["headers", "query"]
+body = "if-read"
+placeholders = true
+```
+
+Bodies within `limits.body_scan` reach the broker, which signs their hash (services other than
+S3 need it). A larger or streaming body is omitted: the broker signs with the client's
+`x-amz-content-sha256` (`UNSIGNED-PAYLOAD`, `STREAMING-UNSIGNED-PAYLOAD-TRAILER` for
+`aws-chunked` uploads, or a hash the SDK computed) and the body goes on as it came. Uploads whose
+chunks the client signs (`STREAMING-AWS4-HMAC-SHA256-PAYLOAD`) cannot be signed again; such
+clients must turn chunked signing off. A request to an AWS host the broker rule does not list
+goes out with the client's signature, which AWS refuses.
+
+With `if-read`, the client decides whether the broker sees the body: sending it large or slowly
+keeps it from the broker. So `if-read` suits only brokers that do not decide on the body's
+content. A SigV4 broker signs from the client's `x-amz-content-sha256` when there is one, rather
+than hashing the body it got, so that the signature matches what is sent.
+
+The broker is responsible for: signing only for the regions and services it is configured for
+(the client's credential scope names them), taking the date from its own clock, dropping the
+client's `authorization`, `x-amz-date` and `x-amz-security-token`, adding
+`x-amz-security-token` for session credentials, and not signing hop-by-hop headers or
+`x-kanata-assertion`.
 
 ### Profiles
 

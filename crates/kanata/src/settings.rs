@@ -504,12 +504,12 @@ mod examples {
         let ws = snapshot.unwrap();
         let ws = &ws.client("ws-12").unwrap().effective;
         assert!(ws.rules.iter().any(|r| r.id == "anthropic/inject/0/allow"));
-        // Only the openai ruleset is unused.
+        // Only the openai and aws rulesets are unused.
         let unused: Vec<_> = report
             .warnings
             .iter()
             .filter(|w| w.code == kanata_policy::IssueCode::UnusedRuleset)
             .collect();
-        assert_eq!(unused.len(), 1, "{unused:#?}");
+        assert_eq!(unused.len(), 2, "{unused:#?}");
     }
 }

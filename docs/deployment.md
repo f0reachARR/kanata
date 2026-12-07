@@ -238,7 +238,6 @@ API, the caller should check:
 
 ## Not implemented yet
 
-- Built-in signing (AWS SigV4): a broker can sign through a `sign` rewrite rule.
 - Device flows and several logins at one token endpoint (see
   [the design](design/broker-v2.md#not-supported-yet)); decoding compressed responses of
   exchanges (they are refused).

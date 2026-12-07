@@ -1,0 +1,38 @@
+# AWS APIs signed with SigV4 by an external broker. The client's SDK signs with its placeholder
+# access key (any secret key will do); the broker drops that signature and signs again with the
+# real credentials kanata fetched for the client. Assign `aws.creds` a secret whose value is
+# JSON, for example {"access_key_id": "...", "secret_access_key": "...", "session_token": "..."},
+# from any source. List the regions and services you use: requests to other AWS hosts go out
+# with the client's signature, which AWS refuses.
+[secret_sources.aws-signer]
+type = "grpc"
+endpoint = "unix:/run/kanata-sigv4/broker.sock"
+
+[rulesets.aws]
+description = "AWS APIs (Bedrock, S3) signed by a SigV4 broker"
+
+[rulesets.aws.slots.creds]
+placeholder = "AKIA{id}"
+hints = { env = ["AWS_ACCESS_KEY_ID"] }
+
+[[rulesets.aws.allow]]
+hosts = [
+    "bedrock-runtime.us-east-1.amazonaws.com",
+    "s3.us-east-1.amazonaws.com",
+    "*.s3.us-east-1.amazonaws.com",
+]
+
+[[rulesets.aws.broker]]
+name = "sigv4"
+source = "aws-signer"
+slots = ["creds"]
+hosts = [
+    "bedrock-runtime.us-east-1.amazonaws.com",
+    "s3.us-east-1.amazonaws.com",
+    "*.s3.us-east-1.amazonaws.com",
+]
+may_change = ["headers", "query"]
+# S3 uploads larger than limits.body_scan are signed without their body
+# (x-amz-content-sha256: UNSIGNED-PAYLOAD or a hash the SDK computed).
+body = "if-read"
+placeholders = true
