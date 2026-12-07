@@ -608,6 +608,16 @@ impl Effective {
             Ok(d) => (d.route, d.allow_private, d.unscannable),
             Err(_) => (None, false, None),
         };
+        // TRACE would echo what a broker rule added (signatures, credentials) back: refused
+        // where a broker rule may get the request, on the host named or a route's target.
+        if method == "TRACE"
+            && let Some(broker) = self.brokers.iter().find(|b| {
+                crate::host::host_matches(&host, &b.hosts)
+                    || route.is_some_and(|r| crate::host::host_matches(&r.host, &b.hosts))
+            })
+        {
+            return Err(Blocked::by(BlockReason::NotAllowed, &broker.id));
+        }
         let (changes, respond) = match &decided {
             Ok(d) => (d.changes.clone(), d.respond),
             Err(_) => (vec![], None),
