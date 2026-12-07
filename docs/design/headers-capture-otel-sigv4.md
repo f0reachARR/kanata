@@ -1,9 +1,16 @@
 # Design: header allowlists, body capture, OpenTelemetry export, SigV4 through a broker
 
-Status: SigV4 through a broker rule (option B) and settings for the per-client rewrite limits
-are implemented, with the differences listed below; the header allowlist, body capture and
-OpenTelemetry export are proposed, with these decisions taken: invariant 1 is relaxed only for
-body capture, and header allowlists are per host (no per-path lists for now).
+Status: implemented: SigV4 through a broker rule (option B), settings for the per-client
+rewrite limits, and the header allowlist, with the differences listed below. Proposed: body
+capture and OpenTelemetry export. Decisions taken: invariant 1 is relaxed only for body capture,
+and header allowlists are per host (no per-path lists for now).
+
+Differences from this design in the header allowlist implementation:
+
+- `sec-websocket-*` is always kept, not only on an allowed WebSocket upgrade (on other requests
+  the headers mean nothing to the upstream).
+- The headers kept for inject rules are those of the client's inject rules whose hosts match the
+  request's host or its route's target, whatever their ports, paths and methods.
 
 Differences from this design in the SigV4 implementation:
 

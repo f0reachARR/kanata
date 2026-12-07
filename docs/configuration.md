@@ -235,12 +235,13 @@ mode = "passthrough"
 | `name` | all | Optional (required with `route`); the id is `<ruleset>/<table>/<name or index>` |
 | `hosts` | all | Required. `example.com` or `*.example.com` (subdomains only, never the apex) |
 | `ports` | all | Default 80 and 443 for allow and relay rules; a deny or restrict rule without `ports` applies on every port |
-| `methods`, `paths` | allow, deny, restrict | Optional (a restrict rule needs one of them: they are what it lets through). Paths are globs: `*` within a segment, `**` for any segments; matched after percent-decoding and collapsing `//`, case-insensitively. The path is forwarded as sent, so paths that upstreams may read differently are refused with `bad-path`: `.` or `..` segments, and `\`, `;` or control characters (also percent-encoded). A path with an encoded `/` (`%2F`) is decided both with it inside its segment and as a separator: a deny in either applies, an allow must hold in both, and inject rules apply only when both fit. Write such paths with `*` or `**`, for example `/api/v4/projects/**/issues` for `/api/v4/projects/group%2Fproject/issues` |
+| `methods`, `paths` | allow, deny, restrict | Optional (a restrict rule needs one of them or `headers`: they are what it lets through). Paths are globs: `*` within a segment, `**` for any segments; matched after percent-decoding and collapsing `//`, case-insensitively. The path is forwarded as sent, so paths that upstreams may read differently are refused with `bad-path`: `.` or `..` segments, and `\`, `;` or control characters (also percent-encoded). A path with an encoded `/` (`%2F`) is decided both with it inside its segment and as a separator: a deny in either applies, an allow must hold in both, and inject rules apply only when both fit. Write such paths with `*` or `**`, for example `/api/v4/projects/**/issues` for `/api/v4/projects/group%2Fproject/issues` |
 | `unless` | deny | `{ methods, paths }`: requests that fit both (an empty list fits all) are left alone by this deny |
 | `allow_private` | allow, relay | Allow private addresses (and ranges in `private.allow`). With several matching allows, one is enough (every reading of a `%2F` path must have one) |
 | `on_unscannable` | allow | `allow` (default) or `block`: bodies that cannot be inspected (compressed or too large) from clients holding placeholders. With several matching allows, one `block` is enough |
 | `route` | allow | Send the requests to another URL (below) |
 | `headers` | allow | `{ set = { name = "value" }, remove = ["name"] }`: change the request's headers (below) |
+| `headers` | restrict | `["name", "prefix-*"]`: the only headers of the client's that go to the hosts (below) |
 | `respond` | allow | `{ status, headers, body }`: answer with this response instead of sending the request (below) |
 | `mode` | relay | Required. `passthrough` (relay TLS without decrypting) or `tunnel` (relay any TCP by name; needs `fake-ip`) |
 
@@ -250,6 +251,34 @@ rulesets still ranks inject rules (the first to write a header or parameter wins
 rules (the first that matches owns the request). Request records
 name the deciding rule in `rule` (the deny that blocked, or the allow with a route, or the first
 matching allow) and every matching allow in `rules`.
+
+#### Header lists (`headers` on restrict rules)
+
+A restrict rule with `headers` removes every header the client sent that the list does not name,
+before the request goes to its hosts. It is a guard: it does not allow the hosts, and other
+rulesets cannot widen it.
+
+```toml
+[[rulesets.openai-guard.restrict]]
+hosts = ["api.openai.com"]
+headers = ["authorization", "content-type", "accept", "user-agent", "openai-*"]
+```
+
+- Entries are header names or prefixes ending in `*`, case-insensitive. An empty list removes
+  every header the client sent (warning `header-allowlist-empty`).
+- With several restrict rules with `headers` on the request's host and port, a header stays only
+  if every list keeps it. A list applies to every path of its hosts: a restrict rule blocks what
+  it does not name, so restrict rules with different `paths` on one host cannot give per-path
+  lists. With only `headers`, a restrict rule blocks nothing.
+- Always kept, and refused in a list (`forbidden-header`): `host`, `content-length`,
+  `transfer-encoding`, `content-encoding`, hop-by-hop headers and `sec-websocket-*`. Headers that
+  the client's inject rules write for the request's host (or its route's target) are kept too, so
+  that a placeholder in them can be replaced; listing them is allowed.
+- Lists filter what the client sent, before header changes, injection and broker rules: what
+  rules set, injected values and what a broker writes are never removed. They apply in monitor
+  mode too, like header changes.
+- Request records name the headers removed in `stripped_headers` (names only), and `kanata eval`
+  shows them.
 
 #### Header changes and fixed responses
 
@@ -598,6 +627,7 @@ Errors stop a change. Warnings have stable codes; kanata never refuses a change 
 | `unused-ruleset` | No profile or client uses the ruleset |
 | `unassigned-slot` | An inject rule's slot has no secret |
 | `wildcard-inject` | An inject rule uses a wildcard host |
+| `header-allowlist-empty` | A restrict rule's `headers` is empty: every header the client sent is removed |
 | `assignment-shadowed` | An assignment entry never matches |
 | `nested-client-delete` | Addresses a client loses (removed, or a range removed) fall to an outer client |
 | `secret-unreadable`, `source-unavailable` | A reference cannot be read now (applied anyway) |
