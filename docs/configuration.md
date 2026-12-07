@@ -305,6 +305,11 @@ headers = ["authorization", "content-type", "accept", "user-agent", "openai-*"]
 - Lists filter what the client sent, before header changes, injection and broker rules: what
   rules set, injected values and what a broker writes are never removed. They apply in monitor
   mode too, like header changes.
+- Only inject rules' headers are kept implicitly. On a host where a broker rule or a rewrite rule
+  reads headers (a SigV4 broker reads `authorization` and `x-amz-*`, for example), the list must
+  name them: requests are filtered before brokers get them.
+- Removal comes before the placeholder check: a placeholder in a removed header never leaves, so
+  it is removed rather than refused with `placeholder-to-unbound-host`.
 - Request records name the headers removed in `stripped_headers` (names only), and `kanata eval`
   shows them.
 
@@ -320,7 +325,8 @@ log_body = true
 
 The first record of a request that a `log_body` allow matches has `body`: the body **as the
 client sent it** (before injection, header changes or brokers), up to `log.body_max` bytes, with
-each of the client's placeholders replaced by `<placeholder:<ruleset>.<slot>[.<field>]>`.
+each of the client's placeholders replaced by `<placeholder:<ruleset>.<slot>[.<field>]>` where it
+appears as it is spelled (percent-encoded or JSON-escaped forms are not masked).
 
 ```json
 "body": { "text": "{\"model\":...", "bytes": 16384, "truncated": true }

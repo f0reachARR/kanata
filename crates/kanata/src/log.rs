@@ -252,14 +252,23 @@ pub struct CapturedBody {
 
 impl CapturedBody {
     /// Captures up to `max` bytes of `read` (what was read of the body; `more` when the body
-    /// goes on beyond it), with each placeholder replaced by `<placeholder:slot[.field]>`.
+    /// goes on beyond it), with each placeholder, as it is spelled (not percent-encoded or
+    /// JSON-escaped), replaced by `<placeholder:slot[.field]>`.
     pub fn capture(
         read: &[u8],
         more: bool,
         max: usize,
         placeholders: &[kanata_policy::eval::Placeholder],
     ) -> Self {
-        let mut bytes = read.to_vec();
+        // A placeholder starting before `max` ends within this much; the rest is not looked at.
+        let longest = placeholders
+            .iter()
+            .map(|p| p.value.len())
+            .max()
+            .unwrap_or(0);
+        let window = &read[..read.len().min(max.saturating_add(longest))];
+        let more = more || window.len() < read.len();
+        let mut bytes = window.to_vec();
         for p in placeholders {
             if p.value.is_empty() {
                 continue;
