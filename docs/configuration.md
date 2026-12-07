@@ -272,19 +272,24 @@ headers = ["authorization", "content-type", "accept", "user-agent", "openai-*"]
   it does not name, so restrict rules with different `paths` on one host cannot give per-path
   lists. With only `headers`, a restrict rule blocks nothing.
 - Always kept, and refused in a list (`forbidden-header`): `host`, `content-length`,
-  `transfer-encoding`, `content-encoding`, hop-by-hop headers and `sec-websocket-*`. Headers that
-  the client's inject rules write for the request's host (or its route's target) are kept too, so
-  that a placeholder in them can be replaced; listing them is allowed.
+  `transfer-encoding`, `content-encoding`, hop-by-hop headers and `sec-websocket-*`. What the
+  client's inject rules for the request's host (or its route's target) read is kept too: the
+  header they write (so that a placeholder in it can be replaced), the headers their `keys` come
+  from, and `content-type` when they take `body_json` keys or write into the body. Listing them is
+  allowed.
 - Lists filter what the client sent, before header changes, injection and broker rules: what
   rules set, injected values and what a broker writes are never removed. They apply in monitor
   mode too, like header changes.
-- Only inject rules' headers are kept implicitly. On a host where a broker rule or a rewrite rule
+- Only what inject rules read is kept implicitly. On a host where a broker rule or a rewrite rule
   reads headers (a SigV4 broker reads `authorization` and `x-amz-*`, for example), the list must
   name them: requests are filtered before brokers get them.
+- Lists apply to the host the client names, like deny and restrict rules: a route from another
+  host to a guarded one is not filtered by the guarded host's lists. Request trailers are not
+  filtered.
 - Removal comes before the placeholder check: a placeholder in a removed header never leaves, so
   it is removed rather than refused with `placeholder-to-unbound-host`.
-- Request records name the headers removed in `stripped_headers` (names only), and `kanata eval`
-  shows them.
+- Request records name the headers removed in `stripped_headers` (names only), `kanata eval`
+  shows them, and `kanata effective` shows each restrict rule's list as `keep_headers`.
 
 #### Header changes and fixed responses
 

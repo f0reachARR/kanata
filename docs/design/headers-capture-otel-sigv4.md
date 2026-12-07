@@ -9,8 +9,11 @@ Differences from this design in the header allowlist implementation:
 
 - `sec-websocket-*` is always kept, not only on an allowed WebSocket upgrade (on other requests
   the headers mean nothing to the upstream).
-- The headers kept for inject rules are those of the client's inject rules whose hosts match the
-  request's host or its route's target, whatever their ports, paths and methods.
+- What is kept for inject rules comes from the client's inject rules whose hosts match the
+  request's host or its route's target, whatever their ports, paths and methods: the header they
+  write, the headers their keys come from, and `content-type` for body keys or body injection.
+- Lists apply to the host the client names (a route to a guarded host is not filtered), and
+  request trailers are not filtered.
 
 Differences from this design in the SigV4 implementation:
 
@@ -78,9 +81,9 @@ headers = ["authorization", "content-type", "accept", "user-agent", "openai-*"]
 ### Semantics
 
 - **Stacking.** Every matching restrict with `headers` applies: a header goes out only if every
-  one of them keeps it (intersection). The order of rules and rulesets does not matter. A path
-  with an encoded `/` is matched in both readings, and a restrict that matches in either applies
-  (the stricter result), as for its blocking.
+  one of them keeps it (intersection). The order of rules and rulesets does not matter. Lists
+  apply by host and port only (a restrict rule applies to its hosts and ports whatever the
+  path), so path readings play no part.
 - **What is always kept.** The allowlist filters only what the client sent, and never:
   - `host`, framing headers (`content-length`, `transfer-encoding`) and `content-encoding` (it
     decides how kanata and the upstream read the body);
@@ -104,7 +107,7 @@ headers = ["authorization", "content-type", "accept", "user-agent", "openai-*"]
 - Request records gain `stripped_headers`: the names removed, lower case, sorted, without
   duplicates. Names only, never values.
 - `kanata eval` shows the names that would be removed; `kanata effective` shows each restrict's
-  `headers`.
+  list as `keep_headers`.
 - Reach and assertions do not change: the allowlist only removes what the client sent.
 
 ### Validation
