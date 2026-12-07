@@ -439,8 +439,12 @@ impl Settings {
         if let Some(otlp) = &self.log.otlp {
             if !crate::otlp::valid_endpoint(&otlp.endpoint) {
                 anyhow::bail!(
-                    "log.otlp.endpoint must be an http:// or https:// URL with a host and no query"
+                    "log.otlp.endpoint must be an http:// or https:// URL with a host, no user \
+                     info and no query"
                 );
+            }
+            if otlp.protocol == OtlpProtocol::Grpc && crate::otlp::has_path(&otlp.endpoint) {
+                anyhow::bail!("log.otlp.endpoint has a path, which gRPC does not use");
             }
             if otlp.queue == 0 {
                 anyhow::bail!("log.otlp.queue must be 1 or more");
@@ -596,9 +600,23 @@ to = "unix:/run/chloe/ask.sock"
         assert_eq!(otlp.service_name, "kanata");
         assert_eq!(otlp.queue, 2048);
         assert!(matches!(&otlp.headers["authorization"], ValueFrom::Env(v) if v == "OTLP_AUTH"));
-        let s: Settings =
-            toml::from_str("state_dir = \"/x\"\n[log.otlp]\nendpoint = \"otel:4317\"").unwrap();
-        assert!(s.check().is_err());
+        for bad in [
+            "otel:4317",
+            "https://otel:4317/prefix",
+            "https://u:p@otel:4317",
+        ] {
+            let s: Settings = toml::from_str(&format!(
+                "state_dir = \"/x\"\n[log.otlp]\nendpoint = \"{bad}\""
+            ))
+            .unwrap();
+            assert!(s.check().is_err(), "{bad}");
+        }
+        // A path is fine for HTTP.
+        let s: Settings = toml::from_str(
+            "state_dir = \"/x\"\n[log.otlp]\nendpoint = \"https://o/otlp\"\nprotocol = \"http/protobuf\"",
+        )
+        .unwrap();
+        s.check().unwrap();
         assert!(
             toml::from_str::<Settings>(
                 "state_dir = \"/x\"\n[log.otlp]\nendpoint = \"http://o\"\nprotocol = \"http/json\""

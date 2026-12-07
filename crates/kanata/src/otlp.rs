@@ -93,6 +93,16 @@ impl Otlp {
             .as_ref()
             .map(|p| std::fs::read(p).with_context(|| format!("read {}", p.display())))
             .transpose()?;
+        if let Some(pem) = &ca {
+            use rustls::pki_types::CertificateDer;
+            use rustls::pki_types::pem::PemObject as _;
+            if CertificateDer::pem_slice_iter(pem).next().is_none() {
+                anyhow::bail!("log.otlp.ca holds no certificate");
+            }
+            if settings.endpoint.starts_with("http://") {
+                tracing::warn!("log.otlp.ca is not used: the endpoint is http://");
+            }
+        }
         let exporter = match settings.protocol {
             OtlpProtocol::Grpc => {
                 let mut endpoint =
@@ -184,11 +194,18 @@ impl Otlp {
     /// is full.
     pub fn send(&self, line: &[u8]) {
         let n = line.len();
-        if self.queued.fetch_add(n, Ordering::Relaxed) + n > QUEUE_BYTES
-            || self.tx.try_send(line.to_vec()).is_err()
-        {
-            self.queued.fetch_sub(n, Ordering::Relaxed);
-            self.counters.dropped.fetch_add(1, Ordering::Relaxed);
+        // Room first, so that a dropped line is not copied.
+        let permit = if self.queued.fetch_add(n, Ordering::Relaxed) + n > QUEUE_BYTES {
+            None
+        } else {
+            self.tx.try_reserve().ok()
+        };
+        match permit {
+            Some(permit) => permit.send(line.to_vec()),
+            None => {
+                self.queued.fetch_sub(n, Ordering::Relaxed);
+                self.counters.dropped.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -240,12 +257,21 @@ fn http_url(endpoint: &str) -> String {
     }
 }
 
-/// Whether `endpoint` is an `http://` or `https://` URL with a host and no query.
+/// Whether `endpoint` is an `http://` or `https://` URL with a host, no user info and no query.
+pub fn has_path(endpoint: &str) -> bool {
+    endpoint
+        .parse::<http::Uri>()
+        .is_ok_and(|uri| !matches!(uri.path(), "" | "/"))
+}
+
+/// Whether `endpoint` is valid (see [`has_path`] for gRPC, which uses no path).
 pub fn valid_endpoint(endpoint: &str) -> bool {
     endpoint.parse::<http::Uri>().is_ok_and(|uri| {
         matches!(uri.scheme_str(), Some("http" | "https"))
             && uri.host().is_some_and(|h| !h.is_empty())
             && uri.query().is_none()
+            // Credentials go in `headers`, not in a URL that may be logged.
+            && !uri.authority().is_some_and(|a| a.as_str().contains('@'))
     })
 }
 
@@ -267,9 +293,13 @@ async fn run(
     // Lines are converted here, off the request path.
     let convert = |line: Vec<u8>| {
         queued.fetch_sub(line.len(), Ordering::Relaxed);
-        serde_json::from_slice::<serde_json::Value>(&line)
+        let converted = serde_json::from_slice::<serde_json::Value>(&line)
             .ok()
-            .map(|value| record(&value))
+            .map(|value| record(&value));
+        if converted.is_none() {
+            counters.failed.fetch_add(1, Ordering::Relaxed);
+        }
+        converted
     };
     // A record that did not fit the previous batch starts the next one.
     let mut next: Option<LogRecord> = None;
@@ -320,7 +350,11 @@ async fn run(
                 ..Default::default()
             }],
         };
-        match export(&mut exporter, request).await {
+        // One limit for connecting and sending together.
+        let exported = tokio::time::timeout(EXPORT_TIMEOUT, export(&mut exporter, request))
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("no answer within {EXPORT_TIMEOUT:?}")));
+        match exported {
             Ok(partial) => {
                 let rejected = partial
                     .as_ref()
@@ -328,7 +362,7 @@ async fn run(
                 counters.exported.fetch_add(n - rejected, Ordering::Relaxed);
                 counters.failed.fetch_add(rejected, Ordering::Relaxed);
                 if rejected > 0 {
-                    let message = partial.map(|p| p.error_message).unwrap_or_default();
+                    let message = partial.map(|p| cut(&p.error_message)).unwrap_or_default();
                     report(&format!(
                         "the collector rejected {rejected} records: {message}"
                     ));
@@ -356,7 +390,7 @@ async fn export(
             let response = client
                 .export(request)
                 .await
-                .map_err(|s| anyhow::anyhow!("{}: {}", s.code(), s.message()))?;
+                .map_err(|s| anyhow::anyhow!("{}: {}", s.code(), cut(s.message())))?;
             Ok(response.into_inner().partial_success)
         }
         Exporter::Http {
@@ -376,7 +410,7 @@ async fn export(
             let body = response.bytes().await.unwrap_or_default();
             if !status.is_success() {
                 // The collector's reason, cut short (a Status message, or text).
-                let reason: String = String::from_utf8_lossy(&body).chars().take(200).collect();
+                let reason = cut(&String::from_utf8_lossy(&body));
                 anyhow::bail!("the collector answered {status}: {reason}");
             }
             Ok(ExportLogsServiceResponse::decode(body)
@@ -384,6 +418,44 @@ async fn export(
                 .and_then(|r| r.partial_success))
         }
     }
+}
+
+/// Nanoseconds since the epoch of a log line's `ts` (`2026-12-07T01:02:03.456Z`, as
+/// [`crate::log::rfc3339`] writes it).
+fn unix_nanos(ts: &str) -> Option<u64> {
+    let b = ts.as_bytes();
+    if b.len() != 24
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[19] != b'.'
+        || b[23] != b'Z'
+    {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>| ts.get(r)?.parse::<u32>().ok();
+    let month = time::Month::try_from(u8::try_from(n(5..7)?).ok()?).ok()?;
+    let date =
+        time::Date::from_calendar_date(i32::try_from(n(0..4)?).ok()?, month, n(8..10)? as u8)
+            .ok()?;
+    let at = time::Time::from_hms_milli(
+        n(11..13)? as u8,
+        n(14..16)? as u8,
+        n(17..19)? as u8,
+        n(20..23)? as u16,
+    )
+    .ok()?;
+    u64::try_from(
+        time::PrimitiveDateTime::new(date, at)
+            .assume_utc()
+            .unix_timestamp_nanos(),
+    )
+    .ok()
+}
+
+/// A collector's message, cut short for the log.
+fn cut(message: &str) -> String {
+    message.chars().take(200).collect()
 }
 
 fn string(s: &str) -> AnyValue {
@@ -474,13 +546,19 @@ pub fn record(line: &serde_json::Value) -> LogRecord {
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or_default();
+    // When it happened (the line's `ts`), not when it was converted, which may be much later.
+    let at = fields
+        .get("ts")
+        .and_then(|t| t.as_str())
+        .and_then(unix_nanos)
+        .unwrap_or(now);
     let (severity, text) = if warn {
         (SeverityNumber::Warn, "WARN")
     } else {
         (SeverityNumber::Info, "INFO")
     };
     LogRecord {
-        time_unix_nano: now,
+        time_unix_nano: at,
         observed_time_unix_nano: now,
         severity_number: severity as i32,
         severity_text: text.into(),
@@ -528,6 +606,16 @@ mod tests {
     }
 
     #[test]
+    fn records_carry_the_event_time() {
+        let r = record(&serde_json::json!({ "event": "dns", "ts": "2026-12-07T01:02:03.456Z" }));
+        assert_eq!(r.time_unix_nano, 1_796_605_323_456_000_000);
+        assert!(r.observed_time_unix_nano > r.time_unix_nano);
+        assert_eq!(unix_nanos("2026-12-07T01:02:03Z"), None);
+        let line = crate::log::rfc3339(SystemTime::UNIX_EPOCH + Duration::from_millis(1234));
+        assert_eq!(unix_nanos(&line), Some(1_234_000_000));
+    }
+
+    #[test]
     fn appends_the_logs_path() {
         assert_eq!(http_url("http://c:4318"), "http://c:4318/v1/logs");
         assert_eq!(http_url("https://c:4318/"), "https://c:4318/v1/logs");
@@ -536,5 +624,8 @@ mod tests {
         assert!(!valid_endpoint("http://"));
         assert!(!valid_endpoint("https://c:4318?x=1"));
         assert!(!valid_endpoint("c:4317"));
+        assert!(!valid_endpoint("https://user:pass@c:4318"));
+        assert!(has_path("https://c:4317/prefix"));
+        assert!(!has_path("https://c:4317/"));
     }
 }
