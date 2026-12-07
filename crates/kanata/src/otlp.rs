@@ -23,6 +23,9 @@ use crate::settings::{Otlp as Settings, OtlpProtocol, ValueFrom};
 
 /// Records sent in one export at most.
 const BATCH: usize = 512;
+/// Encoded bytes of the records of one export at most: below the 4 MiB that collectors commonly
+/// accept per gRPC message, with logged bodies of 16 KiB.
+const BATCH_BYTES: usize = 3 << 20;
 /// How long records wait to be sent with others.
 const FLUSH: Duration = Duration::from_secs(1);
 /// One export, connecting included.
@@ -111,7 +114,9 @@ impl Otlp {
             OtlpProtocol::HttpProtobuf => {
                 let mut builder = reqwest::Client::builder()
                     .timeout(EXPORT_TIMEOUT)
-                    .redirect(reqwest::redirect::Policy::none());
+                    .redirect(reqwest::redirect::Policy::none())
+                    // Directly, like the gRPC client: not through HTTP(S)_PROXY.
+                    .no_proxy();
                 if let Some(pem) = &ca {
                     builder = builder.add_root_certificate(
                         reqwest::Certificate::from_pem(pem).context("log.otlp.ca")?,
@@ -192,13 +197,31 @@ async fn run(
     mut rx: mpsc::Receiver<LogRecord>,
     counters: Arc<Counters>,
 ) {
+    use prost::Message as _;
     let mut reported: Option<Instant> = None;
-    while let Some(first) = rx.recv().await {
+    // A record that did not fit the previous batch starts the next one.
+    let mut next: Option<LogRecord> = None;
+    loop {
+        let first = match next.take() {
+            Some(record) => record,
+            None => match rx.recv().await {
+                Some(record) => record,
+                None => break,
+            },
+        };
+        let mut size = first.encoded_len();
         let mut batch = vec![first];
         let deadline = tokio::time::Instant::now() + FLUSH;
         while batch.len() < BATCH {
             match tokio::time::timeout_at(deadline, rx.recv()).await {
-                Ok(Some(record)) => batch.push(record),
+                Ok(Some(record)) => {
+                    size += record.encoded_len();
+                    if size > BATCH_BYTES {
+                        next = Some(record);
+                        break;
+                    }
+                    batch.push(record);
+                }
                 _ => break,
             }
         }

@@ -114,58 +114,135 @@ impl LogsService for Received {
     }
 }
 
+/// A self-signed certificate for `localhost`: (certificate PEM, key PEM).
+fn localhost_cert() -> (String, String) {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    let cert = params.self_signed(&key).unwrap();
+    (cert.pem(), key.serialize_pem())
+}
+
 async fn grpc_collector(received: Received) -> std::net::SocketAddr {
+    grpc_collector_tls(received, None).await
+}
+
+async fn grpc_collector_tls(
+    received: Received,
+    tls: Option<(String, String)>,
+) -> std::net::SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let incoming = futures_util::stream::unfold(listener, |l| async move {
-        let r = l.accept().await.map(|(s, _)| s);
-        Some((r, l))
-    });
-    tokio::spawn(
-        tonic::transport::Server::builder()
-            .add_service(LogsServiceServer::new(received))
-            .serve_with_incoming(incoming),
-    );
+    let service = LogsServiceServer::new(received);
+    match tls.map(|(cert, key)| acceptor(&cert, &key, vec![b"h2".to_vec()])) {
+        None => {
+            let incoming = futures_util::stream::unfold(listener, |l| async move {
+                let r = l.accept().await.map(|(s, _)| s);
+                Some((r, l))
+            });
+            tokio::spawn(
+                tonic::transport::Server::builder()
+                    .add_service(service)
+                    .serve_with_incoming(incoming),
+            );
+        }
+        // TLS with an explicit provider, so that the proxy's own choice is what is tested.
+        Some(acceptor) => {
+            let incoming =
+                futures_util::stream::unfold((listener, acceptor), |(l, acceptor)| async move {
+                    let r = match l.accept().await {
+                        Ok((s, _)) => acceptor.accept(s).await,
+                        Err(e) => Err(e),
+                    };
+                    Some((r, (l, acceptor)))
+                });
+            tokio::spawn(
+                tonic::transport::Server::builder()
+                    .add_service(service)
+                    .serve_with_incoming(incoming),
+            );
+        }
+    }
     addr
 }
 
+/// A TLS acceptor for `cert` with the ring provider.
+fn acceptor(cert: &str, key: &str, alpn: Vec<Vec<u8>>) -> tokio_rustls::TlsAcceptor {
+    use rustls::pki_types::pem::PemObject as _;
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![rustls::pki_types::CertificateDer::from_pem_slice(cert.as_bytes()).unwrap()],
+        rustls::pki_types::PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap(),
+    )
+    .unwrap();
+    config.alpn_protocols = alpn;
+    tokio_rustls::TlsAcceptor::from(Arc::new(config))
+}
+
 async fn http_collector(received: Received) -> std::net::SocketAddr {
-    use http_body_util::BodyExt as _;
-    use prost::Message as _;
+    http_collector_tls(received, None).await
+}
+
+async fn http_collector_tls(
+    received: Received,
+    tls: Option<(String, String)>,
+) -> std::net::SocketAddr {
+    let acceptor = tls.map(|(cert, key)| acceptor(&cert, &key, vec![b"http/1.1".to_vec()]));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
             let received = received.clone();
+            let acceptor = acceptor.clone();
             tokio::spawn(async move {
-                let service = hyper::service::service_fn(move |req: hyper::Request<_>| {
-                    let received = received.clone();
-                    async move {
-                        assert_eq!(req.uri().path(), "/v1/logs");
-                        assert_eq!(req.headers()["content-type"], "application/x-protobuf");
-                        let authorization = req
-                            .headers()
-                            .get("authorization")
-                            .map(|v| v.to_str().unwrap().to_string());
-                        let body: hyper::body::Incoming = req.into_body();
-                        let bytes = body.collect().await.unwrap().to_bytes();
-                        received.take(
-                            ExportLogsServiceRequest::decode(bytes).unwrap(),
-                            authorization,
-                        );
-                        Ok::<_, std::convert::Infallible>(hyper::Response::new(
-                            http_body_util::Full::new(bytes::Bytes::new()),
-                        ))
+                match acceptor {
+                    Some(acceptor) => {
+                        if let Ok(stream) = acceptor.accept(stream).await {
+                            serve_http(stream, received).await;
+                        }
                     }
-                });
-                let _ = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
-                    .await;
+                    None => serve_http(stream, received).await,
+                }
             });
         }
     });
     addr
+}
+
+async fn serve_http<S>(stream: S, received: Received)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    use http_body_util::BodyExt as _;
+    use prost::Message as _;
+    let service = hyper::service::service_fn(move |req: hyper::Request<_>| {
+        let received = received.clone();
+        async move {
+            assert_eq!(req.uri().path(), "/v1/logs");
+            assert_eq!(req.headers()["content-type"], "application/x-protobuf");
+            let authorization = req
+                .headers()
+                .get("authorization")
+                .map(|v| v.to_str().unwrap().to_string());
+            let body: hyper::body::Incoming = req.into_body();
+            let bytes = body.collect().await.unwrap().to_bytes();
+            received.take(
+                ExportLogsServiceRequest::decode(bytes).unwrap(),
+                authorization,
+            );
+            Ok::<_, std::convert::Infallible>(hyper::Response::new(http_body_util::Full::new(
+                bytes::Bytes::new(),
+            )))
+        }
+    });
+    let _ = hyper::server::conn::http1::Builder::new()
+        .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+        .await;
 }
 
 struct Env {
@@ -275,7 +352,16 @@ async fn exports(env: &Env, received: &Received) {
         received.authorization.lock().unwrap().as_deref(),
         Some("Bearer collector-token")
     );
-    assert!(env.metric("kanata_otlp_exported_total").await >= 2);
+    // Counted once the collector has answered.
+    let mut exported = 0;
+    for _ in 0..100 {
+        exported = env.metric("kanata_otlp_exported_total").await;
+        if exported >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(exported >= 2, "{exported}");
     assert_eq!(env.metric("kanata_otlp_failed_total").await, 0);
 }
 
@@ -317,4 +403,57 @@ async fn counts_failed_exports() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("no failed export counted");
+}
+
+/// An `https://` collector with a certificate from `ca`, over both protocols.
+#[tokio::test]
+async fn exports_over_tls() {
+    let (cert, key) = localhost_cert();
+    let dir = tempfile::tempdir().unwrap();
+    let ca = dir.path().join("collector.pem");
+    std::fs::write(&ca, &cert).unwrap();
+    let received = Received::default();
+    let addr = grpc_collector_tls(received.clone(), Some((cert.clone(), key.clone()))).await;
+    let env = start(&format!(
+        "endpoint = \"https://localhost:{}\"\nca = \"{}\"",
+        addr.port(),
+        ca.display()
+    ))
+    .await;
+    exports(&env, &received).await;
+
+    let received = Received::default();
+    let addr = http_collector_tls(received.clone(), Some((cert, key))).await;
+    let env = start(&format!(
+        "endpoint = \"https://localhost:{}\"\nprotocol = \"http/protobuf\"\nca = \"{}\"",
+        addr.port(),
+        ca.display()
+    ))
+    .await;
+    exports(&env, &received).await;
+}
+
+/// A collector that does not answer holds the export; records beyond the queue are dropped and
+/// counted, and requests are not held up.
+#[tokio::test]
+async fn drops_records_beyond_the_queue() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+    let env = start(&format!(
+        "endpoint = \"http://{addr}\"\nprotocol = \"http/protobuf\"\nqueue = 1"
+    ))
+    .await;
+    assert_eq!(env.send("/allowed", "").await.status, 200);
+    // Once the first batch is being sent, nothing takes records off the queue.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    for _ in 0..4 {
+        assert_eq!(env.send("/allowed", "").await.status, 200);
+    }
+    assert!(env.metric("kanata_otlp_dropped_total").await > 0);
 }
