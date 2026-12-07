@@ -468,7 +468,7 @@ may_change = ["headers"]      # also "query", "body"
 | `name`, `source`, `slots`, `hosts` | Required |
 | `ports`, `paths` | Where the request is sent (a route's target for a routed request); ports default to 443, TLS only |
 | `may_change` | What the broker may change: `headers` (default), `query`, `body`. Method, scheme, host, port and path never change |
-| `body` | `required` (default): the broker gets the whole body, and a body over `limits.body_scan` or still streaming is refused (`rewrite-required`). `if-read`: such a body is not given to the broker (it is told so, `body_omitted`) and goes to the upstream as the client sent it, with the client's `content-length` and `content-encoding`; `may_change` may then not contain `body` |
+| `body` | `required` (default): the broker gets the whole body, and a body over `limits.body_scan` or still streaming is refused (`rewrite-required`). `if-read`: such a body is not given to the broker (it is told so, `body_omitted`) and goes to the upstream as the client sent it, with the client's `content-length` and `content-encoding`; `may_change` may then not contain `body`. An allow with `on_unscannable = "block"` still refuses such a body from a client holding placeholders (with `placeholders = true` it always does) before the broker is reached |
 | `placeholders` | `true`: the slots issue placeholders (with their `hints`), which may go to the rule's hosts, like an inject rule's (any port, path or method of those hosts; elsewhere `placeholder-to-unbound-host`) |
 
 The broker gets the request as it will be sent (method, URL, headers without hop-by-hop,

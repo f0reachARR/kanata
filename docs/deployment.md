@@ -218,8 +218,9 @@ API, the caller should check:
   client cannot work with rewrite rules.
 - **Exfiltration through allowed destinations.** What can be sent to an allowed destination can
   leave through it.
-- **Where placeholders are sent.** A placeholder sent to a host where it is not injected is
-  refused (`placeholder-to-unbound-host`), also when percent-encoded, escaped in JSON or encoded
+- **Where placeholders are sent.** A placeholder sent to a host where it is not injected (nor a
+  host of a broker rule with `placeholders = true` for its slot) is refused
+  (`placeholder-to-unbound-host`), also when percent-encoded, escaped in JSON or encoded
   in a form. Compressed bodies, bodies over the inspection limit or still streaming, and
   passthrough and tunnel connections are not looked at. This catches mistakes; it is not a
   control, and it does not need to be: placeholders are worthless outside the proxy.
