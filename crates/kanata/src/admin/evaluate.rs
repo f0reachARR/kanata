@@ -302,6 +302,8 @@ fn evaluation(
             .into();
     }
     let mut changed = req.headers.clone();
+    // As the proxy does: headers named in `Connection` go first.
+    crate::handler::headers::drop_connection_named(&mut changed);
     let stripped = effective.strip_headers(&verdict, &head, &mut changed);
     if !stripped.is_empty() {
         out["stripped_headers"] = json!(stripped);

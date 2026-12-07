@@ -22,7 +22,7 @@ use crate::upstream::{Body, UpstreamError};
 use kanata_policy::eval::OpenConnection;
 
 mod broker;
-mod headers;
+pub(crate) mod headers;
 mod owned;
 mod respond;
 mod upstream;
