@@ -1653,6 +1653,12 @@ profile = "watch"
     let req = Req::https("api.example", "/v1/x");
     let head = req.head();
     assert!(w.broker_for(&w.check(&head).unwrap(), &head).is_none());
+    // TRACE would echo what the broker added: refused on its hosts, whatever the path.
+    let mut trace = Req::https("api.example", "/v2/x");
+    trace.method = "TRACE".into();
+    let blocked = e.check(&trace.head()).unwrap_err();
+    assert_eq!(blocked.reason, BlockReason::NotAllowed);
+    assert_eq!(blocked.rule.as_deref(), Some("svc/broker/hmac"));
 }
 
 /// A broker rule with `placeholders` issues its slots' placeholders and binds them to its hosts,
@@ -1785,4 +1791,64 @@ profile = "p"
     // Only the wildcard list applies here, and no inject rule writes authorization.
     let (removed, _) = strip("other.example");
     assert_eq!(removed, ["authorization", "content-type", "cookie"]);
+}
+
+/// Header lists keep what inject rules read to choose and write the value: the headers keys
+/// come from, and `content-type` for body keys and body injection.
+#[test]
+fn header_lists_keep_what_inject_rules_read() {
+    let text = r#"
+api_version = "v1"
+[secret_sources.env]
+type = "env"
+[secrets.a]
+source = "env"
+ref = "KANATA_A"
+[secrets.b]
+source = "env"
+ref = "KANATA_B"
+[rulesets.api.slots.key]
+placeholder = "k-{id}"
+[[rulesets.api.inject]]
+slot = "key"
+hosts = ["api.example"]
+header = "authorization"
+keys = { org = ["header.x-org", "body_json.org"] }
+[rulesets.form.slots.key]
+placeholder = "f-{id}"
+[[rulesets.form.inject]]
+slot = "key"
+hosts = ["form.example"]
+in = "body"
+param = "token"
+[rulesets.guard]
+[[rulesets.guard.restrict]]
+hosts = ["api.example", "form.example"]
+headers = ["accept"]
+[profiles.p]
+rulesets = ["guard", "api", "form"]
+[profiles.p.secrets]
+"api.key" = [{ when = { org = "x" }, secret = "a" }, { secret = "b" }]
+"form.key" = "a"
+[[clients]]
+name = "c"
+source = "10.0.0.1"
+profile = "p"
+"#;
+    let mut s = settings();
+    s.env_refs = vec!["KANATA_".into()];
+    let e = testutil::effective(text, &s, "c");
+    let strip = |host: &str| {
+        let req = Req::https(host, "/")
+            .header("accept", "*/*")
+            .header("content-type", "application/json")
+            .header("x-org", "x")
+            .header("cookie", "a=b");
+        let head = req.head();
+        let verdict = e.check(&head).unwrap();
+        let mut headers = head.headers.to_vec();
+        e.strip_headers(&verdict, &head, &mut headers)
+    };
+    assert_eq!(strip("api.example"), ["cookie"]);
+    assert_eq!(strip("form.example"), ["cookie", "x-org"]);
 }

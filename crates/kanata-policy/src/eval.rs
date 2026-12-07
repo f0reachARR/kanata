@@ -336,8 +336,10 @@ pub fn apply_changes(verdict: &Verdict<'_>, headers: &mut Vec<(String, Vec<u8>)>
 impl Effective {
     /// Removes the headers the client sent that a restrict rule with a header list on the
     /// request's host and port does not keep (every such rule must keep a header for it to
-    /// stay). Framing, hop-by-hop, `content-encoding`, `sec-websocket-*` and headers written by
-    /// the client's inject rules for the request's host (or its route's target) are always kept.
+    /// stay). Framing, hop-by-hop, `content-encoding`, `sec-websocket-*` and what the client's
+    /// inject rules for the request's host (or its route's target) need (the header they write,
+    /// the headers they take keys from, `content-type` for body keys or body injection) are
+    /// always kept.
     /// Applies before header changes, so nothing kanata writes is removed. Returns the names
     /// removed, sorted, once each.
     pub fn strip_headers(
@@ -357,16 +359,30 @@ impl Effective {
             return vec![];
         }
         let to = verdict.destination(head);
-        let injected: Vec<&str> = self
-            .injects
-            .iter()
-            .filter(|i| {
-                i.location == InjectIn::Header
-                    && (crate::host::host_matches(&to.host, &i.hosts)
-                        || crate::host::host_matches(&host, &i.hosts))
-            })
-            .filter_map(|i| i.header.as_deref())
-            .collect();
+        // What the client's inject rules for this host (or the route's target) need: the
+        // header they write, the headers they take keys from, and `content-type` to read a body
+        // they take keys from or write into.
+        let mut injected: Vec<&str> = Vec::new();
+        for i in self.injects.iter().filter(|i| {
+            crate::host::host_matches(&to.host, &i.hosts)
+                || crate::host::host_matches(&host, &i.hosts)
+        }) {
+            if i.location == InjectIn::Header
+                && let Some(header) = i.header.as_deref()
+            {
+                injected.push(header);
+            }
+            if i.location == InjectIn::Body {
+                injected.push("content-type");
+            }
+            for source in i.keys.iter().flat_map(|(_, sources)| sources) {
+                match source {
+                    crate::compile::KeySource::Header(name) => injected.push(name),
+                    crate::compile::KeySource::BodyJson(_) => injected.push("content-type"),
+                    crate::compile::KeySource::Query(_) | crate::compile::KeySource::Host => {}
+                }
+            }
+        }
         let mut removed = Vec::new();
         headers.retain(|(name, _)| {
             let kept = crate::compile::always_kept(name)
@@ -666,6 +682,16 @@ impl Effective {
             Ok(d) => (d.route, d.allow_private, d.unscannable),
             Err(_) => (None, false, None),
         };
+        // TRACE would echo what a broker rule added (signatures, credentials) back: refused
+        // where a broker rule may get the request, on the host named or a route's target.
+        if method == "TRACE"
+            && let Some(broker) = self.brokers.iter().find(|b| {
+                crate::host::host_matches(&host, &b.hosts)
+                    || route.is_some_and(|r| crate::host::host_matches(&r.host, &b.hosts))
+            })
+        {
+            return Err(Blocked::by(BlockReason::NotAllowed, &broker.id));
+        }
         let (changes, respond) = match &decided {
             Ok(d) => (d.changes.clone(), d.respond),
             Err(_) => (vec![], None),

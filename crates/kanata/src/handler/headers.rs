@@ -12,7 +12,7 @@ const REFLECTING_HEADERS: &[&str] = &["location", "content-location", "link", "r
 /// Drops the end-to-end headers the client's `Connection` header names, and those names from it,
 /// so that a header a rule (or a broker) sets afterwards is not dropped as hop-by-hop on the way
 /// out. Hop-by-hop names (`upgrade`, `te`, ...) stay: [`forwarded_headers`] decides on them.
-pub(super) fn drop_connection_named(headers: &mut Vec<(String, Vec<u8>)>) {
+pub(crate) fn drop_connection_named(headers: &mut Vec<(String, Vec<u8>)>) {
     let named: Vec<String> = connection_options(
         headers
             .iter()
