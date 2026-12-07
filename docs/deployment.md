@@ -118,7 +118,8 @@ clients' subnet (route 0.0.0.0/0 → ENI A)        egress subnet (route 0.0.0.0/
   Limit the former with security groups and network ACLs, or put clients in a VPC of their own.
   Give client instances no instance profile.
 - **Security groups.** ENI A: inbound from the clients' subnet for all TCP (every port is
-  intercepted) and UDP 53. ENI B: no inbound; outbound to the upstreams and secret sources.
+  intercepted) and UDP 53. ENI B: no inbound; outbound to the upstreams, the secret sources and,
+  with `log.otlp`, the OTLP collector.
   Bind `admin.listen` and `admin.metrics` to ENI B's address or loopback; the generated rules
   also drop clients' connections to them.
 - **IPv6.** Set `dns.range6`, route `::/0` of the clients' subnet to ENI A too, and give the

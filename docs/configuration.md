@@ -120,9 +120,10 @@ hold no values, header values or query values either. They are sent in batches i
 background (at most a second late); the request path never waits for the collector, and when
 `queue` is full, records are dropped for OTLP only. `/metrics` counts them in
 `kanata_otlp_exported_total`, `kanata_otlp_failed_total` and `kanata_otlp_dropped_total`, and
-failures are logged at most once a minute. Header values are read at start, from the
+failures are logged at most once a minute. A batch that fails is counted, not sent again. Batches
+hold at most 512 records and 3 MiB. Header values are read at start, from the
 environment or a file, so that they stay out of the settings. The collector is reached directly
-from the proxy host (not through `upstream.proxy`). Records still queued when the proxy stops are
+from the proxy host (not through `upstream.proxy` nor `HTTP(S)_PROXY`). Records still queued when the proxy stops are
 lost.
 
 `SIGHUP` reopens the log files and, in `static` mode, reloads the configuration file (which is
