@@ -462,7 +462,7 @@ pub struct DenyRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub hosts: Vec<String>,
-    /// Empty means 80 and 443.
+    /// Empty means every port.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ports: Vec<u16>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -490,7 +490,7 @@ pub struct RestrictRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub hosts: Vec<String>,
-    /// Empty means 80 and 443.
+    /// Empty means every port.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ports: Vec<u16>,
     /// The methods allowed (empty: any).
