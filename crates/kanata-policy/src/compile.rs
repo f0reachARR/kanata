@@ -386,11 +386,23 @@ pub struct CompiledBroker {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
     pub may_change: Vec<crate::config::BrokerChange>,
+    pub body: crate::config::BrokerBody,
+    /// The rule's slots issue placeholders, bound to its hosts.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub placeholders: bool,
     #[serde(skip)]
     pub path_patterns: Vec<Vec<String>>,
 }
 
 impl CompiledBroker {
+    /// Whether a placeholder of `slot` (`<ruleset>.<slot>`) may go to `host` (normalized)
+    /// because of this rule.
+    pub fn binds(&self, slot: &str, host: &str) -> bool {
+        self.placeholders
+            && self.slots.iter().any(|(_, key, _)| key == slot)
+            && crate::host::host_matches(host, &self.hosts)
+    }
+
     /// Whether a request sent to `host` (normalized) on `port` over TLS fits the rule in every
     /// reading of its path.
     pub fn matches_all(&self, host: &str, port: u16, tls: bool, readings: &[Vec<String>]) -> bool {

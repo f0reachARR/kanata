@@ -47,6 +47,17 @@ pub(super) fn validate_ruleset(
                 "a broker rule names the slots whose values the broker gets",
             ));
         }
+        if rule.body == crate::config::BrokerBody::IfRead
+            && rule.may_change.contains(&crate::config::BrokerChange::Body)
+        {
+            report.error(rule_issue(
+                &res,
+                &id,
+                IssueCode::InvalidField,
+                "a broker rule with `body = \"if-read\"` may not change the body: it does not \
+                 always get it",
+            ));
+        }
         for slot in &rule.slots {
             if !ruleset.slots.contains_key(slot) {
                 report.error(rule_issue(

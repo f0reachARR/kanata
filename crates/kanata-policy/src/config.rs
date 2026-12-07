@@ -249,6 +249,29 @@ pub struct BrokerRule {
     /// port and path never change.
     #[serde(default = "default_may_change")]
     pub may_change: Vec<BrokerChange>,
+    /// Whether the broker needs the whole body (`required`, the default: a body that cannot be
+    /// read is refused) or gets it only when it was read (`if-read`: otherwise the body goes
+    /// to the upstream as the client sent it, and the broker is told it was omitted).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub body: BrokerBody,
+    /// Whether the rule's slots issue placeholders, which may then go to the rule's hosts.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub placeholders: bool,
+}
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+/// Whether a broker needs the whole request body.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum BrokerBody {
+    /// The whole body; a body over `limits.body_scan` or still streaming is refused.
+    #[default]
+    Required,
+    /// The whole body when it was read; otherwise none, and the body is sent as it came.
+    IfRead,
 }
 
 fn default_may_change() -> Vec<BrokerChange> {

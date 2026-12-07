@@ -924,3 +924,23 @@ fn refuses_invalid_broker_rules() {
         "broker-overlap",
     );
 }
+
+#[test]
+fn broker_body_and_placeholders() {
+    let (snap, _) = ok(&BROKER.replace(
+        "paths = [\"/v1/**\"]\n",
+        "paths = [\"/v1/**\"]\nbody = \"if-read\"\nplaceholders = true\n",
+    ));
+    let e = &snap.client("c").unwrap().effective;
+    assert_eq!(e.brokers[0].body, crate::config::BrokerBody::IfRead);
+    assert!(e.brokers[0].placeholders);
+    assert_eq!(e.slots[0].key, "svc.key");
+    // A broker that may not get the body cannot change it.
+    fails_with(
+        &BROKER.replace(
+            "paths = [\"/v1/**\"]\n",
+            "paths = [\"/v1/**\"]\nbody = \"if-read\"\nmay_change = [\"headers\", \"body\"]\n",
+        ),
+        "invalid-field",
+    );
+}

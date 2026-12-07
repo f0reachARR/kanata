@@ -99,7 +99,7 @@ pub(super) fn build_effective(
         }
         rules.extend(derived);
         for rule in &rs.broker {
-            let mut slots = Vec::new();
+            let mut broker_slots = Vec::new();
             for slot in &rule.slots {
                 let key = format!("{rs_name}.{slot}");
                 // Exactly one secret without conditions (checked by validation).
@@ -107,18 +107,27 @@ pub(super) fn build_effective(
                     .get(&key)
                     .and_then(|a| (a.0.len() == 1 && a.0[0].when.is_empty()).then(|| &a.0[0]))
                 {
-                    slots.push((slot.clone(), key, entry.secret.clone()));
+                    broker_slots.push((slot.clone(), key, entry.secret.clone()));
                 }
             }
-            if slots.len() != rule.slots.len() {
+            if broker_slots.len() != rule.slots.len() {
                 continue;
+            }
+            if rule.placeholders {
+                for (slot_name, key, _) in &broker_slots {
+                    if let (Some(slot), Some(assignment)) =
+                        (rs.slots.get(slot_name), secrets.get(key))
+                    {
+                        activate_slot(&mut slots, key, rs_name, slot_name, slot, &assignment.0);
+                    }
+                }
             }
             brokers.push(CompiledBroker {
                 id: format!("{rs_name}/broker/{}", rule.name),
                 ruleset: rs_name.clone(),
                 name: rule.name.clone(),
                 source: rule.source.clone(),
-                slots,
+                slots: broker_slots,
                 hosts: rule.hosts.iter().map(|h| h.to_ascii_lowercase()).collect(),
                 ports: if rule.ports.is_empty() {
                     vec![443]
@@ -127,6 +136,8 @@ pub(super) fn build_effective(
                 },
                 paths: rule.paths.clone(),
                 may_change: rule.may_change.clone(),
+                body: rule.body,
+                placeholders: rule.placeholders,
                 path_patterns: rule.paths.iter().map(|p| path::pattern(p)).collect(),
             });
         }

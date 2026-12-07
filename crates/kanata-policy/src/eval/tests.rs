@@ -1654,3 +1654,71 @@ profile = "watch"
     let head = req.head();
     assert!(w.broker_for(&w.check(&head).unwrap(), &head).is_none());
 }
+
+/// A broker rule with `placeholders` issues its slots' placeholders and binds them to its hosts,
+/// whatever its paths; elsewhere they are refused as usual.
+#[test]
+fn broker_placeholders_go_to_broker_hosts() {
+    let text = r#"
+api_version = "v1"
+[secret_sources.b]
+type = "grpc"
+endpoint = "unix:/run/broker.sock"
+[secret_sources.ssm]
+type = "aws-ssm"
+region = "ap-northeast-1"
+[secrets.k]
+source = "ssm"
+ref = "/aws/creds"
+[rulesets.aws.slots.creds]
+placeholder = "AKIA{id}"
+[[rulesets.aws.allow]]
+hosts = ["s3.example", "other.example"]
+[[rulesets.aws.broker]]
+name = "sigv4"
+source = "b"
+slots = ["creds"]
+hosts = ["s3.example"]
+paths = ["/bucket/**"]
+body = "if-read"
+placeholders = true
+[profiles.p]
+rulesets = ["aws"]
+secrets = { "aws.creds" = "k" }
+[[clients]]
+name = "c"
+source = "10.0.0.1"
+profile = "p"
+"#;
+    let e = testutil::effective(text, &settings(), "c");
+    assert_eq!(e.slots.len(), 1);
+    assert_eq!(e.slots[0].key, "aws.creds");
+    let placeholders = [Placeholder {
+        slot: "aws.creds".into(),
+        field: String::new(),
+        value: "AKIAAAAAAAAAAAAAAAAA".into(),
+    }];
+    let plan = |host: &str, path: &str| {
+        let auth =
+            "AWS4-HMAC-SHA256 Credential=AKIAAAAAAAAAAAAAAAAA/20261207/us-east-1/s3/aws4_request";
+        let req = Req::https(host, path).header("authorization", auth);
+        let head = req.head();
+        let verdict = e.check(&head).unwrap();
+        e.plan(&head, &verdict, req.body(), &placeholders)
+            .map(|p| p.items.len())
+            .map_err(|b| (b.reason, b.rule))
+    };
+    assert_eq!(plan("s3.example", "/bucket/key"), Ok(0));
+    // Bound by host, like inject rules: outside the broker's paths it is not refused.
+    assert_eq!(plan("s3.example", "/elsewhere"), Ok(0));
+    assert_eq!(
+        plan("other.example", "/bucket/key"),
+        Err((
+            BlockReason::PlaceholderToUnboundHost,
+            Some("aws/broker/sigv4".into())
+        ))
+    );
+    // Without `placeholders`, the slot issues none.
+    let e = testutil::effective(&text.replace("placeholders = true\n", ""), &settings(), "c");
+    assert!(e.slots.is_empty());
+}

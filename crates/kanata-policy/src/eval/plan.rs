@@ -249,7 +249,11 @@ impl Effective {
             }
             // The owner's slot is bound to the requests it owns, every field of it.
             let owned = verdict.rewrite.is_some_and(|rw| rw.slot == ph.slot) && self.is_current(ph);
+            // A broker rule with `placeholders` binds every field of its slots to its hosts.
+            let brokered =
+                self.brokers.iter().any(|b| b.binds(&ph.slot, &scan.host)) && self.is_current(ph);
             let bound = owned
+                || brokered
                 || self
                     .injects
                     .iter()
@@ -259,7 +263,13 @@ impl Effective {
                     .injects
                     .iter()
                     .find(|i| i.slot == ph.slot)
-                    .map(|i| i.id.as_str());
+                    .map(|i| i.id.as_str())
+                    .or_else(|| {
+                        self.brokers
+                            .iter()
+                            .find(|b| b.placeholders && b.slots.iter().any(|s| s.1 == ph.slot))
+                            .map(|b| b.id.as_str())
+                    });
                 return Err(Blocked {
                     reason: BlockReason::PlaceholderToUnboundHost,
                     rule: rule.map(str::to_string),

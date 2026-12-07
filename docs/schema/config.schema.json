@@ -930,6 +930,14 @@
           "default": [
             "headers"
           ]
+        },
+        "body": {
+          "description": "Whether the broker needs the whole body (`required`, the default: a body that cannot be\nread is refused) or gets it only when it was read (`if-read`: otherwise the body goes\nto the upstream as the client sent it, and the broker is told it was omitted).",
+          "$ref": "#/$defs/BrokerBody"
+        },
+        "placeholders": {
+          "description": "Whether the rule's slots issue placeholders, which may then go to the rule's hosts.",
+          "type": "boolean"
         }
       },
       "additionalProperties": false,
@@ -947,6 +955,21 @@
         "headers",
         "query",
         "body"
+      ]
+    },
+    "BrokerBody": {
+      "description": "Whether a broker needs the whole request body.",
+      "oneOf": [
+        {
+          "description": "The whole body; a body over `limits.body_scan` or still streaming is refused.",
+          "type": "string",
+          "const": "required"
+        },
+        {
+          "description": "The whole body when it was read; otherwise none, and the body is sent as it came.",
+          "type": "string",
+          "const": "if-read"
+        }
       ]
     },
     "Profile": {
