@@ -230,6 +230,14 @@ fn combine<'e>(outcomes: &[Reading<'e>]) -> Result<Decision<'e>, Blocked> {
         .copied()
         .filter(|r| r.headers.is_some() && everywhere(r))
         .collect();
+    // A response for some readings only would send the others upstream, to a host that may only
+    // have been stubbed: refused like other paths read differently.
+    if let Some(r) = matched
+        .iter()
+        .find(|r| r.respond.is_some() && !everywhere(r))
+    {
+        return Err(Blocked::by(BlockReason::BadPath, &r.id));
+    }
     let respond = first
         .iter()
         .copied()

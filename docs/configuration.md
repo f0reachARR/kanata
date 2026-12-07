@@ -256,7 +256,8 @@ respond = { status = 301, headers = { location = "https://api.example.com/" } }
 ```
 
 Changes and responses are constants. They apply when their rule matches the request as the client
-sent it in every reading of its path (with `%2F`); rules never match the changed request. Changes
+sent it in every reading of its path (with `%2F`); a response rule that matches only some readings
+refuses the request (`bad-path`) rather than sending it. Rules never match the changed request. Changes
 apply in rule order (rulesets in profile order, then rules), before placeholders are checked and
 values injected: removals first, then each value set replaces every header of that name. They may
 not touch `host`, hop-by-hop and framing headers, `content-encoding` (it decides whether kanata

@@ -1469,6 +1469,14 @@ headers = { set = { "x-team" = "b" } }
 [[rulesets.r.allow]]
 hosts = ["old.example"]
 respond = { status = 301, headers = { location = "https://api.example/" } }
+[[rulesets.r.allow]]
+hosts = ["stub.example"]
+paths = ["/a/*"]
+respond = { status = 403 }
+[[rulesets.r.allow]]
+hosts = ["stub.example"]
+paths = ["/a/*/*"]
+respond = { status = 404 }
 [rulesets.r.slots.key]
 placeholder = "key-{id}"
 [[rulesets.r.inject]]
@@ -1514,6 +1522,19 @@ fn fixed_responses_answer_instead_of_sending() {
     assert_eq!(
         verdict.respond.unwrap().respond.as_ref().unwrap().status,
         301
+    );
+    // Each reading of `/a/b%2Fc` gets another response: refused, never sent upstream.
+    assert_eq!(
+        e.check(&Req::https("stub.example", "/a/b%2Fc").head())
+            .map(|_| ())
+            .map_err(|b| b.reason),
+        Err(BlockReason::BadPath)
+    );
+    assert!(
+        e.check(&Req::https("stub.example", "/a/b").head())
+            .unwrap()
+            .respond
+            .is_some()
     );
 }
 
