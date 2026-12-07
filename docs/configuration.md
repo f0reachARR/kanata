@@ -227,7 +227,7 @@ mode = "passthrough"
 | --- | --- | --- |
 | `name` | all | Optional (required with `route`); the id is `<ruleset>/<table>/<name or index>` |
 | `hosts` | all | Required. `example.com` or `*.example.com` (subdomains only, never the apex) |
-| `ports` | all | Default 80 and 443 |
+| `ports` | all | Default 80 and 443 for allow and relay rules; a deny or restrict rule without `ports` applies on every port |
 | `methods`, `paths` | allow, deny, restrict | Optional (a restrict rule needs one of them: they are what it lets through). Paths are globs: `*` within a segment, `**` for any segments; matched after percent-decoding and collapsing `//`, case-insensitively. The path is forwarded as sent, so paths that upstreams may read differently are refused with `bad-path`: `.` or `..` segments, and `\`, `;` or control characters (also percent-encoded). A path with an encoded `/` (`%2F`) is decided both with it inside its segment and as a separator: a deny in either applies, an allow must hold in both, and inject rules apply only when both fit. Write such paths with `*` or `**`, for example `/api/v4/projects/**/issues` for `/api/v4/projects/group%2Fproject/issues` |
 | `unless` | deny | `{ methods, paths }`: requests that fit both (an empty list fits all) are left alone by this deny |
 | `allow_private` | allow, relay | Allow private addresses (and ranges in `private.allow`). With several matching allows, one is enough (every reading of a `%2F` path must have one) |
@@ -256,7 +256,8 @@ respond = { status = 301, headers = { location = "https://api.example.com/" } }
 ```
 
 Changes and responses are constants. They apply when their rule matches the request as the client
-sent it in every reading of its path (with `%2F`); rules never match the changed request. Changes
+sent it in every reading of its path (with `%2F`); a response rule that matches only some readings
+refuses the request (`bad-path`) rather than sending it. Rules never match the changed request. Changes
 apply in rule order (rulesets in profile order, then rules), before placeholders are checked and
 values injected: removals first, then each value set replaces every header of that name. They may
 not touch `host`, hop-by-hop and framing headers, `content-encoding` (it decides whether kanata

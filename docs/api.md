@@ -96,7 +96,8 @@ allows that a deny always overrides. The evaluation lists every matching allow i
 may be written, from the configuration alone: for each secret, the inject rules (`via: inject`)
 and rewrite rules (`via: rewrite`, through the broker) with their hosts, ports, methods and paths,
 whether plain HTTP is included, the assignment conditions (`when`) under which it is the secret
-chosen, and `denied` when a deny covers every such request. It is an upper bound: other denies
+chosen, and `denied` when a deny covers every such request and no route targets the destination
+(denies apply to the host the client names, so a route reaches past them). It is an upper bound: other denies
 and restrict rules may block more. It also lists the client's routes (`routes`), whose targets
 get the client's headers as sent, including credentials the client holds itself. Names only: the
 values never appear.

@@ -1256,6 +1256,9 @@ hosts = ["api.example"]
 [[rulesets.open.allow]]
 hosts = ["files.example"]
 [[rulesets.open.allow]]
+hosts = ["api.example", "files.example"]
+ports = [8443]
+[[rulesets.open.allow]]
 name = "a"
 hosts = ["mirror.example"]
 paths = ["/a/**"]
@@ -1313,6 +1316,26 @@ fn denies_win_wherever_they_are_written() {
     assert_eq!(stacked("GET", "api.example", "/admin/users"), Ok(None));
     assert_eq!(
         stacked("POST", "api.example", "/admin/users"),
+        Err(BlockReason::PathDenied)
+    );
+}
+
+#[test]
+fn denies_and_restricts_without_ports_apply_on_every_port() {
+    let e = testutil::effective(STACKED, &settings(), "c");
+    let on_8443 = |method: &str, host: &str, path: &str| {
+        let mut req = Req::https(host, path).method(method);
+        req.port = 8443;
+        e.check(&req.head()).map(|_| ()).map_err(|b| b.reason)
+    };
+    assert_eq!(on_8443("GET", "api.example", "/x"), Ok(()));
+    assert_eq!(
+        on_8443("DELETE", "api.example", "/x"),
+        Err(BlockReason::PathDenied)
+    );
+    assert_eq!(on_8443("GET", "files.example", "/pub/a"), Ok(()));
+    assert_eq!(
+        on_8443("GET", "files.example", "/private"),
         Err(BlockReason::PathDenied)
     );
 }
@@ -1446,6 +1469,14 @@ headers = { set = { "x-team" = "b" } }
 [[rulesets.r.allow]]
 hosts = ["old.example"]
 respond = { status = 301, headers = { location = "https://api.example/" } }
+[[rulesets.r.allow]]
+hosts = ["stub.example"]
+paths = ["/a/*"]
+respond = { status = 403 }
+[[rulesets.r.allow]]
+hosts = ["stub.example"]
+paths = ["/a/*/*"]
+respond = { status = 404 }
 [rulesets.r.slots.key]
 placeholder = "key-{id}"
 [[rulesets.r.inject]]
@@ -1491,6 +1522,19 @@ fn fixed_responses_answer_instead_of_sending() {
     assert_eq!(
         verdict.respond.unwrap().respond.as_ref().unwrap().status,
         301
+    );
+    // Each reading of `/a/b%2Fc` gets another response: refused, never sent upstream.
+    assert_eq!(
+        e.check(&Req::https("stub.example", "/a/b%2Fc").head())
+            .map(|_| ())
+            .map_err(|b| b.reason),
+        Err(BlockReason::BadPath)
+    );
+    assert!(
+        e.check(&Req::https("stub.example", "/a/b").head())
+            .unwrap()
+            .respond
+            .is_some()
     );
 }
 

@@ -41,11 +41,24 @@ without padding) signed with Ed25519:
 `scope` is `base64url(HMAC-SHA256(scope_key, route id, secret names))` over length-prefixed
 fields. For secrets from broker sources (`grpc`), whose values differ per client and per keys,
 the client's name and the keys are part of the input. So clients share a scope exactly when
-kanata carried the same origin credentials for them: with those credentials they have the same
-access at the origin, and a cache may share what it fetched with them. Values kanata writes for
-the target itself (an inject rule naming the target, such as the cache's own access key) are
-between kanata and the target: they are neither in `scope` nor in `inj`. The scope never depends on a value. It does not change
-with the configuration: revoked access reaches a cache through its own expiry and revalidation.
+kanata carried the same origin secrets for them. Values kanata writes for the target itself (an
+inject rule naming the target, such as the cache's own access key) are between kanata and the
+target: they are neither in `scope` nor in `inj`. The scope never depends on a value. It does not
+change with the configuration: revoked access reaches a cache through its own expiry and
+revalidation.
+
+The same `scope` does not mean the same credentials. kanata replaces a placeholder where the
+client put it, and the client writes the rest: text around the placeholder, the user name of
+Basic credentials, or a second header or parameter of the same name. Nor does it say which host
+the client named: one route may serve several hosts, and `htu` leaves out the query. A target
+that shares responses between clients must therefore key them on all of:
+
+- `aud`, `scope` and `origin`;
+- the full URL sent, query included;
+- the complete content of every `inj` location as received: each value of the header or
+  parameter, in order (hash it, it holds the real credential).
+
+A target may instead refuse requests where an `inj` location occurs more than once.
 
 ## What a target checks
 
@@ -57,7 +70,7 @@ with the configuration: revoked access reaches a cache through its own expiry an
 5. Optionally, `jti` was not seen before within the lifetime.
 
 Then, for example: fetch from the origin with the credentials at the places `inj` names and keep
-the responses under (`scope`, URL); treat any other credential in the request as the client's own
+the responses under the key above; treat any other credential in the request as the client's own
 (fetch or revalidate with it, never share across clients); serve requests without credentials
 only from what was fetched without credentials.
 

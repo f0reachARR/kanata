@@ -130,7 +130,10 @@ x-kanata-assertion: <JWS, alg EdDSA (Ed25519), typ "kanata-assertion+jwt">
   configuration: revoking access reaches the cache through its own expiry (TTL and
   revalidation), at no cost to its hit rate. It never depends on a
   real value (a hash of the value would let anyone holding it test guesses). Clients that share
-  an assignment share a scope; they have the same access at the origin.
+  an assignment share a scope, but not necessarily the same credentials: the client writes
+  everything around the placeholder (and may repeat the header). A cache that shares responses
+  keys them on the scope, the origin, the full URL and the content of the `inj` locations (see
+  [assertion.md](../assertion.md)).
 - A request without injection carries no `scope`. Whatever credentials the client sent are the
   cache server's to judge.
 - An `x-kanata-assertion` header sent by the client is removed.

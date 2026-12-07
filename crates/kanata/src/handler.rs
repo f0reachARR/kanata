@@ -177,6 +177,7 @@ pub async fn handle(ctx: Arc<ConnCtx>, req: Request<Incoming>) -> Response<Body>
     // Header changes apply before planning, so that placeholders are checked and values written
     // in the request that is sent; rules matched the request as the client sent it.
     let mut headers = headers.clone();
+    headers::drop_connection_named(&mut headers);
     eval::apply_changes(&verdict, &mut headers);
     let head = Head {
         headers: &headers,
@@ -404,7 +405,7 @@ async fn forward(
         }
         Err(response) => return response,
     };
-    let inj = carried_locations(&p, &record, &written);
+    let inj = carried_locations(&p, &record);
     if let Some(broker) = p.broker.clone() {
         record.broker = Some(broker.id.clone());
         match broker::run(&ctx.app, &broker, &p, &mut written).await {
@@ -431,14 +432,19 @@ fn carried_items<'p>(p: &'p Planned, record: &RequestRecord) -> Vec<&'p eval::Pl
 }
 
 /// Where the values carried through a route are in the written request (for the assertion's
-/// `inj`), read before a broker step may reorder the headers.
-fn carried_locations(p: &Planned, record: &RequestRecord, w: &Written) -> Vec<String> {
+/// `inj`).
+fn carried_locations(p: &Planned, record: &RequestRecord) -> Vec<String> {
     let mut inj: Vec<String> = carried_items(p, record)
         .iter()
         .map(|item| match &item.target {
-            eval::Target::Header { index } => format!(
+            // The inject rule's header: positions in the written headers move when a header
+            // is set.
+            eval::Target::Header { .. } => format!(
                 "header:{}",
-                w.headers.get(*index).map_or("", |(n, _)| n.as_str())
+                p.effective.injects[item.inject_index]
+                    .header
+                    .as_deref()
+                    .unwrap_or_default()
             ),
             eval::Target::SetHeader { name } => format!("header:{name}"),
             eval::Target::Query { param } => format!("query:{param}"),
