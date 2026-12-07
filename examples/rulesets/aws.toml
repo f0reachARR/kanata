@@ -2,8 +2,8 @@
 # access key (any secret key will do); the broker drops that signature and signs again with the
 # real credentials kanata fetched for the client. Assign `aws.creds` a secret whose value is
 # JSON, for example {"access_key_id": "...", "secret_access_key": "...", "session_token": "..."},
-# from any source. List the regions and services you use: requests to other AWS hosts go out
-# with the client's signature, which AWS refuses.
+# from any source. List the regions and services you use: requests to other AWS hosts carry the
+# placeholder and are refused by kanata (placeholder-to-unbound-host).
 [secret_sources.aws-signer]
 type = "grpc"
 endpoint = "unix:/run/kanata-sigv4/broker.sock"

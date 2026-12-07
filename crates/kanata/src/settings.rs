@@ -279,7 +279,8 @@ pub struct Limits {
     pub handshake_timeout: DurationStr,
     /// Connecting to an upstream.
     pub connect_timeout: DurationStr,
-    /// Per client: `sign` rewrites and broker rules (they carry API traffic), per second.
+    /// Per client: `sign` rewrites, and broker rules counted separately (they carry API
+    /// traffic), per second.
     pub sign_rate: f64,
     /// Per client: the burst of `sign` rewrites and broker rules above `sign_rate`.
     pub sign_burst: u32,

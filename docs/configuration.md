@@ -85,7 +85,8 @@ handshake_timeout = "10s"  # first bytes and the TLS handshake
 idle_timeout = "5m"        # waiting for (or reading) a request head, or for more of a body being inspected; closes connections (HTTP/1 and HTTP/2) with no request in flight
 upstream_timeout = "300s"  # from the end of the request body until the response head
 connect_timeout = "10s"
-# Per client: sign rewrites and broker rules, and exchange rewrites (beyond them: rate-limited).
+# Per client, beyond them: rate-limited. sign_* applies to sign rewrites and, counted
+# separately, to broker rules; exchange_* to exchange rewrites.
 sign_rate = 100.0          # per second
 sign_burst = 200
 sign_concurrency = 32      # at a time
@@ -516,8 +517,8 @@ without `when` is disabled (`broker-assignment`). Monitor mode calls no broker. 
 name the rule in `broker`, and the reach lists with `via: broker` the slots' secrets and the
 secrets of inject rules whose requests may reach the broker (directly or through a route). Broker
 rules make their slots issue placeholders only with `placeholders = true`; the existing `sign`
-and `exchange` rewrite kinds are unchanged. Broker rules share the per-client limits of `sign`
-rewrites (`limits.sign_*`; beyond them `rate-limited`).
+and `exchange` rewrite kinds are unchanged. Broker rules use the per-client limits of `sign`
+rewrites (`limits.sign_*`; beyond them `rate-limited`), counted separately from sign rewrites.
 
 A broker is trusted: the operator runs it, and it gets real values. kanata keeps the request's
 destination fixed, so that where values go stays known from the configuration, and checks
@@ -563,8 +564,11 @@ S3 need it). A larger or streaming body is omitted: the broker signs with the cl
 `x-amz-content-sha256` (`UNSIGNED-PAYLOAD`, `STREAMING-UNSIGNED-PAYLOAD-TRAILER` for
 `aws-chunked` uploads, or a hash the SDK computed) and the body goes on as it came. Uploads whose
 chunks the client signs (`STREAMING-AWS4-HMAC-SHA256-PAYLOAD`) cannot be signed again; such
-clients must turn chunked signing off. A request to an AWS host the broker rule does not list
-goes out with the client's signature, which AWS refuses.
+clients must turn chunked signing off. A request to an AWS host the broker rule does not list is
+refused by kanata (`placeholder-to-unbound-host`: the client's `authorization` holds the
+placeholder); one to a listed host outside the rule's ports or paths goes out with the client's
+signature, which AWS refuses. `TRACE` is refused on the hosts of broker rules, so that an
+upstream cannot echo what a broker added.
 
 With `if-read`, the client decides whether the broker sees the body: sending it large or slowly
 keeps it from the broker. So `if-read` suits only brokers that do not decide on the body's

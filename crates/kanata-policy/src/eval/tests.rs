@@ -1653,6 +1653,12 @@ profile = "watch"
     let req = Req::https("api.example", "/v1/x");
     let head = req.head();
     assert!(w.broker_for(&w.check(&head).unwrap(), &head).is_none());
+    // TRACE would echo what the broker added: refused on its hosts, whatever the path.
+    let mut trace = Req::https("api.example", "/v2/x");
+    trace.method = "TRACE".into();
+    let blocked = e.check(&trace.head()).unwrap_err();
+    assert_eq!(blocked.reason, BlockReason::NotAllowed);
+    assert_eq!(blocked.rule.as_deref(), Some("svc/broker/hmac"));
 }
 
 /// A broker rule with `placeholders` issues its slots' placeholders and binds them to its hosts,
