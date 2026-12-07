@@ -239,10 +239,32 @@
             "$ref": "#/$defs/Slot"
           }
         },
-        "rules": {
+        "allow": {
+          "description": "Requests these rules allow, unless a deny or restrict rule applies.",
           "type": "array",
           "items": {
-            "$ref": "#/$defs/Rule"
+            "$ref": "#/$defs/AllowRule"
+          }
+        },
+        "deny": {
+          "description": "Requests these rules block, whatever allows them.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DenyRule"
+          }
+        },
+        "restrict": {
+          "description": "Hosts on which only some methods and paths are allowed.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RestrictRule"
+          }
+        },
+        "relay": {
+          "description": "Connections relayed without reading HTTP.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RelayRule"
           }
         },
         "inject": {
@@ -255,6 +277,13 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/RewriteRule"
+          }
+        },
+        "broker": {
+          "description": "Brokers that get the request as it will be sent, with the real values of some slots.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BrokerRule"
           }
         }
       },
@@ -290,8 +319,8 @@
       },
       "additionalProperties": false
     },
-    "Rule": {
-      "description": "A traffic rule. Rules are evaluated in order and the first match decides.",
+    "AllowRule": {
+      "description": "Allows the requests it matches, unless a deny or restrict rule applies. Allows combine:\nthe order of rules does not matter.",
       "type": "object",
       "properties": {
         "name": {
@@ -328,9 +357,6 @@
             "type": "string"
           }
         },
-        "action": {
-          "$ref": "#/$defs/Action"
-        },
         "allow_private": {
           "type": "boolean"
         },
@@ -343,23 +369,297 @@
               "type": "null"
             }
           ]
+        },
+        "route": {
+          "description": "Send the requests to another URL (the rule needs a `name`).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Route"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "headers": {
+          "description": "Headers to set or remove on the requests, before injection.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HeaderChanges"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "respond": {
+          "description": "Answer the requests with this response instead of sending them.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Respond"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "log_body": {
+          "description": "Write the body the client sent (up to `log.body_max`, placeholders masked) into the\nrequest log. Never for requests a rewrite rule owns.",
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "hosts"
+      ]
+    },
+    "OnUnscannable": {
+      "type": "string",
+      "enum": [
+        "allow",
+        "block"
+      ]
+    },
+    "Route": {
+      "description": "Where a route sends requests: the request's path and query are appended to `to`.",
+      "type": "object",
+      "properties": {
+        "to": {
+          "description": "`https://host[:port][/prefix]` (or `http://`).",
+          "type": "string"
+        },
+        "allow_private": {
+          "description": "The target may be a private address (and ranges in `private.allow`).",
+          "type": "boolean"
+        },
+        "assertion": {
+          "description": "Add a signed assertion (`x-kanata-assertion`) naming the client and what was injected\n(needs an `https://` target).",
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "to"
+      ]
+    },
+    "HeaderChanges": {
+      "description": "Header changes of an allow rule: constants only.",
+      "type": "object",
+      "properties": {
+        "set": {
+          "description": "Headers set to these values (replacing what the client sent).",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "remove": {
+          "description": "Headers removed.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "Respond": {
+      "description": "A fixed response.",
+      "type": "object",
+      "properties": {
+        "status": {
+          "description": "200 to 599.",
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "headers": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "body": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "status"
+      ]
+    },
+    "DenyRule": {
+      "description": "Blocks the requests it matches, except those `unless` names, whatever allows them.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hosts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ports": {
+          "description": "Empty means every port.",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint16",
+            "minimum": 0,
+            "maximum": 65535
+          }
+        },
+        "methods": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "unless": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Unless"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "hosts"
+      ]
+    },
+    "Unless": {
+      "description": "Requests a deny rule leaves alone: those that fit both lists (an empty list fits all).",
+      "type": "object",
+      "properties": {
+        "methods": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "RestrictRule": {
+      "description": "On its hosts and ports, denies every request its methods and paths do not name.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hosts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ports": {
+          "description": "Empty means every port.",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint16",
+            "minimum": 0,
+            "maximum": 65535
+          }
+        },
+        "methods": {
+          "description": "The methods allowed (empty: any).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "paths": {
+          "description": "The paths allowed (empty: any).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "headers": {
+          "description": "The client's request headers that may go to the hosts: names, or prefixes ending in `*`.\nEvery other header the client sent is removed. Always kept: framing, hop-by-hop,\n`trailer`, `content-encoding`, `sec-websocket-*`, and what the client's inject rules for\nthe host read (the header they write, their keys' headers, `content-type` for body keys or\nbody injection).",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "hosts"
+      ]
+    },
+    "RelayRule": {
+      "description": "Relays connections to its hosts and ports without reading HTTP. It must not overlap other\nrules.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hosts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ports": {
+          "description": "Empty means 80 and 443.",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint16",
+            "minimum": 0,
+            "maximum": 65535
+          }
+        },
+        "mode": {
+          "$ref": "#/$defs/RelayMode"
+        },
+        "allow_private": {
+          "type": "boolean"
         }
       },
       "additionalProperties": false,
       "required": [
         "hosts",
-        "action"
+        "mode"
       ]
     },
-    "Action": {
+    "RelayMode": {
+      "description": "How a relay rule relays.",
       "oneOf": [
-        {
-          "type": "string",
-          "enum": [
-            "allow",
-            "deny"
-          ]
-        },
         {
           "description": "Relay TLS without decrypting it.",
           "type": "string",
@@ -370,13 +670,6 @@
           "type": "string",
           "const": "tunnel"
         }
-      ]
-    },
-    "OnUnscannable": {
-      "type": "string",
-      "enum": [
-        "allow",
-        "block"
       ]
     },
     "InjectRule": {
@@ -483,6 +776,10 @@
         },
         "plaintext": {
           "description": "Also inject over plain HTTP.",
+          "type": "boolean"
+        },
+        "via_routes": {
+          "description": "Also inject into routed requests that fit this rule as the client sent them: the value\ngoes to the route's target (over TLS unless `plaintext`).",
           "type": "boolean"
         },
         "allow_private": {
@@ -593,6 +890,99 @@
           "description": "The request only (signing, request context); the response is streamed as it is.",
           "type": "string",
           "const": "sign"
+        }
+      ]
+    },
+    "BrokerRule": {
+      "description": "A broker rule: requests sent to its hosts and paths over TLS go, after values are injected\nand routes applied, to the broker of `source` with the real values of `slots`; the broker\nreturns the request to send (only `may_change` may differ) or a response for the client.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Passed to the broker; the id is `<ruleset>/broker/<name>`.",
+          "type": "string"
+        },
+        "source": {
+          "description": "A `grpc` secret source: the broker.",
+          "type": "string"
+        },
+        "slots": {
+          "description": "Slots of this ruleset whose values the broker gets (each assigned one secret without\n`when`).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "hosts": {
+          "description": "Where the request is sent (a route's target for a routed request).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ports": {
+          "description": "Default 443.",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint16",
+            "minimum": 0,
+            "maximum": 65535
+          }
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "may_change": {
+          "description": "What the broker may change: `headers` (default), `query`, `body`. Method, scheme, host,\nport and path never change.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BrokerChange"
+          },
+          "default": [
+            "headers"
+          ]
+        },
+        "body": {
+          "description": "Whether the broker needs the whole body (`required`, the default: a body that cannot be\nread is refused) or gets it only when it was read (`if-read`: otherwise the body goes\nto the upstream as the client sent it, and the broker is told it was omitted).",
+          "$ref": "#/$defs/BrokerBody"
+        },
+        "placeholders": {
+          "description": "Whether the rule's slots issue placeholders, which may then go to the rule's hosts.",
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "source",
+        "slots",
+        "hosts"
+      ]
+    },
+    "BrokerChange": {
+      "description": "A part of a request a broker may change.",
+      "type": "string",
+      "enum": [
+        "headers",
+        "query",
+        "body"
+      ]
+    },
+    "BrokerBody": {
+      "description": "Whether a broker needs the whole request body.",
+      "oneOf": [
+        {
+          "description": "The whole body; a body over `limits.body_scan` or still streaming is refused.",
+          "type": "string",
+          "const": "required"
+        },
+        {
+          "description": "The whole body when it was read; otherwise none, and the body is sent as it came.",
+          "type": "string",
+          "const": "if-read"
         }
       ]
     },

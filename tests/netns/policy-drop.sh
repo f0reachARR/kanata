@@ -52,9 +52,8 @@ done
 cat >"$WORK/config.toml" <<TOML
 api_version = "v1"
 [rulesets.web]
-[[rulesets.web.rules]]
+[[rulesets.web.allow]]
 hosts = ["web.example"]
-action = "allow"
 allow_private = true
 [profiles.p]
 rulesets = ["web"]

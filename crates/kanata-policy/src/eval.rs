@@ -15,12 +15,15 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::Serialize;
 
-use crate::compile::{CompiledInject, CompiledRewrite, CompiledRule, Effective, KeySource};
+use crate::compile::{
+    CompiledBroker, CompiledInject, CompiledRewrite, CompiledRule, Effective, KeySource,
+};
 use crate::config::{
     Action, InjectFormat, InjectIn, InjectMode, OnUnscannable, ProfileMode, RewriteKind,
 };
 use crate::host::normalize_host;
 use crate::path;
+use crate::route::CompiledRoute;
 mod apply;
 mod open;
 mod plan;
@@ -60,6 +63,8 @@ crate::labels! {
         RewriteFailed = "rewrite-failed",
         /// Too many exchanges of the same client and secret waiting.
         RewriteBusy = "rewrite-busy",
+        /// Allows with different routes match the request.
+        RouteConflict = "route-conflict",
     }
 }
 
@@ -85,6 +90,7 @@ impl BlockReason {
             | Self::DnsHostMismatch
             | Self::DirectIp
             | Self::UnscannableBody
+            | Self::RouteConflict
             | Self::RewriteRequired => 403,
         }
     }
@@ -141,21 +147,149 @@ pub struct Head<'a> {
     pub headers: &'a [(String, Vec<u8>)],
 }
 
+/// How one reading of a request's path is decided.
+enum Reading<'e> {
+    /// A deny or restrict rule blocks it.
+    Denied(&'e CompiledRule),
+    NotAllowed,
+    /// The allows (and relays) that match, never empty.
+    Allowed(Vec<&'e CompiledRule>),
+}
+
+/// An allowed request, over all readings of its path.
+struct Decision<'e> {
+    rule: &'e CompiledRule,
+    matched: Vec<&'e CompiledRule>,
+    /// Allows with header changes or a response that match in every reading, in rule order.
+    changes: Vec<&'e CompiledRule>,
+    respond: Option<&'e CompiledRule>,
+    route: Option<&'e CompiledRoute>,
+    allow_private: bool,
+    unscannable: Option<&'e CompiledRule>,
+}
+
+/// The route of one reading: the routed allows must agree; allows without a route do not
+/// count against one.
+fn reading_route<'e>(allows: &[&'e CompiledRule]) -> Result<Option<&'e CompiledRule>, Blocked> {
+    let mut routed = allows.iter().filter(|r| r.route.is_some());
+    let first = routed.next().copied();
+    if let Some(f) = first
+        && let Some(other) = routed.find(|r| r.route != f.route)
+    {
+        return Err(Blocked::by(BlockReason::RouteConflict, &other.id));
+    }
+    Ok(first)
+}
+
+/// Combines the readings: a deny in any wins, then a reading that nothing allows; allowed
+/// readings must be sent to the same place.
+fn combine<'e>(outcomes: &[Reading<'e>]) -> Result<Decision<'e>, Blocked> {
+    if let Some(Reading::Denied(r)) = outcomes.iter().find(|o| matches!(o, Reading::Denied(_))) {
+        return Err(Blocked::by(BlockReason::PathDenied, &r.id));
+    }
+    let mut lists = Vec::new();
+    for o in outcomes {
+        match o {
+            Reading::Allowed(list) => lists.push(list),
+            Reading::NotAllowed | Reading::Denied(_) => {
+                return Err(Blocked::new(BlockReason::NotAllowed));
+            }
+        }
+    }
+    let Some(first) = lists.first() else {
+        return Err(Blocked::new(BlockReason::NotAllowed));
+    };
+    let route_rule = reading_route(first)?;
+    for list in &lists[1..] {
+        // Readings sent to different places would be read differently by each target.
+        let other = reading_route(list)?;
+        if other.map(|r| &r.route) != route_rule.map(|r| &r.route) {
+            let rule = other.or(route_rule).unwrap_or(first[0]);
+            return Err(Blocked::by(BlockReason::BadPath, &rule.id));
+        }
+    }
+    let route = route_rule.and_then(|r| r.route.as_ref());
+    // Internal addresses: the route's target decides; otherwise any allow of a reading grants
+    // them for that reading, and every reading must.
+    let allow_private = match route {
+        Some(route) => route.allow_private,
+        None => lists.iter().all(|l| l.iter().any(|r| r.allow_private)),
+    };
+    let mut matched: Vec<&CompiledRule> = Vec::new();
+    for r in lists.iter().flat_map(|l| l.iter()) {
+        if !matched.iter().any(|m| std::ptr::eq(*m, *r)) {
+            matched.push(r);
+        }
+    }
+    let unscannable = matched
+        .iter()
+        .find(|r| r.on_unscannable == OnUnscannable::Block)
+        .copied();
+    // Changes and responses apply only when their rule fits every reading.
+    let everywhere = |r: &CompiledRule| lists.iter().all(|l| l.iter().any(|o| std::ptr::eq(*o, r)));
+    let changes: Vec<&CompiledRule> = first
+        .iter()
+        .copied()
+        .filter(|r| r.headers.is_some() && everywhere(r))
+        .collect();
+    // A response for some readings only would send the others upstream, to a host that may only
+    // have been stubbed: refused like other paths read differently.
+    if let Some(r) = matched
+        .iter()
+        .find(|r| r.respond.is_some() && !everywhere(r))
+    {
+        return Err(Blocked::by(BlockReason::BadPath, &r.id));
+    }
+    let respond = first
+        .iter()
+        .copied()
+        .find(|r| r.respond.is_some() && everywhere(r));
+    if let (Some(r), Some(_)) = (respond, route) {
+        return Err(Blocked::by(BlockReason::RouteConflict, &r.id));
+    }
+    Ok(Decision {
+        rule: respond.or(route_rule).unwrap_or(first[0]),
+        matched,
+        changes,
+        respond,
+        route,
+        allow_private,
+        unscannable,
+    })
+}
+
 /// The result of [`Effective::check`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Verdict<'e> {
-    /// The rule that allowed the request (`None` only in monitor mode when nothing matched).
+    /// The rule that allowed the request: the allow with the route, or the first matching
+    /// allow (`None` only in monitor mode when nothing allowed).
     pub rule: Option<&'e CompiledRule>,
+    /// Every allow that matched, in any reading of the path.
+    pub matched: Vec<&'e CompiledRule>,
     /// In monitor mode: the reason the request would have been blocked.
     pub monitored: Option<Blocked>,
     /// The rewrite rule that owns the request: it goes to the broker, never as it is.
     pub rewrite: Option<&'e CompiledRewrite>,
+    /// Where the request is sent instead of the host it names.
+    pub route: Option<&'e CompiledRoute>,
+    /// A matching allow that blocks bodies that cannot be scanned.
+    pub unscannable: Option<&'e CompiledRule>,
+    /// Allows whose header changes apply, in rule order (see [`apply_changes`]).
+    pub changes: Vec<&'e CompiledRule>,
+    /// An allow that answers the request with a fixed response instead of sending it.
+    pub respond: Option<&'e CompiledRule>,
     /// Whether internal addresses may be reached: only when the rules of every reading of the
     /// path allow it, which may be more than `rule` says.
     allow_private: bool,
 }
 
 impl Verdict<'_> {
+    /// Whether the body the client sent is written into the request log: a matching allow has
+    /// `log_body`, and no rewrite rule owns the request.
+    pub fn log_body(&self) -> bool {
+        self.rewrite.is_none() && self.matched.iter().any(|r| r.log_body)
+    }
+
     pub fn rule_id(&self) -> Option<&str> {
         self.rule.map(|r| r.id.as_str())
     }
@@ -163,6 +297,118 @@ impl Verdict<'_> {
     pub fn allow_private(&self) -> bool {
         self.allow_private
     }
+
+    /// The destination as planning and injection see it: the route's target for a routed
+    /// request, the request itself otherwise.
+    pub fn destination<'h>(&self, head: &Head<'h>) -> Destination<'h> {
+        match self.route {
+            Some(route) => Destination {
+                host: route.host.clone(),
+                port: route.port,
+                tls: route.tls,
+                path_and_query: std::borrow::Cow::Owned(route.path_and_query(head.path_and_query)),
+            },
+            None => Destination {
+                host: normalize_host(head.host),
+                port: head.port,
+                tls: head.tls,
+                path_and_query: std::borrow::Cow::Borrowed(head.path_and_query),
+            },
+        }
+    }
+}
+
+/// Applies the header changes of a verdict, in rule order: removals, then values set (replacing
+/// every header of that name). Header names are lower case.
+pub fn apply_changes(verdict: &Verdict<'_>, headers: &mut Vec<(String, Vec<u8>)>) {
+    for rule in &verdict.changes {
+        let Some(changes) = &rule.headers else {
+            continue;
+        };
+        headers.retain(|(n, _)| !changes.remove.iter().any(|r| r.eq_ignore_ascii_case(n)));
+        for (name, value) in &changes.set {
+            headers.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
+            headers.push((name.clone(), value.as_bytes().to_vec()));
+        }
+    }
+}
+
+impl Effective {
+    /// Removes the headers the client sent that a restrict rule with a header list on the
+    /// request's host and port does not keep (every such rule must keep a header for it to
+    /// stay). Framing, hop-by-hop, `content-encoding`, `sec-websocket-*` and what the client's
+    /// inject rules for the request's host (or its route's target) need (the header they write,
+    /// the headers they take keys from, `content-type` for body keys or body injection) are
+    /// always kept.
+    /// Applies before header changes, so nothing kanata writes is removed. Returns the names
+    /// removed, sorted, once each.
+    pub fn strip_headers(
+        &self,
+        verdict: &Verdict<'_>,
+        head: &Head<'_>,
+        headers: &mut Vec<(String, Vec<u8>)>,
+    ) -> Vec<String> {
+        let host = normalize_host(head.host);
+        let lists: Vec<&Vec<String>> = self
+            .rules
+            .iter()
+            .filter(|r| r.action == Action::Restrict && r.matches_host_port(&host, head.port))
+            .filter_map(|r| r.keep_headers.as_ref())
+            .collect();
+        if lists.is_empty() {
+            return vec![];
+        }
+        let to = verdict.destination(head);
+        // What the client's inject rules for this host (or the route's target) need: the
+        // header they write, the headers they take keys from, and `content-type` to read a body
+        // they take keys from or write into.
+        let mut injected: Vec<&str> = Vec::new();
+        for i in self.injects.iter().filter(|i| {
+            crate::host::host_matches(&to.host, &i.hosts)
+                || crate::host::host_matches(&host, &i.hosts)
+        }) {
+            if i.location == InjectIn::Header
+                && let Some(header) = i.header.as_deref()
+            {
+                injected.push(header);
+            }
+            if i.location == InjectIn::Body {
+                injected.push("content-type");
+            }
+            for source in i.keys.iter().flat_map(|(_, sources)| sources) {
+                match source {
+                    crate::compile::KeySource::Header(name) => injected.push(name),
+                    crate::compile::KeySource::BodyJson(_) => injected.push("content-type"),
+                    crate::compile::KeySource::Query(_) | crate::compile::KeySource::Host => {}
+                }
+            }
+        }
+        let mut removed = Vec::new();
+        headers.retain(|(name, _)| {
+            let kept = crate::compile::always_kept(name)
+                || injected.iter().any(|h| h.eq_ignore_ascii_case(name))
+                || lists
+                    .iter()
+                    .all(|l| l.iter().any(|e| crate::compile::keeps(e, name)));
+            if !kept {
+                removed.push(name.clone());
+            }
+            kept
+        });
+        removed.sort();
+        removed.dedup();
+        removed
+    }
+}
+
+/// Where a request is sent: its host, port, whether over TLS, and its path and query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Destination<'h> {
+    /// Normalized.
+    pub host: String,
+    pub port: u16,
+    pub tls: bool,
+    pub path_and_query: std::borrow::Cow<'h, str>,
 }
 
 /// The request body as read for inspection.
@@ -238,6 +484,10 @@ pub struct PlanItem {
     pub target: Target,
     #[serde(skip)]
     pub placeholder: String,
+    /// Written because the inject rule carries its value through the route (`via_routes`),
+    /// not because it names the route's target.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub carried: bool,
 }
 
 /// Which rewrite rule owns a request.
@@ -345,13 +595,41 @@ impl Effective {
                 Connection::Blocked(Blocked::new(BlockReason::DirectIp))
             };
         };
-        match self.rules.iter().find(|r| r.matches_host_port(host, port)) {
+        // Only rules naming the port decide on the connection: a deny or restrict without
+        // ports applies on every port, but only to requests (in `decide`).
+        match self
+            .rules
+            .iter()
+            .find(|r| r.ports.contains(&port) && crate::host::host_matches(host, &r.hosts))
+        {
             Some(r) if r.action == Action::Passthrough => Connection::Passthrough(r),
             Some(r) if r.action == Action::Tunnel => Connection::Tunnel(r),
             Some(_) => Connection::Http,
             // Ports 80 and 443 are read so that the block can be answered over HTTP.
             None if port == 80 || port == 443 => Connection::Http,
             None => Connection::Blocked(Blocked::new(BlockReason::NotAllowed)),
+        }
+    }
+
+    /// Decides one reading of a request: deny and restrict rules first, then the allows.
+    fn decide(&self, host: &str, port: u16, method: &str, path: &[String]) -> Reading<'_> {
+        if let Some(r) = self
+            .rules
+            .iter()
+            .find(|r| r.blocks(host, port, method, path))
+        {
+            return Reading::Denied(r);
+        }
+        // A relay on this port would have been relayed before reaching HTTP.
+        let allows: Vec<&CompiledRule> = self
+            .rules
+            .iter()
+            .filter(|r| r.action.grants() && r.matches(host, port, method, path))
+            .collect();
+        if allows.is_empty() {
+            Reading::NotAllowed
+        } else {
+            Reading::Allowed(allows)
         }
     }
 
@@ -395,42 +673,68 @@ impl Effective {
         }
         // Each reading of the path is decided on its own; the stricter outcome wins: a deny in
         // any reading, then no allow in some reading.
-        let mut decided: Result<&CompiledRule, Blocked> =
-            Err(Blocked::new(BlockReason::NotAllowed));
-        // Readings may be allowed by different rules: internal addresses only if all allow them.
-        let mut allow_private = true;
-        for (i, path) in readings.iter().enumerate() {
-            let this = match self
-                .rules
-                .iter()
-                .find(|r| r.matches(&host, head.port, &method, path))
+        let outcomes: Vec<Reading<'_>> = readings
+            .iter()
+            .map(|path| self.decide(&host, head.port, &method, path))
+            .collect();
+        let decided = combine(&outcomes);
+        let (route, allow_private, unscannable) = match &decided {
+            Ok(d) => (d.route, d.allow_private, d.unscannable),
+            Err(_) => (None, false, None),
+        };
+        // TRACE would echo what a broker rule added (signatures, credentials) back: refused
+        // where a broker rule may get the request, on the host named or a route's target.
+        if method == "TRACE"
+            && let Some(broker) = self.brokers.iter().find(|b| {
+                crate::host::host_matches(&host, &b.hosts)
+                    || route.is_some_and(|r| crate::host::host_matches(&r.host, &b.hosts))
+            })
+        {
+            return Err(Blocked::by(BlockReason::NotAllowed, &broker.id));
+        }
+        let (changes, respond) = match &decided {
+            Ok(d) => (d.changes.clone(), d.respond),
+            Err(_) => (vec![], None),
+        };
+        let matched: Vec<&CompiledRule> = match &decided {
+            Ok(d) => d.matched.clone(),
+            Err(_) => vec![],
+        };
+        let decided: Result<&CompiledRule, Blocked> = decided.map(|d| d.rule);
+        // Where to send the request is unclear: refused even in monitor mode, which would send
+        // it to the host it names.
+        if let Err(b) = &decided
+            && matches!(b.reason, BlockReason::RouteConflict | BlockReason::BadPath)
+        {
+            return Err(b.clone());
+        }
+        // The path is appended to the route's prefix: one that does not start with `/` (`*`, or
+        // an HTTP/2 `:path` without it) would reach a sibling of the prefix.
+        if route.is_some()
+            && !head.path_and_query.starts_with('/')
+            && let Ok(rule) = decided
+        {
+            return Err(Blocked::by(BlockReason::BadPath, &rule.id));
+        }
+        // The address reached is the target's.
+        if let Some(route) = route {
+            // TRACE would echo what is injected for the target.
+            if method == "TRACE"
+                && let Some(inject) = self
+                    .injects
+                    .iter()
+                    .find(|i| crate::host::host_matches(&route.host, &i.hosts))
             {
-                None => Err(Blocked::new(BlockReason::NotAllowed)),
-                Some(r) if r.action == Action::Deny => {
-                    Err(Blocked::by(BlockReason::PathDenied, &r.id))
-                }
-                // A tunnel on this port would have been relayed before reaching HTTP.
-                Some(r) => {
-                    allow_private &= r.allow_private;
-                    Ok(r)
-                }
-            };
-            decided = match (i, decided, this) {
-                (0, _, this) => this,
-                (_, Err(d), _) if d.reason == BlockReason::PathDenied => Err(d),
-                (_, _, Err(t)) if t.reason == BlockReason::PathDenied => Err(t),
-                (_, Err(d), _) => Err(d),
-                (_, Ok(_), Err(t)) => Err(t),
-                // Allowed either way: the rule that blocks unscannable bodies, if one does.
-                (_, Ok(a), Ok(b)) => Ok(if b.on_unscannable == OnUnscannable::Block {
-                    b
-                } else {
-                    a
-                }),
-            };
+                return Err(Blocked::by(BlockReason::NotAllowed, &inject.id));
+            }
         }
         if let Some(rw) = owner.rule() {
             let refuse = || Err(Blocked::by(BlockReason::RewriteRequired, &rw.id));
+            // Validation keeps routes and responses off owned requests; never send one elsewhere
+            // or answer it in the broker's place.
+            if route.is_some() || respond.is_some() {
+                return refuse();
+            }
             // Monitor mode would neither rewrite nor inject consistently.
             if self.mode == ProfileMode::Monitor {
                 return refuse();
@@ -450,24 +754,39 @@ impl Effective {
             }
             return Ok(Verdict {
                 rule: Some(rule),
+                matched,
                 monitored: None,
                 rewrite: Some(rw),
+                route: None,
+                unscannable,
+                changes,
+                respond: None,
                 allow_private,
             });
         }
         match (decided, self.mode) {
             (Ok(rule), _) => Ok(Verdict {
                 rule: Some(rule),
+                matched,
                 monitored: None,
                 rewrite: None,
+                route,
+                unscannable,
+                changes,
+                respond,
                 allow_private,
             }),
             // Monitor relaxes the rules for ports 80 and 443 only; other ports stay enforced.
             (Err(blocked), ProfileMode::Monitor) if head.port == 80 || head.port == 443 => {
                 Ok(Verdict {
                     rule: None,
+                    matched: vec![],
                     monitored: Some(blocked),
                     rewrite: None,
+                    route: None,
+                    unscannable: None,
+                    changes: vec![],
+                    respond: None,
                     allow_private: false,
                 })
             }
@@ -516,7 +835,26 @@ impl Effective {
     /// placeholders (to check where they go), an inject rule reads or writes the body, or a
     /// rewrite rule hands it to the broker (an assigned rewrite rule makes its slot active).
     pub fn needs_body(&self) -> bool {
-        !self.slots.is_empty()
+        !self.slots.is_empty() || !self.brokers.is_empty()
+    }
+
+    /// The broker rule that gets a request after its values are written: the first whose hosts,
+    /// ports and paths fit where it is sent, over TLS, in every reading of the path. None for
+    /// requests owned by rewrite rules, answered by a rule, or in monitor mode (which injects
+    /// nothing, so no broker gets values either).
+    pub fn broker_for(&self, verdict: &Verdict<'_>, head: &Head<'_>) -> Option<&CompiledBroker> {
+        if verdict.rewrite.is_some()
+            || verdict.respond.is_some()
+            || verdict.monitored.is_some()
+            || self.mode == ProfileMode::Monitor
+        {
+            return None;
+        }
+        let to = verdict.destination(head);
+        let readings = path::readings(&to.path_and_query)?;
+        self.brokers
+            .iter()
+            .find(|b| b.matches_all(&to.host, to.port, to.tls, &readings))
     }
 
     /// The rewrite rule of a plan.

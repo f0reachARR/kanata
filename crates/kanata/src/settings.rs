@@ -61,6 +61,8 @@ pub struct Settings {
     #[serde(default)]
     pub ca: Ca,
     #[serde(default)]
+    pub assertion: Assertion,
+    #[serde(default)]
     pub upstream: Upstream,
     #[serde(default)]
     pub private: Private,
@@ -192,6 +194,21 @@ pub struct Ca {
     pub publish: Vec<PathBuf>,
 }
 
+/// Assertions added to routed requests (`route.assertion`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Assertion {
+    /// `iss` of the assertions (default: `internal_host`). Proxies sharing a cache may share it.
+    pub issuer: Option<String>,
+    /// The Ed25519 signing key (PKCS#8 PEM). Generated in the state directory when omitted.
+    pub key: Option<PathBuf>,
+    /// The key scopes are computed with (at least 32 bytes, base64). Generated in the state
+    /// directory when omitted; proxies sharing a cache share it.
+    pub scope_key: Option<PathBuf>,
+    /// Public keys (JWK or JWKS files) published besides the current one, while rotating.
+    pub publish: Vec<PathBuf>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Upstream {
@@ -232,6 +249,61 @@ pub struct Log {
     pub audit: Option<PathBuf>,
     /// Recent records kept in memory per client for `GET /v1/logs`.
     pub memory: usize,
+    /// Bytes of a request body captured by `log_body` (at most `limits.body_scan`).
+    pub body_max: usize,
+    /// Export every record to an OpenTelemetry collector as well.
+    pub otlp: Option<Otlp>,
+}
+
+/// OTLP log export (`[log.otlp]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Otlp {
+    /// `https://host:port` or `http://host:port` (for HTTP, `/v1/logs` is appended unless the
+    /// URL already has a path).
+    pub endpoint: String,
+    #[serde(default)]
+    pub protocol: OtlpProtocol,
+    /// Headers sent with every export (authentication), each read from an environment variable
+    /// or a file at start.
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, ValueFrom>,
+    /// Extra CA certificates (PEM) for an `https://` endpoint.
+    #[serde(default)]
+    pub ca: Option<PathBuf>,
+    #[serde(default = "default_service_name")]
+    pub service_name: String,
+    /// Resource attributes added to every record.
+    #[serde(default)]
+    pub resource: std::collections::BTreeMap<String, String>,
+    /// Records waiting to be sent; beyond it, records are dropped for OTLP (and counted).
+    #[serde(default = "default_otlp_queue")]
+    pub queue: usize,
+}
+
+fn default_service_name() -> String {
+    "kanata".into()
+}
+
+fn default_otlp_queue() -> usize {
+    2048
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OtlpProtocol {
+    #[default]
+    #[serde(rename = "grpc")]
+    Grpc,
+    #[serde(rename = "http/protobuf")]
+    HttpProtobuf,
+}
+
+/// A value read at start, from an environment variable or a file (kept out of the settings).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "lowercase")]
+pub enum ValueFrom {
+    Env(String),
+    File(PathBuf),
 }
 
 impl Default for Log {
@@ -240,6 +312,8 @@ impl Default for Log {
             file: None,
             audit: None,
             memory: 1000,
+            body_max: 16 * 1024,
+            otlp: None,
         }
     }
 }
@@ -262,6 +336,19 @@ pub struct Limits {
     pub handshake_timeout: DurationStr,
     /// Connecting to an upstream.
     pub connect_timeout: DurationStr,
+    /// Per client: `sign` rewrites, and broker rules counted separately (they carry API
+    /// traffic), per second.
+    pub sign_rate: f64,
+    /// Per client: the burst of `sign` rewrites and broker rules above `sign_rate`.
+    pub sign_burst: u32,
+    /// Per client: `sign` rewrites and broker rules at a time.
+    pub sign_concurrency: usize,
+    /// Per client: `exchange` rewrites, per second.
+    pub exchange_rate: f64,
+    /// Per client: the burst of `exchange` rewrites above `exchange_rate`.
+    pub exchange_burst: u32,
+    /// Per client: `exchange` rewrites at a time.
+    pub exchange_concurrency: usize,
 }
 
 impl Default for Limits {
@@ -273,6 +360,28 @@ impl Default for Limits {
             idle_timeout: DurationStr(Duration::from_secs(300)),
             handshake_timeout: DurationStr(Duration::from_secs(10)),
             connect_timeout: DurationStr(Duration::from_secs(10)),
+            sign_rate: 100.0,
+            sign_burst: 200,
+            sign_concurrency: 32,
+            exchange_rate: 10.0,
+            exchange_burst: 20,
+            exchange_concurrency: 4,
+        }
+    }
+}
+
+impl Limits {
+    /// The limits of the secret cache: the per-client rewrite limits from here, the rest at
+    /// their defaults.
+    pub fn secrets(&self) -> kanata_secrets::Limits {
+        kanata_secrets::Limits {
+            sign_rate: self.sign_rate,
+            sign_burst: f64::from(self.sign_burst),
+            sign_concurrency: self.sign_concurrency,
+            exchange_rate: self.exchange_rate,
+            exchange_burst: f64::from(self.exchange_burst),
+            exchange_concurrency: self.exchange_concurrency,
+            ..kanata_secrets::Limits::default()
         }
     }
 }
@@ -326,6 +435,39 @@ impl Settings {
             && !matches!(range6, IpNet::V6(r) if r.prefix_len() <= 126)
         {
             anyhow::bail!("dns.range6 must be an IPv6 range of /126 or larger");
+        }
+        if let Some(otlp) = &self.log.otlp {
+            if !crate::otlp::valid_endpoint(&otlp.endpoint) {
+                anyhow::bail!(
+                    "log.otlp.endpoint must be an http:// or https:// URL with a host, no user \
+                     info and no query"
+                );
+            }
+            if otlp.protocol == OtlpProtocol::Grpc && crate::otlp::has_path(&otlp.endpoint) {
+                anyhow::bail!("log.otlp.endpoint has a path, which gRPC does not use");
+            }
+            if otlp.queue == 0 {
+                anyhow::bail!("log.otlp.queue must be 1 or more");
+            }
+        }
+        let l = &self.limits;
+        for (name, rate, burst, concurrency) in [
+            ("sign", l.sign_rate, l.sign_burst, l.sign_concurrency),
+            (
+                "exchange",
+                l.exchange_rate,
+                l.exchange_burst,
+                l.exchange_concurrency,
+            ),
+        ] {
+            if !(rate.is_finite() && rate > 0.0) {
+                anyhow::bail!("limits.{name}_rate must be a number above 0");
+            }
+            if burst == 0 || concurrency == 0 {
+                anyhow::bail!(
+                    "limits.{name}_burst and limits.{name}_concurrency must be 1 or more"
+                );
+            }
         }
         Ok(())
     }
@@ -446,6 +588,67 @@ to = "unix:/run/chloe/ask.sock"
     }
 
     #[test]
+    fn otlp_settings() {
+        let s: Settings = toml::from_str(
+            "state_dir = \"/x\"\n[log.otlp]\nendpoint = \"https://otel:4317\"\n\
+             headers = { authorization = { env = \"OTLP_AUTH\" } }",
+        )
+        .unwrap();
+        s.check().unwrap();
+        let otlp = s.log.otlp.unwrap();
+        assert_eq!(otlp.protocol, OtlpProtocol::Grpc);
+        assert_eq!(otlp.service_name, "kanata");
+        assert_eq!(otlp.queue, 2048);
+        assert!(matches!(&otlp.headers["authorization"], ValueFrom::Env(v) if v == "OTLP_AUTH"));
+        for bad in [
+            "otel:4317",
+            "https://otel:4317/prefix",
+            "https://u:p@otel:4317",
+        ] {
+            let s: Settings = toml::from_str(&format!(
+                "state_dir = \"/x\"\n[log.otlp]\nendpoint = \"{bad}\""
+            ))
+            .unwrap();
+            assert!(s.check().is_err(), "{bad}");
+        }
+        // A path is fine for HTTP.
+        let s: Settings = toml::from_str(
+            "state_dir = \"/x\"\n[log.otlp]\nendpoint = \"https://o/otlp\"\nprotocol = \"http/protobuf\"",
+        )
+        .unwrap();
+        s.check().unwrap();
+        assert!(
+            toml::from_str::<Settings>(
+                "state_dir = \"/x\"\n[log.otlp]\nendpoint = \"http://o\"\nprotocol = \"http/json\""
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rewrite_limits_are_settings() {
+        let s: Settings = toml::from_str(
+            "state_dir = \"/x\"\n[limits]\nsign_rate = 500.0\nsign_burst = 1000\nsign_concurrency = 64",
+        )
+        .unwrap();
+        s.check().unwrap();
+        let limits = s.limits.secrets();
+        assert_eq!(limits.sign_rate, 500.0);
+        assert_eq!(limits.sign_burst, 1000.0);
+        assert_eq!(limits.sign_concurrency, 64);
+        assert_eq!(limits.exchange_concurrency, 4);
+        for bad in [
+            "sign_rate = 0.0",
+            "exchange_burst = 0",
+            "sign_concurrency = 0",
+        ] {
+            let s: Settings =
+                toml::from_str(&format!("state_dir = \"/x\"\n[limits]\n{bad}")).unwrap();
+            assert!(s.check().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn warns_about_open_metrics_without_interception() {
         let with = |interception: &str, metrics: &str| -> Vec<String> {
             toml::from_str::<Settings>(&format!(
@@ -487,12 +690,12 @@ mod examples {
         let ws = snapshot.unwrap();
         let ws = &ws.client("ws-12").unwrap().effective;
         assert!(ws.rules.iter().any(|r| r.id == "anthropic/inject/0/allow"));
-        // Only the openai ruleset is unused.
+        // Only the openai and aws rulesets are unused.
         let unused: Vec<_> = report
             .warnings
             .iter()
             .filter(|w| w.code == kanata_policy::IssueCode::UnusedRuleset)
             .collect();
-        assert_eq!(unused.len(), 1, "{unused:#?}");
+        assert_eq!(unused.len(), 2, "{unused:#?}");
     }
 }

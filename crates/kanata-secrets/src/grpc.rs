@@ -184,6 +184,8 @@ fn request_in(request: pb::HttpRequest) -> Result<HttpRequestMessage, FetchError
         url: request.url,
         headers,
         body: request.body,
+        // kanata decides whether a body was omitted, not the broker.
+        body_omitted: false,
     })
 }
 
@@ -196,6 +198,7 @@ impl Provider for GrpcProvider {
                 method: r.method,
                 url: r.url,
                 body: r.body,
+                body_omitted: r.body_omitted,
             }),
             RewriteMessage::Response(r) => {
                 pb::rewrite_request::Message::Response(pb::HttpResponse {
@@ -216,9 +219,27 @@ impl Provider for GrpcProvider {
             kind: match call.kind {
                 RewriteKind::Exchange => pb::Kind::Exchange,
                 RewriteKind::Sign => pb::Kind::Sign,
+                RewriteKind::Transform => pb::Kind::Transform,
             } as i32,
             state: call.state.to_vec(),
             message: Some(message),
+            values: call
+                .values
+                .iter()
+                .map(|(slot, value)| {
+                    (
+                        slot.clone(),
+                        pb::Value {
+                            fields: value
+                                .fields
+                                .iter()
+                                .map(|(f, b)| (f.clone(), b.expose().to_vec()))
+                                .collect(),
+                            expires_at: None,
+                        },
+                    )
+                })
+                .collect(),
         });
         request.set_timeout(self.rewrite_timeout);
         let answer = self

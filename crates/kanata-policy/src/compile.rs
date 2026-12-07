@@ -10,12 +10,13 @@ use serde::Serialize;
 
 use crate::config::{
     Action, Assignment, AssignmentEntry, Config, InjectFormat, InjectIn, InjectMode, OnUnscannable,
-    ProfileMode, RewriteKind, Rule, SourceType, Sources,
+    ProfileMode, RewriteKind, SourceType, Sources,
 };
 use crate::eval::BlockReason;
 use crate::host::{list_covers, lists_overlap, valid_host_pattern};
 use crate::issue::{Issue, IssueCode, Report};
 use crate::path;
+use crate::route::CompiledRoute;
 
 mod diff;
 mod effective;
@@ -69,31 +70,101 @@ const FORBIDDEN_HEADERS: &[&str] = &[
     "content-length",
 ];
 
+/// Headers allow rules may not set or remove: framing, routing, what only kanata writes, and
+/// `content-encoding`, which decides whether kanata can read the body it checks.
+const PROTECTED_HEADERS: &[&str] = &[
+    "x-proxy-client",
+    "x-kanata-assertion",
+    "forwarded",
+    "via",
+    "content-encoding",
+];
+
+/// Headers a header allowlist never removes: framing, hop-by-hop and `content-encoding` (it
+/// decides how kanata and the upstream read the body). `sec-websocket-*` is kept too (see
+/// [`always_kept`]).
+const ALWAYS_KEPT: &[&str] = &[
+    "host",
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "transfer-encoding",
+    "te",
+    "trailer",
+    "upgrade",
+    "content-length",
+    "content-encoding",
+];
+
+/// Whether a header allowlist always keeps `name` (lower case).
+pub fn always_kept(name: &str) -> bool {
+    ALWAYS_KEPT.contains(&name) || name.starts_with("sec-websocket-")
+}
+
+/// Whether a header allowlist entry (lower case; a trailing `*` is a prefix) keeps `name`.
+pub fn keeps(entry: &str, name: &str) -> bool {
+    match entry.strip_suffix('*') {
+        Some(prefix) => name.starts_with(prefix),
+        None => entry == name,
+    }
+}
+
+/// Whether a header value is a constant that is safe to send (visible ASCII, spaces and tabs).
+fn valid_header_value(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| b == b'\t' || (b' '..=b'~').contains(&b))
+}
+
 /// A traffic rule as evaluated, with where it came from.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CompiledRule {
-    /// Stable id: `<ruleset>/rules/<name or index>`, or `<inject id>/allow` for derived rules.
+    /// Stable id: `<ruleset>/<allow|deny|restrict|relay>/<name or index>`, or
+    /// `<inject id>/allow` for derived rules.
     pub id: String,
     pub ruleset: String,
-    /// The index in the ruleset's `rules` (manual rules only).
+    /// The index in the ruleset's table of its kind (manual rules only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub index: Option<usize>,
     /// The inject rules this rule was derived from (empty for manual rules).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub derived_from: Vec<String>,
     pub hosts: Vec<String>,
+    /// Empty for a deny or restrict rule that applies on every port.
     pub ports: Vec<u16>,
+    /// For restrict rules: the methods and paths allowed on the hosts.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub methods: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
     pub action: Action,
+    /// Deny rules: the requests left alone (both lists must fit; empty fits all).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unless: Option<CompiledUnless>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub allow_private: bool,
     pub on_unscannable: OnUnscannable,
-    /// Hidden by an earlier rule: it never matches.
+    /// Where the requests are sent instead of the host they name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route: Option<CompiledRoute>,
+    /// Header changes (names lower case), applied in rule order before injection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub headers: Option<crate::config::HeaderChanges>,
+    /// A fixed response instead of sending the request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub respond: Option<crate::config::Respond>,
+    /// Allow rules: the body the client sent is written into the request log.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub shadowed: bool,
+    pub log_body: bool,
+    /// Restrict rules: the client's headers kept on the hosts (lower case; a trailing `*` is a
+    /// prefix). Other headers the client sent are removed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_headers: Option<Vec<String>>,
+    /// An allow that a deny always overrides: it never takes effect.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ineffective: bool,
     #[serde(skip)]
     pub path_patterns: Vec<Vec<String>>,
 }
@@ -103,31 +174,78 @@ impl CompiledRule {
         !self.derived_from.is_empty()
     }
 
-    pub fn matches_host_port(&self, host: &str, port: u16) -> bool {
-        self.ports.contains(&port) && crate::host::host_matches(host, &self.hosts)
+    /// Whether the rule applies on `port`. Deny and restrict rules without ports apply on every
+    /// port (their `ports` is empty).
+    pub fn has_port(&self, port: u16) -> bool {
+        self.ports.is_empty() || self.ports.contains(&port)
     }
 
-    /// `host` is normalized, `method` upper-case, `path` normalized.
+    pub fn matches_host_port(&self, host: &str, port: u16) -> bool {
+        self.has_port(port) && crate::host::host_matches(host, &self.hosts)
+    }
+
+    /// Whether the rule's conditions fit. `host` is normalized, `method` upper-case, `path`
+    /// normalized. For a restrict rule this is a request it lets through.
     pub fn matches(&self, host: &str, port: u16, method: &str, path: &[String]) -> bool {
         self.matches_host_port(host, port)
             && method_fits(&self.methods, method)
             && path::matches_any(&self.path_patterns, path)
     }
 
-    /// Whether every request this rule matches is matched by `earlier`.
-    fn covered_by(&self, earlier: &CompiledRule) -> bool {
-        list_covers(&earlier.hosts, &self.hosts)
-            && self.ports.iter().all(|p| earlier.ports.contains(p))
-            && (earlier.methods.is_empty()
+    /// Whether the rule blocks the request: a deny that matches outside its `unless`, or a
+    /// restrict on the request's host and port that does not name it.
+    pub fn blocks(&self, host: &str, port: u16, method: &str, path: &[String]) -> bool {
+        match self.action {
+            Action::Deny => {
+                self.matches(host, port, method, path)
+                    && !self.unless.as_ref().is_some_and(|u| {
+                        method_fits(&u.methods, method) && path::matches_any(&u.path_patterns, path)
+                    })
+            }
+            Action::Restrict => {
+                self.matches_host_port(host, port) && !self.matches(host, port, method, path)
+            }
+            Action::Allow | Action::Passthrough | Action::Tunnel => false,
+        }
+    }
+
+    /// Whether every request this rule matches is matched by `other`.
+    fn covered_by(&self, other: &CompiledRule) -> bool {
+        list_covers(&other.hosts, &self.hosts)
+            && (other.ports.is_empty()
+                || (!self.ports.is_empty() && self.ports.iter().all(|p| other.ports.contains(p))))
+            && (other.methods.is_empty()
                 || (!self.methods.is_empty()
-                    && self.methods.iter().all(|m| earlier.methods.contains(m))))
-            && path::patterns_cover(&earlier.path_patterns, &self.path_patterns)
+                    && self.methods.iter().all(|m| other.methods.contains(m))))
+            && path::patterns_cover(&other.path_patterns, &self.path_patterns)
+    }
+
+    /// Whether some request may match both rules (errs towards `true`).
+    fn may_overlap(&self, other: &CompiledRule) -> bool {
+        self.overlaps(other)
+            && (self.methods.is_empty()
+                || other.methods.is_empty()
+                || self.methods.iter().any(|m| other.methods.contains(m)))
+            && path::pattern_sets_may_intersect(&self.path_patterns, &other.path_patterns)
     }
 
     fn overlaps(&self, other: &CompiledRule) -> bool {
-        self.ports.iter().any(|p| other.ports.contains(p))
+        (self.ports.is_empty()
+            || other.ports.is_empty()
+            || self.ports.iter().any(|p| other.ports.contains(p)))
             && lists_overlap(&self.hosts, &other.hosts)
     }
+}
+
+/// The exception of a deny rule.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CompiledUnless {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub methods: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    #[serde(skip)]
+    pub path_patterns: Vec<Vec<String>>,
 }
 
 /// Whether `method` (upper-case) fits a rule's methods: any when there are none.
@@ -207,6 +325,8 @@ pub struct CompiledInject {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub keys: Vec<(String, Vec<KeySource>)>,
     pub plaintext: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub via_routes: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub refresh_on_status: Vec<u16>,
     pub assignment: Vec<AssignmentEntry>,
@@ -288,6 +408,60 @@ impl CompiledRewrite {
     }
 }
 
+/// A broker rule in effect for a client: every slot is assigned one secret.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CompiledBroker {
+    /// `<ruleset>/broker/<name>`.
+    pub id: String,
+    pub ruleset: String,
+    pub name: String,
+    /// The `grpc` source of the broker.
+    pub source: String,
+    /// (slot name in the ruleset, `<ruleset>.<slot>`, secret).
+    pub slots: Vec<(String, String, String)>,
+    pub hosts: Vec<String>,
+    pub ports: Vec<u16>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    pub may_change: Vec<crate::config::BrokerChange>,
+    pub body: crate::config::BrokerBody,
+    /// The rule's slots issue placeholders, bound to its hosts.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub placeholders: bool,
+    #[serde(skip)]
+    pub path_patterns: Vec<Vec<String>>,
+}
+
+impl CompiledBroker {
+    /// Whether a placeholder of `slot` (`<ruleset>.<slot>`) may go to `host` (normalized)
+    /// because of this rule.
+    pub fn binds(&self, slot: &str, host: &str) -> bool {
+        self.placeholders
+            && self.slots.iter().any(|(_, key, _)| key == slot)
+            && crate::host::host_matches(host, &self.hosts)
+    }
+
+    /// Whether a request sent to `host` (normalized) on `port` over TLS fits the rule in every
+    /// reading of its path.
+    pub fn matches_all(&self, host: &str, port: u16, tls: bool, readings: &[Vec<String>]) -> bool {
+        tls && self.ports.contains(&port)
+            && crate::host::host_matches(host, &self.hosts)
+            && !readings.is_empty()
+            && readings
+                .iter()
+                .all(|r| path::matches_any(&self.path_patterns, r))
+    }
+
+    pub fn may(&self, change: crate::config::BrokerChange) -> bool {
+        self.may_change.contains(&change)
+    }
+
+    pub(crate) fn may_overlap_hosts(&self, hosts: &[String], patterns: &[Vec<String>]) -> bool {
+        lists_overlap(&self.hosts, hosts)
+            && path::pattern_sets_may_intersect(&self.path_patterns, patterns)
+    }
+}
+
 /// A slot in effect for a client: placeholders are issued for these.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ActiveSlot {
@@ -324,6 +498,9 @@ pub struct Effective {
     /// Rewrite rules, in order; also those whose slot has no assignment (they refuse).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rewrites: Vec<CompiledRewrite>,
+    /// Broker rules whose slots are all assigned, in order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub brokers: Vec<CompiledBroker>,
     pub slots: Vec<ActiveSlot>,
 }
 
@@ -484,11 +661,11 @@ fn rule_id(ruleset: &str, kind: &str, name: Option<&str>, index: usize) -> Strin
     }
 }
 
-fn rule_ports(rule: &Rule) -> Vec<u16> {
-    if rule.ports.is_empty() {
+fn rule_ports(ports: &[u16]) -> Vec<u16> {
+    if ports.is_empty() {
         vec![80, 443]
     } else {
-        rule.ports.clone()
+        ports.to_vec()
     }
 }
 

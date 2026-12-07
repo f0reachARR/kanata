@@ -269,6 +269,8 @@ pub(super) async fn write_values(
             body: body_bytes,
             reflections,
             signing,
+            brokered: false,
+            assertion: None,
         },
     ))
 }
@@ -295,6 +297,7 @@ mod tests {
             key_names: vec![],
             target: Target::Header { index: 0 },
             placeholder: "ph".into(),
+            carried: false,
         }
     }
 

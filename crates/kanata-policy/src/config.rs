@@ -204,12 +204,89 @@ pub struct Ruleset {
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub slots: BTreeMap<String, Slot>,
+    /// Requests these rules allow, unless a deny or restrict rule applies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub rules: Vec<Rule>,
+    pub allow: Vec<AllowRule>,
+    /// Requests these rules block, whatever allows them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny: Vec<DenyRule>,
+    /// Hosts on which only some methods and paths are allowed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restrict: Vec<RestrictRule>,
+    /// Connections relayed without reading HTTP.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relay: Vec<RelayRule>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inject: Vec<InjectRule>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rewrite: Vec<RewriteRule>,
+    /// Brokers that get the request as it will be sent, with the real values of some slots.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub broker: Vec<BrokerRule>,
+}
+
+/// A broker rule: requests sent to its hosts and paths over TLS go, after values are injected
+/// and routes applied, to the broker of `source` with the real values of `slots`; the broker
+/// returns the request to send (only `may_change` may differ) or a response for the client.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BrokerRule {
+    /// Passed to the broker; the id is `<ruleset>/broker/<name>`.
+    pub name: String,
+    /// A `grpc` secret source: the broker.
+    pub source: String,
+    /// Slots of this ruleset whose values the broker gets (each assigned one secret without
+    /// `when`).
+    pub slots: Vec<String>,
+    /// Where the request is sent (a route's target for a routed request).
+    pub hosts: Vec<String>,
+    /// Default 443.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    /// What the broker may change: `headers` (default), `query`, `body`. Method, scheme, host,
+    /// port and path never change.
+    #[serde(default = "default_may_change")]
+    pub may_change: Vec<BrokerChange>,
+    /// Whether the broker needs the whole body (`required`, the default: a body that cannot be
+    /// read is refused) or gets it only when it was read (`if-read`: otherwise the body goes
+    /// to the upstream as the client sent it, and the broker is told it was omitted).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub body: BrokerBody,
+    /// Whether the rule's slots issue placeholders, which may then go to the rule's hosts.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub placeholders: bool,
+}
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+/// Whether a broker needs the whole request body.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum BrokerBody {
+    /// The whole body; a body over `limits.body_scan` or still streaming is refused.
+    #[default]
+    Required,
+    /// The whole body when it was read; otherwise none, and the body is sent as it came.
+    IfRead,
+}
+
+fn default_may_change() -> Vec<BrokerChange> {
+    vec![BrokerChange::Headers]
+}
+
+/// A part of a request a broker may change.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum BrokerChange {
+    Headers,
+    Query,
+    Body,
 }
 
 /// What a rewrite rule is for.
@@ -293,11 +370,14 @@ pub(crate) fn slot_formats<'s>(
     }
 }
 
+/// What a compiled rule does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Action {
     Allow,
     Deny,
+    /// Deny what its methods and paths do not name, on its hosts and ports.
+    Restrict,
     /// Relay TLS without decrypting it.
     Passthrough,
     /// Relay any TCP without looking at it (named by `fake-ip`).
@@ -309,6 +389,7 @@ impl Action {
         match self {
             Self::Allow => "allow",
             Self::Deny => "deny",
+            Self::Restrict => "restrict",
             Self::Passthrough => "passthrough",
             Self::Tunnel => "tunnel",
         }
@@ -318,6 +399,21 @@ impl Action {
     pub fn is_connection_level(self) -> bool {
         matches!(self, Self::Passthrough | Self::Tunnel)
     }
+
+    /// Whether the action lets traffic through when it matches.
+    pub fn grants(self) -> bool {
+        matches!(self, Self::Allow | Self::Passthrough | Self::Tunnel)
+    }
+}
+
+/// How a relay rule relays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum RelayMode {
+    /// Relay TLS without decrypting it.
+    Passthrough,
+    /// Relay any TCP without looking at it (named by `fake-ip`).
+    Tunnel,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -328,10 +424,11 @@ pub enum OnUnscannable {
     Block,
 }
 
-/// A traffic rule. Rules are evaluated in order and the first match decides.
+/// Allows the requests it matches, unless a deny or restrict rule applies. Allows combine:
+/// the order of rules does not matter.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct Rule {
+pub struct AllowRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub hosts: Vec<String>,
@@ -342,11 +439,131 @@ pub struct Rule {
     pub methods: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
-    pub action: Action,
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_private: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_unscannable: Option<OnUnscannable>,
+    /// Send the requests to another URL (the rule needs a `name`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<Route>,
+    /// Headers to set or remove on the requests, before injection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headers: Option<HeaderChanges>,
+    /// Answer the requests with this response instead of sending them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub respond: Option<Respond>,
+    /// Write the body the client sent (up to `log.body_max`, placeholders masked) into the
+    /// request log. Never for requests a rewrite rule owns.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub log_body: bool,
+}
+
+/// Header changes of an allow rule: constants only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HeaderChanges {
+    /// Headers set to these values (replacing what the client sent).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub set: BTreeMap<String, String>,
+    /// Headers removed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove: Vec<String>,
+}
+
+/// A fixed response.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Respond {
+    /// 200 to 599.
+    pub status: u16,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub body: String,
+}
+
+/// Blocks the requests it matches, except those `unless` names, whatever allows them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DenyRule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub hosts: Vec<String>,
+    /// Empty means every port.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub methods: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unless: Option<Unless>,
+}
+
+/// Requests a deny rule leaves alone: those that fit both lists (an empty list fits all).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Unless {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub methods: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+}
+
+/// On its hosts and ports, denies every request its methods and paths do not name.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RestrictRule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub hosts: Vec<String>,
+    /// Empty means every port.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<u16>,
+    /// The methods allowed (empty: any).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub methods: Vec<String>,
+    /// The paths allowed (empty: any).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    /// The client's request headers that may go to the hosts: names, or prefixes ending in `*`.
+    /// Every other header the client sent is removed. Always kept: framing, hop-by-hop,
+    /// `trailer`, `content-encoding`, `sec-websocket-*`, and what the client's inject rules for
+    /// the host read (the header they write, their keys' headers, `content-type` for body keys or
+    /// body injection).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headers: Option<Vec<String>>,
+}
+
+/// Relays connections to its hosts and ports without reading HTTP. It must not overlap other
+/// rules.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RelayRule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub hosts: Vec<String>,
+    /// Empty means 80 and 443.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<u16>,
+    pub mode: RelayMode,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_private: bool,
+}
+
+/// Where a route sends requests: the request's path and query are appended to `to`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Route {
+    /// `https://host[:port][/prefix]` (or `http://`).
+    pub to: String,
+    /// The target may be a private address (and ranges in `private.allow`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_private: bool,
+    /// Add a signed assertion (`x-kanata-assertion`) naming the client and what was injected
+    /// (needs an `https://` target).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub assertion: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -424,6 +641,10 @@ pub struct InjectRule {
     /// Also inject over plain HTTP.
     #[serde(default, skip_serializing_if = "is_false")]
     pub plaintext: bool,
+    /// Also inject into routed requests that fit this rule as the client sent them: the value
+    /// goes to the route's target (over TLS unless `plaintext`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub via_routes: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_private: bool,
     /// Drop the cached value when the upstream answers one of these statuses.
@@ -563,11 +784,10 @@ hosts = ["api.anthropic.com"]
 header = "x-api-key"
 
 [rulesets.guard]
-[[rulesets.guard.rules]]
+[[rulesets.guard.deny]]
 name = "github-no-delete"
 hosts = ["api.github.com"]
 methods = ["DELETE"]
-action = "deny"
 
 [profiles.team-a]
 rulesets = ["guard", "anthropic"]
@@ -604,7 +824,13 @@ expires_at = "2026-12-01T00:00:00Z"
         let err = Config::from_toml("api_version = \"v1\"\nfoo = 1").unwrap_err();
         assert!(err.contains("unknown field"), "{err}");
         let err = Config::from_toml(
-            "api_version = \"v1\"\n[rulesets.a]\n[[rulesets.a.rules]]\nhosts=[\"a\"]\naction=\"allow\"\nport=[1]",
+            "api_version = \"v1\"\n[rulesets.a]\n[[rulesets.a.allow]]\nhosts=[\"a\"]\nport=[1]",
+        )
+        .unwrap_err();
+        assert!(err.contains("unknown field"), "{err}");
+        // First-match rules are gone: an old configuration is refused, not read differently.
+        let err = Config::from_toml(
+            "api_version = \"v1\"\n[rulesets.a]\n[[rulesets.a.rules]]\nhosts=[\"a\"]\naction=\"allow\"",
         )
         .unwrap_err();
         assert!(err.contains("unknown field"), "{err}");
@@ -637,7 +863,7 @@ api_version = "v1"
             schema["properties"]["api_version"]["$ref"],
             "#/$defs/ApiVersion"
         );
-        let rule = &schema["$defs"]["Rule"];
+        let rule = &schema["$defs"]["AllowRule"];
         assert_eq!(rule["additionalProperties"], false);
         assert!(
             rule["required"]
@@ -792,12 +1018,17 @@ profile = "p"
         let actions = [
             Action::Allow,
             Action::Deny,
+            Action::Restrict,
             Action::Passthrough,
             Action::Tunnel,
         ];
         for a in actions {
             match a {
-                Action::Allow | Action::Deny | Action::Passthrough | Action::Tunnel => {}
+                Action::Allow
+                | Action::Deny
+                | Action::Restrict
+                | Action::Passthrough
+                | Action::Tunnel => {}
             }
         }
         check(&actions, Action::as_str);

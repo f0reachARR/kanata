@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use kanata_policy::compile::{changed_secrets, purged_from_text};
 use kanata_policy::config::{Secret, SecretSource};
+use kanata_policy::reach::{ReachGrowth, reach_growth};
 
 use super::*;
 
@@ -49,6 +50,23 @@ impl Base {
         }
     }
 
+    /// Destinations that clients' secrets gain in `new` (all of them when the configuration in
+    /// use is unknown).
+    pub fn reach_growth(
+        &self,
+        new: &Snapshot,
+        settings: &kanata_policy::Settings,
+    ) -> Vec<ReachGrowth> {
+        match &self.config {
+            BaseConfig::InUse(s) => reach_growth(Some(s), new),
+            BaseConfig::Stored(config) => {
+                let (old, _) = kanata_policy::compile(config, settings);
+                reach_growth(old.as_ref(), new)
+            }
+            BaseConfig::Unreadable(_) => reach_growth(None, new),
+        }
+    }
+
     /// Clients whose configuration differs in `new`.
     pub fn affected(&self, new: &Snapshot) -> Vec<String> {
         match &self.config {
@@ -76,6 +94,8 @@ pub struct CommitResult {
     pub generation: u64,
     pub report: Report,
     pub affected_clients: Vec<String>,
+    /// Destinations that clients' secrets gain with the change.
+    pub reach_growth: Vec<ReachGrowth>,
     pub dry_run: bool,
 }
 
@@ -112,11 +132,13 @@ impl App {
             self.check_sources(old, &config, &mut report).await;
         }
         let affected = current.affected(&snapshot);
+        let growth = current.reach_growth(&snapshot, &self.policy_settings);
         if dry_run {
             return Ok(CommitResult {
                 generation: current.generation,
                 report,
                 affected_clients: affected,
+                reach_growth: growth,
                 dry_run: true,
             });
         }
@@ -156,6 +178,7 @@ impl App {
             generation,
             report,
             affected_clients: affected,
+            reach_growth: growth,
             dry_run: false,
         })
     }

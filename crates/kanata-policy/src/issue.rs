@@ -7,14 +7,17 @@ crate::labels! {
     /// The stable code of an [`Issue`].
     pub enum IssueCode {
         AssignmentShadowed = "assignment-shadowed",
+        BrokerAssignment = "broker-assignment",
+        BrokerOverlap = "broker-overlap",
         ConnectionRuleOverlap = "connection-rule-overlap",
         ConnectionRuleWithHttpConditions = "connection-rule-with-http-conditions",
-        DerivedRuleShadowed = "derived-rule-shadowed",
-        DerivedRuleWidens = "derived-rule-widens",
+        DerivedRuleDenied = "derived-rule-denied",
+        DerivedRuleRouted = "derived-rule-routed",
         DuplicateName = "duplicate-name",
         DuplicateRuleset = "duplicate-ruleset",
         DuplicateSource = "duplicate-source",
         ForbiddenHeader = "forbidden-header",
+        HeaderAllowlistEmpty = "header-allowlist-empty",
         InconsistentKeys = "inconsistent-keys",
         InvalidEndpoint = "invalid-endpoint",
         InvalidField = "invalid-field",
@@ -25,19 +28,24 @@ crate::labels! {
         InvalidPath = "invalid-path",
         InvalidPlaceholder = "invalid-placeholder",
         InvalidPort = "invalid-port",
+        InvalidRoute = "invalid-route",
         InvalidSlot = "invalid-slot",
         InvalidSlotKey = "invalid-slot-key",
+        LogBodyRewrite = "log-body-rewrite",
         InvalidStatus = "invalid-status",
         MissingField = "missing-field",
         NestedClientDelete = "nested-client-delete",
         NoHosts = "no-hosts",
         RefNotAllowed = "ref-not-allowed",
+        RespondConflict = "respond-conflict",
         RewriteAssignment = "rewrite-assignment",
         RewriteInMonitor = "rewrite-in-monitor",
         RewriteKindOverlap = "rewrite-kind-overlap",
         RewriteShadowed = "rewrite-shadowed",
         RewriteSharedTarget = "rewrite-shared-target",
-        RuleShadowed = "rule-shadowed",
+        RouteConflict = "route-conflict",
+        RouteRewriteOverlap = "route-rewrite-overlap",
+        RuleIneffective = "rule-ineffective",
         SecretUnreadable = "secret-unreadable",
         SlotFieldsSource = "slot-fields-source",
         SourceUnavailable = "source-unavailable",
@@ -72,7 +80,7 @@ pub struct Issue {
     /// Profiles affected.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub profiles: Vec<String>,
-    /// Extra structured data (for `derived-rule-widens`, the methods and paths that widen).
+    /// Extra structured data, for issues that have some.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<serde_json::Value>,
 }

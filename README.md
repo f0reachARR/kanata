@@ -4,8 +4,9 @@ kanata is a transparent egress proxy. It takes the outbound HTTP(S) of many clie
 containers, hosts), allows only the destinations their rules allow, and replaces placeholders with
 real secrets on the way out, so that clients never hold the real values.
 
-- **Per-client rules.** Clients are recognized by source address. Each gets a profile: an ordered
-  list of reusable rulesets plus the secrets assigned to their slots.
+- **Per-client rules.** Clients are recognized by source address. Each gets a profile: reusable
+  rulesets, whose rules stack (a deny wins over every allow), plus the secrets assigned to their
+  slots.
 - **Secrets stay outside.** Values are read from AWS SSM Parameter Store, Secrets Manager,
   1Password Connect, an external gRPC broker, files or environment variables, cached in memory
   only, and written only into requests to the destinations the rules name.
@@ -54,11 +55,11 @@ hosts = ["api.anthropic.com"]
 header = "x-api-key"
 
 [rulesets.guard]
-[[rulesets.guard.rules]]
+# A deny wins over every allow, whatever the order of rules and rulesets.
+[[rulesets.guard.deny]]
 name = "github-no-delete"
 hosts = ["api.github.com"]
 methods = ["DELETE"]
-action = "deny"
 
 [profiles.team-a]
 rulesets = ["guard", "anthropic"]
@@ -106,7 +107,9 @@ Clients must trust the proxy's CA (`http://proxy.internal/ca.pem`).
 | `kanata diff FILE` | Show which resources change and the clients affected |
 | `kanata apply FILE` | Apply a configuration (managed mode), `--dry-run` to only check |
 | `kanata eval --client C URL` | Evaluate a request without sending it |
-| `kanata effective CLIENT` | Show a client's rules in evaluation order, with origins and shadowing |
+| `kanata effective CLIENT` | Show a client's rules, with their origins and allows that never take effect |
+| `kanata reach CLIENT` | Show where each of a client's secrets may be written, and its routes |
+| `kanata assertion-keys` | Print the public keys route targets verify assertions with |
 | `kanata logs [-f]` | Show recent requests (`--client`, `--decision`) |
 | `kanata secrets [refresh NAME]` | Show the state of secrets, or drop a cached value |
 | `kanata placeholders`, `history`, `rollback` | Placeholders, configuration history, rollback |

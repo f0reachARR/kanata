@@ -202,8 +202,8 @@ pub fn document() -> Value {
             "summary": "Validate a configuration or one change without applying it",
             "requestBody": json_body(schema_ref("ValidateInput")),
             "responses": {
-                "200": ok("No errors.", object("`errors`, `warnings` and `affected_clients`")),
-                "422": ok("Errors.", object("`errors`, `warnings` and `affected_clients`")),
+                "200": ok("No errors.", object("`errors`, `warnings`, `affected_clients` and `reach_growth`")),
+                "422": ok("Errors.", object("`errors`, `warnings`, `affected_clients` and `reach_growth`")),
             },
         }}),
     );
@@ -214,7 +214,7 @@ pub fn document() -> Value {
             "description": "A request log line is accepted as is.",
             "requestBody": json_body(schema_ref("EvalInput")),
             "responses": {
-                "200": ok("The decision.", object("`decision`, `reason`, `rule`, `connection`, `candidates`, `plan`, ...")),
+                "200": ok("The decision.", object("`decision`, `reason`, `rule`, `connection`, `stripped_headers`, `candidates`, `plan`, ...")),
                 "404": error("No such client."),
             },
         }}),
@@ -224,9 +224,29 @@ pub fn document() -> Value {
         json!({
             "parameters": [param("name", "path", "The client (or `~<address>`).", json!({ "type": "string" }))],
             "get": {
-                "summary": "The rules in effect for a client, in evaluation order",
+                "summary": "The rules in effect for a client",
                 "responses": {
-                    "200": ok("Rules with their origin and `shadowed`.", object("`client`, `generation`, `effective`")),
+                    "200": ok("Rules with their origin and `ineffective`.", object("`client`, `generation`, `effective`")),
+                    "404": error("No such client."),
+                },
+            },
+        }),
+    );
+    path(
+        "/v1/assertion-keys",
+        json!({ "get": {
+            "summary": "The public keys route targets verify assertions with",
+            "responses": { "200": ok("A JWKS (Ed25519 keys).", object("`keys`")) },
+        }}),
+    );
+    path(
+        "/v1/clients/{name}/reach",
+        json!({
+            "parameters": [param("name", "path", "The client (or `~<address>`).", json!({ "type": "string" }))],
+            "get": {
+                "summary": "Where each of the client's secrets may be written, and its routes",
+                "responses": {
+                    "200": ok("The reach.", object("`client`, `generation`, `reach` (`secrets`, `routes`)")),
                     "404": error("No such client."),
                 },
             },

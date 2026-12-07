@@ -19,6 +19,13 @@ If you change the configuration types, regenerate the schema; a test fails when 
 cargo run -p kanata -- schema > docs/schema/config.schema.json
 ```
 
+If you change the assertion format, regenerate the published test vectors; a test fails when they
+are stale:
+
+```sh
+KANATA_UPDATE_VECTORS=1 cargo test -p kanata assertion
+```
+
 If you change the admin API, update `crates/kanata/src/openapi.rs` and regenerate:
 
 ```sh

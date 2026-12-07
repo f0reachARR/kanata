@@ -10,6 +10,8 @@ pub mod host;
 pub mod issue;
 pub mod labels;
 pub mod path;
+pub mod reach;
+pub mod route;
 #[cfg(test)]
 pub(crate) mod testutil;
 

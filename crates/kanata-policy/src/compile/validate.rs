@@ -43,6 +43,23 @@ pub(super) fn validate_resources(config: &Config, settings: &Settings, report: &
     }
     for (name, ruleset) in &config.rulesets {
         validate_ruleset(name, ruleset, settings, report);
+        // A broker rule's source is the broker it calls.
+        for rule in &ruleset.broker {
+            let res = format!("rulesets.{name}");
+            let id = format!("{name}/broker/{}", rule.name);
+            match config.secret_sources.get(&rule.source) {
+                None => report.error(unknown_ref(&res, "secret source", &rule.source).rule(&id)),
+                Some(s) if s.kind != SourceType::Grpc => report.error(
+                    Issue::new(
+                        IssueCode::InvalidField,
+                        format!("broker source {:?} must be a grpc source", rule.source),
+                    )
+                    .resource(&res)
+                    .rule(&id),
+                ),
+                Some(_) => {}
+            }
+        }
     }
     for (name, profile) in &config.profiles {
         let res = format!("profiles.{name}");

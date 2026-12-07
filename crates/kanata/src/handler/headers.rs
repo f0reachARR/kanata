@@ -9,6 +9,38 @@ use crate::rewrite::{HOP_BY_HOP, connection_options};
 /// Response headers in which a reflected real value is turned back into the placeholder.
 const REFLECTING_HEADERS: &[&str] = &["location", "content-location", "link", "refresh"];
 
+/// Drops the end-to-end headers the client's `Connection` header names, and those names from it,
+/// so that a header a rule (or a broker) sets afterwards is not dropped as hop-by-hop on the way
+/// out. Hop-by-hop names (`upgrade`, `te`, ...) stay: [`forwarded_headers`] decides on them.
+pub(crate) fn drop_connection_named(headers: &mut Vec<(String, Vec<u8>)>) {
+    let named: Vec<String> = connection_options(
+        headers
+            .iter()
+            .filter(|(n, _)| n == "connection")
+            .map(|(_, v)| v.as_slice()),
+    )
+    .into_iter()
+    .filter(|n| !HOP_BY_HOP.contains(&n.as_str()))
+    .collect();
+    if named.is_empty() {
+        return;
+    }
+    headers.retain(|(n, _)| !named.contains(n));
+    for (n, value) in headers.iter_mut() {
+        if n == "connection" {
+            let kept: Vec<&[u8]> = value
+                .split(|b| *b == b',')
+                .map(<[u8]>::trim_ascii)
+                .filter(|t| {
+                    !t.is_empty() && !named.iter().any(|n| n.as_bytes().eq_ignore_ascii_case(t))
+                })
+                .collect();
+            *value = kept.join(&b", "[..]);
+        }
+    }
+    headers.retain(|(n, v)| n != "connection" || !v.is_empty());
+}
+
 /// The client's headers that go upstream: not hop-by-hop ones (but `te: trailers`, and the
 /// upgrade headers of an allowed upgrade), not `content-length` when the body changed, and not
 /// `host`. Headers that are not valid HTTP are dropped.
@@ -39,6 +71,10 @@ pub(super) fn forwarded_headers(
         // The Host sent upstream is always the name that was decided on (an absolute-form request
         // line could otherwise name one host while Host routes to another behind the same CDN).
         if lower == "host" {
+            continue;
+        }
+        // Only kanata states who sent a request.
+        if lower == crate::assertion::HEADER {
             continue;
         }
         let (Ok(n), Ok(v)) = (

@@ -52,20 +52,26 @@ applying; a stale `If-Match` fails with 412 as it would without it. In `static` 
 | `POST /v1/rollback` | `{"generation": n}`: apply a past configuration as a new generation |
 | `GET /v1/nodes` | The generation each proxy sharing the store applied |
 | `GET /v1/capabilities` | API versions and features |
+| `GET /v1/assertion-keys` | The public keys route targets verify assertions with (a JWKS; `kanata assertion-keys`) |
 | `GET /v1/schema` | The JSON Schema of the configuration |
 | `GET /v1/openapi.json` | The OpenAPI description of this API |
 
 A successful change returns:
 
 ```json
-{ "generation": 13, "report": { "errors": [], "warnings": [] }, "affected_clients": ["ws-12"], "dry_run": false }
+{ "generation": 13, "report": { "errors": [], "warnings": [] }, "affected_clients": ["ws-12"],
+  "reach_growth": [], "dry_run": false }
 ```
+
+`reach_growth` lists, per client and secret, the destinations a secret's real value gains with
+the change (see the reach below), including destinations a removed deny no longer covers.
+Callers may require confirmation when it is not empty.
 
 ## Checking before changing
 
 `POST /v1/validate` validates a whole configuration (`{"config": {...}}`) or one change
 (`{"kind": "rulesets", "name": "guard", "resource": {...}}`, `"resource": null` to delete) and
-returns `errors`, `warnings` and `affected_clients`. Warnings carry the rule, the related rule
+returns `errors`, `warnings`, `affected_clients` and `reach_growth`. Warnings carry the rule, the related rule
 and the affected clients and profiles as data.
 
 `POST /v1/evaluate` tells what would happen to a request, without fetching any secret:
@@ -77,11 +83,25 @@ and the affected clients and profiles as data.
 
 `source` may be given instead of `client`, `headers` may be an object of names and values, and
 `config` evaluates against a configuration that is not applied. A request log line is accepted as
-is. The answer has the decision, the reason, the rule that decided (with its origin), the inject
-rules whose conditions fit (`candidates`) and the planned injections with the chosen secrets.
+is. The answer has the decision, the reason, the rule that decided (with its origin), the route's
+target for a routed request (`route`), the inject rules whose conditions fit (`candidates`, for
+the target of a routed request), the header changes that apply (`changes`), a fixed response
+(`respond`, with the decision `responded`) and the planned injections with the chosen secrets.
 
-`GET /v1/clients/{name}/effective` returns the rules in effect for a client, in evaluation order,
-with their origin (`ruleset`, `index`, `derived_from`) and `shadowed` for rules that never match.
+`GET /v1/clients/{name}/effective` returns the rules in effect for a client (their order does not
+change decisions), with their origin (`ruleset`, `index`, `derived_from`) and `ineffective` for
+allows that a deny always overrides. Empty `ports` (deny and restrict rules written without ports)
+means every port. The evaluation lists every matching allow in `matched`.
+
+`GET /v1/clients/{name}/reach` (`kanata reach CLIENT`) tells where each of the client's secrets
+may be written, from the configuration alone: for each secret, the inject rules (`via: inject`)
+and rewrite rules (`via: rewrite`, through the broker) with their hosts, ports, methods and paths,
+whether plain HTTP is included, the assignment conditions (`when`) under which it is the secret
+chosen, and `denied` when a deny covers every such request and no route targets the destination
+(denies apply to the host the client names, so a route reaches past them). It is an upper bound: other denies
+and restrict rules may block more. It also lists the client's routes (`routes`), whose targets
+get the client's headers as sent, including credentials the client holds itself. Names only: the
+values never appear.
 
 ## Secrets and placeholders
 
@@ -100,7 +120,8 @@ registration with 409.
 ## Logs and health
 
 `GET /v1/logs?client=&decision=&limit=&follow=true` returns recent records as JSON Lines and,
-with `follow`, keeps streaming. `GET /healthz`, `/readyz` and `/metrics` are served here and on
+with `follow`, keeps streaming. Bodies logged by `log_body` are left out (only their `bytes`,
+`truncated` and `skipped`): they are in the request log file only. `GET /healthz`, `/readyz` and `/metrics` are served here and on
 `admin.metrics`. The proxy is ready when its configuration is usable and its listeners are up; a
 secret source being down does not make it unready.
 
@@ -114,7 +135,7 @@ Blocked requests are answered with this JSON and the header `x-kanata-reason`:
 
 | Code | Status | Why |
 | --- | --- | --- |
-| `not-allowed`, `path-denied`, `bad-path` | 403 | Traffic rules |
+| `not-allowed`, `path-denied`, `bad-path`, `route-conflict` | 403 | Traffic rules |
 | `no-sni`, `sni-host-mismatch` | 403 | No SNI (the proxy closes such connections, see below), or SNI and Host disagree |
 | `placeholder-to-unbound-host` | 403 | A placeholder sent where it is not injected |
 | `client-unknown`, `client-expired` | 403 | The source matches no client, or it expired |
@@ -129,8 +150,8 @@ Blocked requests are answered with this JSON and the header `x-kanata-reason`:
 | `rewrite-busy` | 503 | Too many exchanges of the same client and secret waiting |
 
 Besides `allowed`, `monitored` and `blocked`, request records have the decisions `rewritten`
-(owned by a rewrite rule and handled by the broker) and `answered` (a broker answered instead of
-giving a value).
+(owned by a rewrite rule and handled by the broker), `answered` (a broker answered instead of
+giving a value) and `responded` (an allow rule's fixed response).
 
 Connections refused without an answer over HTTP are logged as connection records with the kind
 `blocked`: ports other than 80 and 443 have no HTTP to answer on. TLS connections are closed

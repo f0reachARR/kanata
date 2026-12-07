@@ -156,10 +156,15 @@ impl Owned {
             headers: self
                 .headers
                 .iter()
-                .filter(|(n, _)| !HOP_BY_HOP.contains(&n.as_str()) && n != "host")
+                .filter(|(n, _)| {
+                    !HOP_BY_HOP.contains(&n.as_str())
+                        && n != "host"
+                        && n != crate::assertion::HEADER
+                })
                 .cloned()
                 .collect(),
             body: self.body.clone(),
+            body_omitted: false,
         }
     }
 
@@ -172,6 +177,7 @@ impl Owned {
             kind: self.kind,
             state,
             message,
+            values: BTreeMap::new(),
         }
     }
 
@@ -491,6 +497,7 @@ mod tests {
             url: url.into(),
             headers: vec![],
             body: vec![],
+            body_omitted: false,
         }
     }
 

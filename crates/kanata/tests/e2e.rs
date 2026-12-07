@@ -49,13 +49,11 @@ source = "env"
 ref = "KANATA_TEST_MISSING"
 
 [rulesets.guard]
-[[rulesets.guard.rules]]
+[[rulesets.guard.deny]]
 hosts = ["localhost"]
 paths = ["/protected/**"]
-action = "deny"
-[[rulesets.guard.rules]]
+[[rulesets.guard.allow]]
 hosts = ["127.0.0.1"]
-action = "allow"
 allow_private = true
 
 [rulesets.api.slots.key]
@@ -76,12 +74,63 @@ hosts = ["localhost"]
 header = "x-broken"
 allow_private = true
 
+[rulesets.routes]
+[[rulesets.routes.allow]]
+name = "via-cache"
+hosts = ["registry.test"]
+route = { to = "https://localhost/cache", allow_private = true, assertion = true }
+[[rulesets.routes.allow]]
+name = "plain"
+hosts = ["plain.test"]
+route = { to = "http://127.0.0.1/mirror", allow_private = true }
+headers = { set = { "x-team" = "a" }, remove = ["cookie"] }
+[[rulesets.routes.allow]]
+name = "stripped"
+hosts = ["strip.test"]
+route = { to = "http://127.0.0.1/strip", allow_private = true }
+headers = { set = { "x-team" = "a" } }
+[[rulesets.routes.allow]]
+name = "logged"
+hosts = ["logged.test"]
+route = { to = "http://127.0.0.1/logged", allow_private = true }
+log_body = true
+[[rulesets.routes.restrict]]
+hosts = ["strip.test"]
+headers = ["accept", "x-keep-*"]
+[[rulesets.routes.allow]]
+hosts = ["old.test"]
+respond = { status = 301, headers = { location = "https://registry.test/" }, body = "moved" }
+[[rulesets.routes.allow]]
+name = "public-only"
+hosts = ["public.test"]
+route = { to = "https://localhost/cache" }
+
+[rulesets.carry.slots.key]
+placeholder = "carry-{id}"
+[[rulesets.carry.inject]]
+slot = "key"
+hosts = ["registry.test"]
+header = "x-carry"
+via_routes = true
+
+[rulesets.setter.slots.key]
+placeholder = "setter-{id}"
+[[rulesets.setter.inject]]
+slot = "key"
+hosts = ["localhost"]
+paths = ["/cache/set/**"]
+header = "x-cache-auth"
+mode = "set"
+allow_private = true
+
 [profiles.p]
-rulesets = ["guard", "api", "broken"]
+rulesets = ["guard", "api", "broken", "routes", "carry", "setter"]
 hint = "ask for {host}"
 [profiles.p.secrets]
 "api.key" = "key"
 "broken.key" = "missing"
+"carry.key" = "key"
+"setter.key" = "key"
 
 [[clients]]
 name = "me"
@@ -203,6 +252,230 @@ async fn proxies_and_injects() {
     let audit = std::fs::read_to_string(env.dir.path().join("audit.jsonl")).unwrap();
     assert!(audit.contains("\"secret\":\"key\""));
     assert!(!audit.contains(REAL));
+}
+
+#[tokio::test]
+async fn sends_routed_requests_to_their_target() {
+    let env = start().await;
+    let ca = env.ca();
+
+    // Sent to the target with the prefix, verified by the target's name.
+    let reply = send(
+        env.https(),
+        Some(&ca),
+        "registry.test",
+        "GET",
+        "/pkg?x=1",
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    let uri = reply.body["uri"].as_str().unwrap();
+    assert!(uri.ends_with("localhost/cache/pkg?x=1"), "{uri}");
+
+    // Injection is decided for the target: an inject rule naming it applies.
+    let ph = env.placeholder("api.key").await;
+    let reply = send(
+        env.https(),
+        Some(&ca),
+        "registry.test",
+        "GET",
+        "/pkg",
+        &[("x-api-key", &ph)],
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    assert_eq!(reply.body["headers"]["x-api-key"], REAL);
+
+    // An inject rule for the host the client named, with `via_routes`, goes to the target.
+    let carry = env.placeholder("carry.key").await;
+    let reply = send(
+        env.https(),
+        Some(&ca),
+        "registry.test",
+        "GET",
+        "/pkg",
+        &[("x-carry", &carry)],
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    assert_eq!(reply.body["headers"]["x-carry"], REAL);
+
+    // The assertion names the client, the route and the URL sent; a scope only when kanata
+    // injected something.
+    let keys = kanata::assertion::Assertions::load(
+        &Default::default(),
+        &env.dir.path().join("state"),
+        "proxy.internal",
+    )
+    .unwrap();
+    let verify = |reply: &common::Reply, path: &str| {
+        let token = reply.body["headers"]["x-kanata-assertion"]
+            .as_str()
+            .unwrap();
+        kanata::assertion::verify(
+            keys.jwks(),
+            token,
+            &kanata::assertion::Expect {
+                aud: "routes/allow/via-cache",
+                htm: "GET",
+                htu: &format!("https://localhost/cache{path}"),
+                now: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64,
+            },
+        )
+        .unwrap()
+    };
+    let claims = verify(&reply, "/pkg");
+    assert_eq!(claims.sub, "me");
+    assert_eq!(claims.origin, "https://registry.test");
+    assert!(claims.scope.is_some());
+    assert_eq!(claims.inj, ["header:x-carry"]);
+    // A header set for the target moves the others: `inj` still names the carried one.
+    let reply = send(
+        env.https(),
+        Some(&ca),
+        "registry.test",
+        "GET",
+        "/set/x",
+        &[
+            ("x-cache-auth", "dummy"),
+            ("x-carry", &carry),
+            ("cookie", "own"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    assert_eq!(reply.body["headers"]["x-cache-auth"], REAL);
+    assert_eq!(verify(&reply, "/set/x").inj, ["header:x-carry"]);
+    // A value injected for the target itself is not the origin's: no scope.
+    let reply = send(
+        env.https(),
+        Some(&ca),
+        "registry.test",
+        "GET",
+        "/pkg",
+        &[("x-api-key", &ph)],
+        "",
+    )
+    .await;
+    assert_eq!(reply.body["headers"]["x-api-key"], REAL);
+    let claims = verify(&reply, "/pkg");
+    assert!(claims.scope.is_none() && claims.inj.is_empty());
+    let reply = send(
+        env.https(),
+        Some(&ca),
+        "registry.test",
+        "GET",
+        "/pkg?x=1",
+        &[("x-kanata-assertion", "forged")],
+        "",
+    )
+    .await;
+    assert!(verify(&reply, "/pkg").scope.is_none());
+
+    // A client never sends its own assertion, routed or not.
+    let reply = send(
+        env.http(),
+        None,
+        "plain.test",
+        "GET",
+        "/echo",
+        &[("x-kanata-assertion", "forged")],
+        "",
+    )
+    .await;
+    assert!(reply.body["headers"].get("x-kanata-assertion").is_none());
+    let reply = send(
+        env.https(),
+        Some(&ca),
+        "localhost",
+        "GET",
+        "/echo",
+        &[("x-kanata-assertion", "forged")],
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    assert!(reply.body["headers"].get("x-kanata-assertion").is_none());
+
+    // An upgrade is not forwarded through a route: the target gets a plain request.
+    let reply = send(
+        env.https(),
+        Some(&ca),
+        "registry.test",
+        "GET",
+        "/ws",
+        &[("connection", "upgrade"), ("upgrade", "websocket")],
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    assert!(reply.body["headers"].get("upgrade").is_none());
+
+    // A rule's fixed response answers without sending anything.
+    let reply = send(env.http(), None, "old.test", "GET", "/x", &[], "").await;
+    assert_eq!(reply.status, 301);
+    assert_eq!(reply.headers["location"], "https://registry.test/");
+    assert_eq!(reply.body, "moved");
+
+    // Header changes of the matching rule apply before the request is sent.
+    let reply = send(
+        env.http(),
+        None,
+        "plain.test",
+        "GET",
+        "/echo",
+        &[("cookie", "a=b"), ("x-team", "client")],
+        "",
+    )
+    .await;
+    assert_eq!(reply.body["headers"]["x-team"], "a");
+    assert!(reply.body["headers"].get("cookie").is_none());
+    // Naming a set header in `Connection` does not drop it; the named header is still dropped.
+    let reply = send(
+        env.http(),
+        None,
+        "plain.test",
+        "GET",
+        "/echo",
+        &[("connection", "x-team, x-hop"), ("x-hop", "1")],
+        "",
+    )
+    .await;
+    assert_eq!(reply.body["headers"]["x-team"], "a", "{:?}", reply.body);
+    assert!(reply.body["headers"].get("x-hop").is_none());
+
+    // A plain HTTP target gets its own name in Host.
+    let reply = send(env.http(), None, "plain.test", "GET", "/echo", &[], "").await;
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    assert_eq!(reply.body["uri"], "/mirror/echo");
+    assert_eq!(reply.body["headers"]["host"], "127.0.0.1");
+
+    // The address checked is the target's, as its route allows.
+    let reply = send(
+        env.https(),
+        Some(&ca),
+        "public.test",
+        "GET",
+        "/pkg",
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, 403, "{:?}", reply.body);
+    assert_eq!(reply.headers["x-kanata-reason"], "private-address");
+
+    let log = std::fs::read_to_string(env.dir.path().join("requests.jsonl")).unwrap();
+    assert!(log.contains("\"routed_to\":\"localhost:443\""), "{log}");
+    assert!(log.contains("\"routed_to\":\"127.0.0.1:80\""), "{log}");
+    assert!(!log.contains(REAL));
 }
 
 #[tokio::test]
@@ -712,4 +985,75 @@ async fn inspects_bodies_with_a_length_that_pause() {
     conn.read_to_string(&mut out).await.unwrap();
     // 127.0.0.1 is not where the placeholder is injected.
     assert!(out.contains("placeholder-to-unbound-host"), "{out}");
+}
+
+/// A restrict rule's header list removes the other headers the client sent; headers set by
+/// rules are kept, and the record names what was removed.
+#[tokio::test]
+async fn removes_headers_a_restrict_rule_does_not_keep() {
+    let env = start().await;
+    let reply = send(
+        env.http(),
+        None,
+        "strip.test",
+        "GET",
+        "/echo",
+        &[
+            ("accept", "*/*"),
+            ("x-keep-me", "1"),
+            ("cookie", "a=b"),
+            ("x-forwarded-for", "10.0.0.9"),
+            ("x-team", "client"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    let headers = &reply.body["headers"];
+    assert_eq!(headers["accept"], "*/*");
+    assert_eq!(headers["x-keep-me"], "1");
+    assert_eq!(headers["x-team"], "a");
+    assert!(headers.get("cookie").is_none(), "{headers}");
+    assert!(headers.get("x-forwarded-for").is_none(), "{headers}");
+    let log = std::fs::read_to_string(env.dir.path().join("requests.jsonl")).unwrap();
+    let record = log
+        .lines()
+        .find(|l| l.contains("strip.test"))
+        .expect("a record");
+    assert!(
+        record.contains(r#""stripped_headers":["cookie","x-forwarded-for","x-team"]"#),
+        "{record}"
+    );
+}
+
+/// A client holding placeholders: the logged body is the one read for inspection, with its
+/// placeholders masked, also when the request is then refused.
+#[tokio::test]
+async fn logs_bodies_with_placeholders_masked() {
+    let env = start().await;
+    let placeholder = env.placeholder("api.key").await;
+    let reply = send(
+        env.http(),
+        None,
+        "logged.test",
+        "POST",
+        "/v1/messages",
+        &[("content-type", "application/json")],
+        &format!(r#"{{"key":"{placeholder}","q":"hi"}}"#),
+    )
+    .await;
+    // The placeholder is not bound to logged.test.
+    assert_eq!(reply.status, 403, "{:?}", reply.body);
+    let log = std::fs::read_to_string(env.dir.path().join("requests.jsonl")).unwrap();
+    let record: serde_json::Value = log
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|r| r["host"] == "logged.test")
+        .expect("a record");
+    assert_eq!(record["decision"], "blocked");
+    assert_eq!(
+        record["body"]["text"],
+        r#"{"key":"<placeholder:api.key>","q":"hi"}"#
+    );
+    assert!(!log.contains(&placeholder), "{log}");
 }

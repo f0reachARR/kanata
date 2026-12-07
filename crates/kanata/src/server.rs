@@ -67,11 +67,18 @@ pub async fn start(settings: Settings) -> Result<Running> {
         .with_context(|| format!("create {}", settings.state_dir.display()))?;
     let store: Arc<dyn kanata_store::Store> = Arc::new(SqliteStore::open(&settings.store_path())?);
     let ca = Arc::new(ca::Ca::load(&settings.ca, &settings.state_dir)?);
-    let logger = Arc::new(log::Logger::open(
+    let mut logger = log::Logger::open(
         settings.log.file.as_ref(),
         settings.log.audit.as_ref(),
         settings.log.memory,
-    )?);
+    )?;
+    let mut otlp_task = None;
+    if let Some(otlp) = &settings.log.otlp {
+        let (otlp, task) = crate::otlp::Otlp::start(otlp).context("log.otlp")?;
+        logger = logger.with_otlp(otlp);
+        otlp_task = Some(task);
+    }
+    let logger = Arc::new(logger);
     let upstream = upstream::Upstream::new(&settings)?;
     let fake_ip = (settings.dns.mode == kanata_policy::DnsMode::FakeIp).then(|| {
         Arc::new(dns::FakeIp::new(
@@ -81,10 +88,18 @@ pub async fn start(settings: Settings) -> Result<Running> {
             store.clone(),
         ))
     });
-    let app = App::new(settings, store, ca, logger, upstream, fake_ip);
+    let assertions = Arc::new(crate::assertion::Assertions::load(
+        &settings.assertion,
+        &settings.state_dir,
+        &settings.internal_host,
+    )?);
+    let app = App::new(settings, store, ca, logger, upstream, fake_ip, assertions);
     app.load().await?;
     app.purge_former_default_clients().await?;
     let mut tasks = Tasks::default();
+    if let Some(task) = otlp_task {
+        tasks.spawn("exporting logs over OTLP", task);
+    }
     tasks.spawn("watching the store", app.clone().watch_store());
     source::startup(&app).await?;
 

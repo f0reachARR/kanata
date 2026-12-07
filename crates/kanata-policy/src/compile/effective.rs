@@ -14,12 +14,11 @@ pub(super) fn build_effective(
     let mut rules = Vec::new();
     let mut injects = Vec::new();
     let mut rewrites = Vec::new();
+    let mut brokers = Vec::new();
     let mut slots = Vec::new();
     for rs_name in rulesets {
         let rs = &config.rulesets[rs_name];
-        for (index, rule) in rs.rules.iter().enumerate() {
-            rules.push(compile_rule(rs_name, index, rule));
-        }
+        rules.extend(compile_rules(rs_name, rs));
         // Derived rules go after the ruleset's own rules; identical ones are merged.
         let mut derived: Vec<CompiledRule> = Vec::new();
         for (index, rule) in rs.inject.iter().enumerate() {
@@ -99,11 +98,57 @@ pub(super) fn build_effective(
             rewrites.push(rewrite);
         }
         rules.extend(derived);
+        for rule in &rs.broker {
+            let mut broker_slots = Vec::new();
+            for slot in &rule.slots {
+                let key = format!("{rs_name}.{slot}");
+                // Exactly one secret without conditions (checked by validation).
+                if let Some(entry) = secrets
+                    .get(&key)
+                    .and_then(|a| (a.0.len() == 1 && a.0[0].when.is_empty()).then(|| &a.0[0]))
+                {
+                    broker_slots.push((slot.clone(), key, entry.secret.clone()));
+                }
+            }
+            if broker_slots.len() != rule.slots.len() {
+                continue;
+            }
+            if rule.placeholders {
+                for (slot_name, key, _) in &broker_slots {
+                    if let (Some(slot), Some(assignment)) =
+                        (rs.slots.get(slot_name), secrets.get(key))
+                    {
+                        activate_slot(&mut slots, key, rs_name, slot_name, slot, &assignment.0);
+                    }
+                }
+            }
+            brokers.push(CompiledBroker {
+                id: format!("{rs_name}/broker/{}", rule.name),
+                ruleset: rs_name.clone(),
+                name: rule.name.clone(),
+                source: rule.source.clone(),
+                slots: broker_slots,
+                hosts: rule.hosts.iter().map(|h| h.to_ascii_lowercase()).collect(),
+                ports: if rule.ports.is_empty() {
+                    vec![443]
+                } else {
+                    rule.ports.clone()
+                },
+                paths: rule.paths.clone(),
+                may_change: rule.may_change.clone(),
+                body: rule.body,
+                placeholders: rule.placeholders,
+                path_patterns: rule.paths.iter().map(|p| path::pattern(p)).collect(),
+            });
+        }
     }
-    // Mark rules hidden by an earlier rule.
+    // Allows that a deny without exceptions always overrides.
     for j in 0..rules.len() {
-        let hidden = (0..j).any(|i| rules[j].covered_by(&rules[i]));
-        rules[j].shadowed = hidden;
+        let overridden = rules[j].action == Action::Allow
+            && rules
+                .iter()
+                .any(|d| d.action == Action::Deny && d.unless.is_none() && rules[j].covered_by(d));
+        rules[j].ineffective = overridden;
     }
     Effective {
         profile: profile_name.to_string(),
@@ -113,30 +158,129 @@ pub(super) fn build_effective(
         rules,
         injects,
         rewrites,
+        brokers,
         slots,
     }
 }
 
-/// A manual rule of a ruleset.
-fn compile_rule(rs_name: &str, index: usize, rule: &Rule) -> CompiledRule {
+/// The manual rules of a ruleset: relays, denies, restricts, then allows (the order does not
+/// change decisions).
+fn compile_rules(rs_name: &str, rs: &crate::config::Ruleset) -> Vec<CompiledRule> {
+    let mut out = Vec::new();
+    for (index, r) in rs.relay.iter().enumerate() {
+        let action = match r.mode {
+            crate::config::RelayMode::Passthrough => Action::Passthrough,
+            crate::config::RelayMode::Tunnel => Action::Tunnel,
+        };
+        let id = rule_id(rs_name, "relay", r.name.as_deref(), index);
+        let mut rule = manual_rule(id, rs_name, index, &r.hosts, &r.ports, &[], &[], action);
+        rule.allow_private = r.allow_private;
+        out.push(rule);
+    }
+    for (index, r) in rs.deny.iter().enumerate() {
+        let id = rule_id(rs_name, "deny", r.name.as_deref(), index);
+        let mut rule = manual_rule(
+            id,
+            rs_name,
+            index,
+            &r.hosts,
+            &r.ports,
+            &r.methods,
+            &r.paths,
+            Action::Deny,
+        );
+        rule.unless = r.unless.as_ref().map(|u| CompiledUnless {
+            methods: u.methods.iter().map(|m| m.to_ascii_uppercase()).collect(),
+            paths: u.paths.clone(),
+            path_patterns: u.paths.iter().map(|p| path::pattern(p)).collect(),
+        });
+        out.push(rule);
+    }
+    for (index, r) in rs.restrict.iter().enumerate() {
+        let id = rule_id(rs_name, "restrict", r.name.as_deref(), index);
+        let mut rule = manual_rule(
+            id,
+            rs_name,
+            index,
+            &r.hosts,
+            &r.ports,
+            &r.methods,
+            &r.paths,
+            Action::Restrict,
+        );
+        rule.keep_headers = r
+            .headers
+            .as_ref()
+            .map(|h| h.iter().map(|n| n.to_ascii_lowercase()).collect());
+        out.push(rule);
+    }
+    for (index, r) in rs.allow.iter().enumerate() {
+        let id = rule_id(rs_name, "allow", r.name.as_deref(), index);
+        let mut rule = manual_rule(
+            id,
+            rs_name,
+            index,
+            &r.hosts,
+            &r.ports,
+            &r.methods,
+            &r.paths,
+            Action::Allow,
+        );
+        rule.allow_private = r.allow_private;
+        rule.on_unscannable = r.on_unscannable.unwrap_or_default();
+        // Validated before compiling.
+        rule.route = r.route.as_ref().and_then(|r| CompiledRoute::parse(r).ok());
+        rule.headers = r.headers.as_ref().map(|h| crate::config::HeaderChanges {
+            set: h
+                .set
+                .iter()
+                .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+                .collect(),
+            remove: h.remove.iter().map(|k| k.to_ascii_lowercase()).collect(),
+        });
+        rule.respond = r.respond.clone();
+        rule.log_body = r.log_body;
+        out.push(rule);
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn manual_rule(
+    id: String,
+    rs_name: &str,
+    index: usize,
+    hosts: &[String],
+    ports: &[u16],
+    methods: &[String],
+    paths: &[String],
+    action: Action,
+) -> CompiledRule {
     CompiledRule {
-        id: rule_id(rs_name, "rules", rule.name.as_deref(), index),
+        id,
         ruleset: rs_name.to_string(),
         index: Some(index),
         derived_from: vec![],
-        hosts: rule.hosts.iter().map(|h| h.to_ascii_lowercase()).collect(),
-        ports: rule_ports(rule),
-        methods: rule
-            .methods
-            .iter()
-            .map(|m| m.to_ascii_uppercase())
-            .collect(),
-        paths: rule.paths.clone(),
-        action: rule.action,
-        allow_private: rule.allow_private,
-        on_unscannable: rule.on_unscannable.unwrap_or_default(),
-        shadowed: false,
-        path_patterns: rule.paths.iter().map(|p| path::pattern(p)).collect(),
+        hosts: hosts.iter().map(|h| h.to_ascii_lowercase()).collect(),
+        // A deny or restrict without ports applies on every port.
+        ports: if matches!(action, Action::Deny | Action::Restrict) {
+            ports.to_vec()
+        } else {
+            rule_ports(ports)
+        },
+        methods: methods.iter().map(|m| m.to_ascii_uppercase()).collect(),
+        paths: paths.to_vec(),
+        action,
+        unless: None,
+        allow_private: false,
+        on_unscannable: OnUnscannable::Allow,
+        route: None,
+        headers: None,
+        respond: None,
+        log_body: false,
+        keep_headers: None,
+        ineffective: false,
+        path_patterns: paths.iter().map(|p| path::pattern(p)).collect(),
     }
 }
 
@@ -180,6 +324,7 @@ fn compile_inject(
             })
             .collect(),
         plaintext: rule.plaintext,
+        via_routes: rule.via_routes,
         refresh_on_status: rule.refresh_on_status.clone(),
         assignment: assignment.to_vec(),
         path_patterns: rule.paths.iter().map(|p| path::pattern(p)).collect(),
@@ -207,9 +352,15 @@ fn derived_allow(
         methods,
         paths: paths.0.to_vec(),
         action: Action::Allow,
+        unless: None,
         allow_private,
         on_unscannable: OnUnscannable::Allow,
-        shadowed: false,
+        route: None,
+        headers: None,
+        respond: None,
+        log_body: false,
+        keep_headers: None,
+        ineffective: false,
         path_patterns: paths.1.to_vec(),
     }
 }
@@ -270,13 +421,14 @@ pub(super) fn check_effective(
         if rule.action.is_connection_level() {
             check_connection_overlaps(rules, j, report, &scope);
         }
-        if rule.shadowed {
-            warn_shadowed(rules, j, report, &scope);
-        } else if rule.is_derived() {
-            warn_widening(rules, j, report, &scope);
+        if rule.action == Action::Allow {
+            warn_overridden(effective, j, report, &scope);
+            warn_route_conflicts(rules, j, report, &scope);
+            check_changes(effective, j, report, &scope);
         }
     }
     check_rewrites(effective, config, report, &scope);
+    check_brokers(effective, config, report, &scope);
     // Slots used by inject rules but without an assignment.
     for rs_name in &effective.rulesets {
         let rs = &config.rulesets[rs_name];
@@ -322,81 +474,201 @@ fn check_connection_overlaps(
     }
 }
 
-/// A rule (`rules[j]`) that an earlier one hides.
-fn warn_shadowed(
-    rules: &[CompiledRule],
+/// An allow (`rules[j]`) that never takes effect: a deny always overrides it, or, for a derived
+/// rule, a routed allow sends its requests elsewhere, where its inject rule does not apply.
+fn warn_overridden(
+    effective: &Effective,
     j: usize,
     report: &mut Report,
     scope: &dyn Fn(Issue) -> Issue,
 ) {
+    let rules = &effective.rules;
     let rule = &rules[j];
-    let by = (0..j)
-        .find(|&i| rule.covered_by(&rules[i]))
-        .expect("shadowed");
-    let (code, msg) = if rule.is_derived() {
-        // Injection does not depend on which rule allows the request: behind an earlier
-        // allow, the derived rule is only redundant.
-        if rules[by].action == Action::Allow {
-            return;
-        }
-        (
-            IssueCode::DerivedRuleShadowed,
-            format!(
-                "derived rule {} never matches because {} ({}) matches first; its \
-                 injection never happens",
-                rule.id,
-                rules[by].id,
-                rules[by].action.as_str()
-            ),
-        )
-    } else {
-        (
-            IssueCode::RuleShadowed,
-            format!("rule {} never matches because of {}", rule.id, rules[by].id),
-        )
+    // Inject rules with `via_routes` also inject into routed requests.
+    let carried = rule.is_derived()
+        && rule.derived_from.iter().all(|id| {
+            effective
+                .injects
+                .iter()
+                .any(|i| &i.id == id && i.via_routes)
+        });
+    let deny = rules
+        .iter()
+        .find(|d| d.action == Action::Deny && d.unless.is_none() && rule.covered_by(d));
+    let routed = || {
+        rules
+            .iter()
+            .find(|a| a.action == Action::Allow && a.route.is_some() && rule.covered_by(a))
     };
-    report.warn(scope(
-        Issue::new(code, msg).rule(&rule.id).related(&rules[by].id),
-    ));
+    let (code, msg, by) = match (deny, rule.is_derived()) {
+        (Some(d), false) => (
+            IssueCode::RuleIneffective,
+            format!(
+                "rule {} never takes effect: {} denies every request it allows",
+                rule.id, d.id
+            ),
+            d,
+        ),
+        (Some(d), true) => (
+            IssueCode::DerivedRuleDenied,
+            format!(
+                "derived rule {} is always denied by {}; its injection only happens through routes to its hosts",
+                rule.id, d.id
+            ),
+            d,
+        ),
+        (None, true) if rule.route.is_none() && !carried => match routed() {
+            Some(a) => (
+                IssueCode::DerivedRuleRouted,
+                format!(
+                    "{} routes every request of derived rule {} elsewhere; its injection never \
+                     happens there",
+                    a.id, rule.id
+                ),
+                a,
+            ),
+            None => return,
+        },
+        (None, _) => return,
+    };
+    report.warn(scope(Issue::new(code, msg).rule(&rule.id).related(&by.id)));
 }
 
-/// A derived rule (`rules[j]`) that allows more than an earlier ruleset's narrowed allow.
-fn warn_widening(
+/// Header changes must leave the headers inject rules write alone, and a fixed response must not
+/// meet a route.
+fn check_changes(
+    effective: &Effective,
+    j: usize,
+    report: &mut Report,
+    scope: &dyn Fn(Issue) -> Issue,
+) {
+    let rule = &effective.rules[j];
+    if let Some(changes) = &rule.headers {
+        let names = changes.set.keys().chain(&changes.remove);
+        for name in names {
+            if let Some(inject) = effective.injects.iter().find(|i| {
+                i.header
+                    .as_deref()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(name))
+            }) {
+                report.error(scope(
+                    Issue::new(
+                        IssueCode::ForbiddenHeader,
+                        format!(
+                            "rule {} changes header {name:?}, which inject rule {} writes",
+                            rule.id, inject.id
+                        ),
+                    )
+                    .rule(&rule.id)
+                    .related(&inject.id),
+                ));
+            }
+        }
+    }
+    if rule.respond.is_some() {
+        for other in &effective.rules {
+            if other.action == Action::Allow && other.route.is_some() && rule.may_overlap(other) {
+                report.error(scope(
+                    Issue::new(
+                        IssueCode::RespondConflict,
+                        format!(
+                            "rule {} responds and may match requests that {} routes",
+                            rule.id, other.id
+                        ),
+                    )
+                    .rule(&rule.id)
+                    .related(&other.id),
+                ));
+            }
+        }
+    }
+}
+
+/// Broker rules: disabled unless each slot has one secret without conditions; brokers may not
+/// overlap each other or rewrite rules (a request goes to one broker at most, and owned
+/// requests to their rewrite rule's).
+fn check_brokers(
+    effective: &Effective,
+    config: &Config,
+    report: &mut Report,
+    scope: &dyn Fn(Issue) -> Issue,
+) {
+    for rs_name in &effective.rulesets {
+        for rule in &config.rulesets[rs_name].broker {
+            let id = format!("{rs_name}/broker/{}", rule.name);
+            if !effective.brokers.iter().any(|b| b.id == id) {
+                report.warn(scope(
+                    Issue::new(
+                        IssueCode::BrokerAssignment,
+                        format!(
+                            "broker rule {id} is disabled: each of its slots needs one secret \
+                             without `when`"
+                        ),
+                    )
+                    .rule(&id),
+                ));
+            }
+        }
+    }
+    for (j, broker) in effective.brokers.iter().enumerate() {
+        for other in &effective.brokers[j + 1..] {
+            if broker.may_overlap_hosts(&other.hosts, &other.path_patterns) {
+                report.error(scope(
+                    Issue::new(
+                        IssueCode::BrokerOverlap,
+                        format!(
+                            "broker rules {} and {} may get the same requests",
+                            broker.id, other.id
+                        ),
+                    )
+                    .rule(&broker.id)
+                    .related(&other.id),
+                ));
+            }
+        }
+        for rw in &effective.rewrites {
+            if broker.may_overlap_hosts(&rw.hosts, &rw.path_patterns) {
+                report.error(scope(
+                    Issue::new(
+                        IssueCode::BrokerOverlap,
+                        format!(
+                            "broker rule {} may get requests owned by rewrite rule {}",
+                            broker.id, rw.id
+                        ),
+                    )
+                    .rule(&broker.id)
+                    .related(&rw.id),
+                ));
+            }
+        }
+    }
+}
+
+/// Allows with different routes that may match the same requests (refused when they do).
+fn warn_route_conflicts(
     rules: &[CompiledRule],
     j: usize,
     report: &mut Report,
     scope: &dyn Fn(Issue) -> Issue,
 ) {
     let rule = &rules[j];
-    for earlier in rules[..j].iter() {
-        if earlier.ruleset == rule.ruleset
-            || earlier.action != Action::Allow
-            || (earlier.methods.is_empty() && earlier.paths.is_empty())
-            || !rule.overlaps(earlier)
+    let Some(route) = &rule.route else { return };
+    for other in &rules[j + 1..] {
+        if other.action == Action::Allow
+            && other.route.as_ref().is_some_and(|r| r != route)
+            && rule.may_overlap(other)
         {
-            continue;
-        }
-        let wider_methods = !earlier.methods.is_empty()
-            && (rule.methods.is_empty()
-                || rule.methods.iter().any(|m| !earlier.methods.contains(m)));
-        let wider_paths = !path::patterns_cover(&earlier.path_patterns, &rule.path_patterns);
-        if wider_methods || wider_paths {
             report.warn(scope(
                 Issue::new(
-                    IssueCode::DerivedRuleWidens,
+                    IssueCode::RouteConflict,
                     format!(
-                        "derived rule {} allows more than {} narrowed",
-                        rule.id, earlier.id
+                        "rules {} and {} route to different targets and may match the same \
+                         requests, which are then refused",
+                        rule.id, other.id
                     ),
                 )
                 .rule(&rule.id)
-                .related(&earlier.id)
-                .details(serde_json::json!({
-                    "methods": if wider_methods { rule.methods.clone() } else { vec![] },
-                    "paths": if wider_paths { rule.paths.clone() } else { vec![] },
-                    "all_methods": wider_methods && rule.methods.is_empty(),
-                    "all_paths": wider_paths && rule.paths.is_empty(),
-                })),
+                .related(&other.id),
             ));
         }
     }

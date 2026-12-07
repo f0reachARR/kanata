@@ -117,6 +117,8 @@ pub struct CacheHint {
 pub enum RewriteKind {
     Exchange,
     Sign,
+    /// A broker rule: the request as it will be sent, with the values of its slots.
+    Transform,
 }
 
 /// A request as handed to a broker, or as the broker wants it sent. `Debug` shows no header
@@ -128,6 +130,9 @@ pub struct HttpRequestMessage {
     pub url: String,
     pub headers: Vec<(String, Vec<u8>)>,
     pub body: Vec<u8>,
+    /// The body was not read and goes to the upstream as the client sent it (broker rules with
+    /// `body = "if-read"`); `body` is empty.
+    pub body_omitted: bool,
 }
 
 /// The message of a rewrite step.
@@ -149,6 +154,8 @@ pub struct RewriteCall {
     /// What the request step returned, for the response step. Wiped when dropped.
     pub state: Zeroizing<Vec<u8>>,
     pub message: RewriteMessage,
+    /// Broker rules only: slot name -> the client's value of the slot.
+    pub values: BTreeMap<String, std::sync::Arc<Value>>,
 }
 
 /// A broker's answer to a rewrite step.
@@ -201,6 +208,7 @@ impl fmt::Debug for HttpRequestMessage {
                 &self.headers.iter().map(|(n, _)| n).collect::<Vec<_>>(),
             )
             .field("body_len", &self.body.len())
+            .field("body_omitted", &self.body_omitted)
             .finish()
     }
 }

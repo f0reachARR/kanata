@@ -478,6 +478,7 @@ async fn exchanges_are_admitted_once() {
             headers: vec![],
             body: vec![],
         }),
+        values: Default::default(),
     };
     s.get("src", &req("k")).await.unwrap();
     let mut guard = s.lock_exchange("src", "k", "c", wait).await.unwrap();

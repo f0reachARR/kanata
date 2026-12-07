@@ -19,11 +19,10 @@ ref = "/agents/team-a/github_token"
 [rulesets.guard]
 description = "Rules for every client"
 
-[[rulesets.guard.rules]]
+[[rulesets.guard.deny]]
 name = "github-no-delete"
 hosts = ["api.github.com"]
 methods = ["DELETE"]
-action = "deny"
 
 [profiles.team-a]
 rulesets = ["guard", "anthropic", "github", "apt"]

@@ -13,14 +13,16 @@ pub(super) async fn send(
     let app = &ctx.app;
     let upgrade = p.upgrade();
     let mut builder = upstream_request(
-        ctx,
         &p.parts.method,
         &w.path_and_query,
         &w.headers,
         upgrade,
         w.body.is_some(),
-        &p.host,
+        (&p.host, p.port, p.tls),
     );
+    if let Some(assertion) = &w.assertion {
+        builder = builder.header(crate::assertion::HEADER, assertion);
+    }
     let upstream_body = match (w.body, p.body) {
         (Some(changed), _) => {
             builder = builder.header(http::header::CONTENT_LENGTH, changed.len());
@@ -39,7 +41,7 @@ pub(super) async fn send(
     let upstream_body = body::notify_on_end(upstream_body, sent_tx);
     let upstream_req = match builder.body(upstream_body) {
         Ok(r) => r,
-        Err(error) if w.signing => {
+        Err(error) if w.signing || w.brokered => {
             let failure = rewrite::Failure::failed(format!("the broker's request: {error}"));
             return rewrite_failed(ctx, record, failure, started);
         }
@@ -50,7 +52,7 @@ pub(super) async fn send(
     };
     let response = send_upstream(
         ctx,
-        &p.host,
+        (&p.host, p.port, p.tls),
         p.allow_private,
         upgrade,
         upstream_req,
@@ -90,6 +92,8 @@ pub(super) async fn send(
 
     record.phase = RequestPhase::Started;
     app.logger.request(record.clone());
+    // A captured body is logged once, in the first record.
+    record.body = None;
     let (parts, incoming) = response.into_parts();
     let mut out = Response::from_parts(
         parts,
@@ -101,13 +105,12 @@ pub(super) async fn send(
 
 /// The head of the request to the upstream, from the client's headers.
 pub(super) fn upstream_request(
-    ctx: &ConnCtx,
     method: &http::Method,
     path_and_query: &str,
     headers: &[(String, Vec<u8>)],
     upgrade: bool,
     body_changed: bool,
-    host: &str,
+    (host, port, tls): (&str, u16, bool),
 ) -> http::request::Builder {
     let mut builder = Request::builder()
         .method(method.clone())
@@ -115,14 +118,14 @@ pub(super) fn upstream_request(
     for (name, value) in forwarded_headers(headers, upgrade, body_changed) {
         builder = builder.header(name, value);
     }
-    builder.header(http::header::HOST, upstream_host(host, ctx.port, ctx.tls))
+    builder.header(http::header::HOST, upstream_host(host, port, tls))
 }
 
 /// Sends the request upstream. The deadline starts when `sent` fires (the request body has been
 /// sent); a body that never ends (a stream) never starts it.
 pub(super) async fn send_upstream(
     ctx: &ConnCtx,
-    host: &str,
+    (host, port, tls): (&str, u16, bool),
     allow_private: bool,
     upgrade: bool,
     request: Request<Body>,
@@ -133,8 +136,8 @@ pub(super) async fn send_upstream(
     let send = ctx.pool.send(
         &app.upstream,
         host,
-        ctx.port,
-        ctx.tls,
+        port,
+        tls,
         allow_private,
         upgrade,
         request,
@@ -240,6 +243,7 @@ pub(super) fn relay_upgrade(
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
     app.logger.request(record.clone());
+    record.body = None;
     let upstream_upgrade = hyper::upgrade::on(&mut response);
     let app2 = app.clone();
     let source = ctx.source;

@@ -14,6 +14,7 @@ pub(super) fn check_rewrites(
     for (j, rw) in rewrites.iter().enumerate() {
         check_assignment(rw, config, report, scope);
         check_connection_rules(rw, effective, report, scope);
+        check_routes(rw, effective, report, scope);
         check_earlier_rewrites(rw, &rewrites[..j], report, scope);
     }
     check_shared_targets(effective, config, report, scope);
@@ -103,6 +104,80 @@ fn check_connection_rules(
                         rule.id,
                         rw.id
                     ),
+                )
+                .rule(&rule.id)
+                .related(&rw.id),
+            ));
+        }
+    }
+}
+
+/// A route would send owned requests elsewhere instead of to the broker, or send requests to an
+/// owned host without it.
+fn check_routes(
+    rw: &CompiledRewrite,
+    effective: &Effective,
+    report: &mut Report,
+    scope: &dyn Fn(Issue) -> Issue,
+) {
+    for rule in effective.rules.iter().filter(|r| r.respond.is_some()) {
+        if lists_overlap(&rule.hosts, &rw.hosts)
+            && path::pattern_sets_may_intersect(&rule.path_patterns, &rw.path_patterns)
+        {
+            report.error(scope(
+                Issue::new(
+                    IssueCode::RespondConflict,
+                    format!(
+                        "rule {} responds and may match requests owned by rewrite rule {}",
+                        rule.id, rw.id
+                    ),
+                )
+                .rule(&rule.id)
+                .related(&rw.id),
+            ));
+        }
+    }
+    for rule in effective.rules.iter().filter(|r| r.log_body) {
+        if lists_overlap(&rule.hosts, &rw.hosts)
+            && path::pattern_sets_may_intersect(&rule.path_patterns, &rw.path_patterns)
+        {
+            report.error(scope(
+                Issue::new(
+                    IssueCode::LogBodyRewrite,
+                    format!(
+                        "rule {} logs bodies and may match requests owned by rewrite rule {} \
+                         (credential requests are never logged)",
+                        rule.id, rw.id
+                    ),
+                )
+                .rule(&rule.id)
+                .related(&rw.id),
+            ));
+        }
+    }
+    for rule in effective.rules.iter() {
+        let Some(route) = &rule.route else { continue };
+        let from_owned = lists_overlap(&rule.hosts, &rw.hosts)
+            && path::pattern_sets_may_intersect(&rule.path_patterns, &rw.path_patterns);
+        // Routed paths are the prefix and anything below it.
+        let routed = vec![path::pattern(&format!("{}/**", route.prefix))];
+        let to_owned = crate::host::host_matches(&route.host, &rw.hosts)
+            && path::pattern_sets_may_intersect(&routed, &rw.path_patterns);
+        if from_owned || to_owned {
+            report.error(scope(
+                Issue::new(
+                    IssueCode::RouteRewriteOverlap,
+                    if from_owned {
+                        format!(
+                            "rule {} has a route and may match requests owned by rewrite rule {}",
+                            rule.id, rw.id
+                        )
+                    } else {
+                        format!(
+                            "rule {} routes requests to {}, a host of rewrite rule {}",
+                            rule.id, route.host, rw.id
+                        )
+                    },
                 )
                 .rule(&rule.id)
                 .related(&rw.id),

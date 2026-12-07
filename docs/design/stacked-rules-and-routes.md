@@ -1,10 +1,24 @@
 # Design: stacked rules, routes to a cache, and assertions
 
-Status: proposal. Nothing here is implemented. Existing configurations and the broker protocol
-need not stay compatible: rules, rewrite kinds and broker messages may be replaced. The user
-documentation
-([configuration.md](../configuration.md), [deployment.md](../deployment.md)) describes the current
-behavior.
+Status: implemented (all seven steps of the plan), with the differences listed below. The user
+documentation ([configuration.md](../configuration.md), [api.md](../api.md),
+[deployment.md](../deployment.md), [assertion.md](../assertion.md)) describes the behavior.
+Existing configurations and the broker protocol were not kept compatible.
+
+Differences from this design in the implementation:
+
+- Steps ran in the order 1, 2, 3, 4, 5, 7, 6.
+- Routes: a routed allow wins over allows without a route (only different routes conflict);
+  unclear routes are refused also in monitor mode; a route may target a rewrite rule's host
+  outside the paths it owns.
+- Assertions: `htu` has no query; `scope` covers only origin credentials carried by
+  `via_routes`, and `inj` names where they are; broker-sourced secrets scope per client and keys;
+  `assertion = true` needs an `https://` target.
+- Header changes may not touch `content-encoding` either.
+- Broker rules have a `source` (the grpc broker); method, scheme, host, port and path are fixed
+  (the open question was not answered); `sign` and `exchange` are unchanged; there is no scan for
+  given values. The broker sees the whole request, including injected values, which the reach
+  lists.
 
 ## Goal
 
@@ -54,11 +68,10 @@ A route sends the requests of an allow rule to another URL. It is written in the
 brokers and clients cannot choose a destination.
 
 ```toml
-[[rulesets.registry.rules]]
+[[rulesets.registry.allow]]
 name = "via-cache"
 hosts = ["registry.example.com"]
 methods = ["GET", "HEAD"]
-action = "allow"
 route = { to = "https://cache.internal/registry", allow_private = true, assertion = true }
 
 [[rulesets.registry.inject]]
@@ -86,9 +99,10 @@ Semantics:
 - `via_routes` requires an `https://` target, unless the inject rule has `plaintext = true`.
 - With `%2F` in the path, every reading must be decided by the same route (or by no route);
   otherwise the request is refused (`bad-path`).
-- Validation errors: a route on a `deny`, `passthrough` or `tunnel` rule; a route on hosts owned
-  by a rewrite rule.
-- Not in the first version: upgrades (WebSocket) through a route are refused.
+- Validation errors: a route on requests owned by a rewrite rule, or to a rewrite rule's host.
+  Only allow rules have routes.
+- Not in the first version: upgrades (WebSocket) through a route; the target gets a plain
+  request.
 - Request records carry the route's target (`routed_to`) next to the rule id (also in
   `GET /v1/logs`).
 
@@ -116,11 +130,18 @@ x-kanata-assertion: <JWS, alg EdDSA (Ed25519), typ "kanata-assertion+jwt">
   configuration: revoking access reaches the cache through its own expiry (TTL and
   revalidation), at no cost to its hit rate. It never depends on a
   real value (a hash of the value would let anyone holding it test guesses). Clients that share
-  an assignment share a scope; they have the same access at the origin.
+  an assignment share a scope, but not necessarily the same credentials: the client writes
+  everything around the placeholder (and may repeat the header). A cache that shares responses
+  keys them on the scope, the origin, the full URL and the content of the `inj` locations (see
+  [assertion.md](../assertion.md)).
 - A request without injection carries no `scope`. Whatever credentials the client sent are the
   cache server's to judge.
 - An `x-kanata-assertion` header sent by the client is removed.
 - The assertion is built from types that cannot hold real values.
+- Implemented differences: `htu` has no query (an injected value may be in it); `scope` covers
+  only origin credentials carried by `via_routes` (not values written for the target itself),
+  and `inj` names where they are; scopes of broker-sourced secrets include the client and keys;
+  `assertion = true` needs an `https://` target. The specification is [assertion.md](../assertion.md).
 - Keys: generated in `state_dir` like the CA, or given in the settings. The cache server is a
   route target, not a client, so it cannot reach the proxy's own host names (`internal_host` is
   served only to clients). Public keys are given as a JWKS by the admin API
@@ -155,6 +176,18 @@ may_change = ["headers"]      # also "query", "body"
 - The existing `sign` and `exchange` rewrite kinds become special cases. `exchange` stays
   exclusive and keeps rewriting responses (invariant 8).
 
+Implemented as `[[rulesets.<name>.broker]]` with a `source` (the `grpc` broker), in the
+conservative form chosen while the open question was unanswered: method, scheme, host, port and
+path always fixed; added beside the `sign` and `exchange` rewrite kinds, which are unchanged; no
+scan for given values (with the destination fixed, values can only reach the rule's hosts). The
+protocol gained `KIND_TRANSFORM` and `RewriteRequest.values`.
+
+Brokers are trusted (decided after implementation): like the cache server, a broker is run by
+the operator and is responsible for what it writes. kanata keeps the destination fixed (so the
+reach is computed from the configuration, and a broker bug cannot send values elsewhere) and
+checks `may_change` as a guard against mistakes. It does not scrub values a broker wrote from
+responses, nor keep `inj` in step with headers a broker moved.
+
 ## Secret reach
 
 For each client, kanata computes where each secret's real value can go, from the configuration
@@ -168,37 +201,82 @@ secret signing-key
   └─ broker hmac → api.example.com:443
 ```
 
-It is shown by `kanata flow CLIENT` and the admin API, and `kanata diff` reports secrets whose
+It is shown by `kanata reach CLIENT` and the admin API (`GET /v1/clients/{name}/reach`), and `kanata diff` reports secrets whose
 reach grows. Routes forward the client's headers as sent, which may include the client's own
 credentials; the output says so for every route.
 
 ## Stacked rules
 
-This part comes last, and its choices are proposed defaults, not decisions (see Open
-questions). The routes, assertions and brokers above work with today's first-match evaluator.
+Decided; it comes right after routes. No deployment runs the current format, so it is replaced
+outright: there is no migration.
 
-- **Matching**: every rule is matched against the request as the client sent it. Modifications
-  never change which rules match.
-- **Decision**: deny wins over allow, allow over nothing; nothing matching is blocked. The order
-  of rules and rulesets does not change the decision. Exceptions are written inside a rule:
-  `unless` on a deny, and `restrict` ("on these hosts, only these methods and paths"; everything
-  else on them is denied).
-- **Modifications**: applied in order. The vocabulary is closed: set or remove a header to a
-  constant, `route`, `respond` (a fixed response or a redirect). Nothing copies values or uses
-  regular expressions.
-- **Fixed phases**: match and decide, modify, route, inject, brokers, send. Injection is not a
-  rule placed freely in the order.
-- **Special stages**: `passthrough` and `tunnel` are decided before HTTP is read, and rewrite
-  ownership is exclusive. Both stay outside the stacking and keep their overlap checks.
+Rules are written in separate tables by kind, and `rules` becomes an unknown key, so that an old
+configuration is refused rather than read with a different meaning:
 
-Matching the request as sent, with a closed vocabulary, is what keeps the invariant checks
-static. Matching modified requests or an open vocabulary would leave only runtime checks.
-Placeholder binding is still checked at runtime on the final request in every case.
+```toml
+[[rulesets.github.deny]]
+name = "no-delete"
+hosts = ["api.github.com"]
+methods = ["DELETE"]
 
-The first version ships with the invariant checks only. Lints (rules that never take effect,
-order-dependent modifications) are added when needed. They need exact path set operations
-(intersection, inclusion, witnesses), which today's helpers in `path.rs` only approximate (see
-Verification techniques).
+[[rulesets.github.restrict]]          # on this host, only GET and POST
+hosts = ["api.github.com"]
+methods = ["GET", "POST"]
+
+[[rulesets.github.allow]]
+hosts = ["api.github.com"]
+
+[[rulesets.registry.allow]]
+name = "via-cache"
+hosts = ["registry.example.com"]
+route = { to = "https://cache.internal/registry" }
+
+[[rulesets.docker.relay]]             # decided before HTTP is read
+hosts = ["*.docker.io"]
+mode = "passthrough"                  # or "tunnel"
+```
+
+- **Matching**: every rule is matched against the request as the client sent it.
+- **Decision**: a matching deny blocks (`path-denied`); otherwise a matching allow allows;
+  nothing matching is blocked (`not-allowed`). The order of rules and rulesets does not change
+  the decision.
+- **Exceptions** are written inside a rule. A deny's `unless` (methods, paths) excludes requests
+  from that deny only. A `restrict` names hosts and the methods and paths allowed on them; every
+  other request to those hosts is denied. Nothing allowed later can widen it, which replaces the
+  `derived-rule-widens` warning.
+- **Derived allows** (from inject and rewrite rules) join the allows. Deny and `restrict` apply
+  to them.
+- **Combining allows**: internal addresses are reachable when any matching allow has
+  `allow_private`; bodies that cannot be scanned are blocked when any matching allow has
+  `on_unscannable = "block"`. Matching allows with different routes are refused
+  (`route-conflict`); an allow without a route does not compete with a routed one, whose route
+  applies. Unclear routes are refused also in monitor mode.
+- **Readings** of a path with `%2F` are decided one by one and the stricter outcome wins, as
+  today; they must agree on the route.
+- **Relays** (`passthrough`, `tunnel`) stay outside the stacking: they must not overlap HTTP
+  rules or rewrite hosts.
+- **Rewrite ownership** stays exclusive; monitor mode keeps its meaning.
+- **Records**: `rule` is the deny that blocked, or the allow with the route, or the first
+  matching allow; `rules` lists every matching allow.
+- **Order** of rulesets still ranks inject rules (the first to write a header or parameter wins)
+  and rewrite rules (the first that matches owns the request).
+
+Validation keeps the invariant checks (relay overlaps, routes and rewrite rules). The lints
+become: an allow covered by a deny without `unless` (`rule-ineffective`, replacing
+`rule-shadowed`); an inject rule whose derived allow is covered by a deny (`derived-rule-denied`,
+replacing `derived-rule-shadowed`); a derived allow covered by a routed allow
+(`derived-rule-routed`); allows with different routes that may match the same requests
+(`route-conflict`). Like today, coverage is decided rule by rule, not for unions.
+
+Modifications are attributes of allow rules (`headers`, `respond`), applied in rule order with a
+closed vocabulary (set or remove a header to a constant, a fixed response), in fixed phases
+(match and decide, modify, route, inject, brokers, send), and only when their rule matches every
+reading of the path. Matching the request as sent, with a closed vocabulary,
+keeps the invariant checks static; placeholder binding is still checked at runtime on the final
+request.
+
+Lints beyond these need exact path set operations (intersection, inclusion, witnesses), which
+today's helpers in `path.rs` only approximate (see Verification techniques).
 
 ## Invariants
 
@@ -216,16 +294,15 @@ Changes to [deployment.md](../deployment.md#invariants):
 
 ## Plan
 
-1. `route` without real values: compiling and deciding in `kanata-policy`, connecting through
-   `upstream.rs` (where `upstream.connect_to` already maps names to other addresses);
-   `routed_to` in request records and `openapi.rs`; in-process tests with a loopback cache.
-2. Secret reach: computation, `kanata flow`, the admin API (`openapi.rs`), `diff`.
-3. `via_routes`, with TLS enforced.
-4. Assertions: signing, keys, JWKS through the admin API and CLI, removal of client-sent
+1. `route` without real values (done).
+2. Stacked rules, replacing `rules`, with the checks above.
+3. Secret reach: computation, `kanata reach`, the admin API (`openapi.rs`), `diff`.
+4. `via_routes`, with TLS enforced.
+5. Assertions: signing, keys, JWKS through the admin API and CLI, removal of client-sent
    headers, the specification and test vectors. The cache server can start here.
-5. Declared brokers, replacing the `sign` and `exchange` rewrite kinds and the broker messages
+6. Declared brokers, replacing the `sign` and `exchange` rewrite kinds and the broker messages
    as needed.
-6. Stacked rules, replacing `rules`, with invariant checks only.
+7. Modifications (headers, `respond`).
 
 Each step updates the schema, `docs/configuration.md` and `docs/deployment.md` with the behavior.
 
@@ -259,7 +336,7 @@ solver library does not become a build dependency of `kanata-policy`.
 
 Order:
 
-1. Differential tests between the evaluator and the secret reach computation, with plan step 2.
+1. Differential tests between the evaluator and the secret reach computation, with plan step 3.
 2. Bounded model checking harnesses for `path.rs` and `host.rs`.
 3. When lints or semantic diffs are wanted, an offline SMT analysis instead of hand-written path
    set operations, replaying every witness through the evaluator.
@@ -267,7 +344,9 @@ Order:
 ## Alternatives
 
 - **Full pipeline where later rules see earlier modifications.** More expressive, but almost
-  every analysis would depend on order. Not chosen in this proposal.
+  every analysis would depend on order. Not chosen.
+- **First match kept, with stacking only for modifications.** Keeps today's analyses, but an
+  allow written early can still undo a deny written later in another ruleset. Not chosen.
 - **Destinations chosen by brokers.** Would make destinations unknowable from the configuration
   and break secret reach. Rejected.
 - **A client name header only (`x-proxy-client`, as `[[forward]]` does).** It can be forged by
@@ -279,12 +358,11 @@ Order:
 
 ## Open questions
 
-- Stacked rules: deny wins over allow with exceptions inside rules (`unless`, `restrict`), or
-  an order that can override.
-- Stacked rules: whether the modification vocabulary stays closed (constants, `route`,
-  `respond`).
 - Brokers: whether the path stays fixed, or may change with the decision checked again on the
-  request the broker returns.
+  request the broker returns. No use case found so far: signing schemes (HMAC, SigV4, OAuth 1.0a,
+  presigned URLs) change headers or the query only, and APIs with credentials in the path
+  (webhook URLs, bot tokens) would be better served by inject rules writing into the path, which
+  is not planned for now.
 - Whether routes need a path mapping beyond appending to a prefix (stripping a prefix). The
   first version only appends.
 - Whether lints and semantic diffs are wanted at all, which decides whether the SMT analysis

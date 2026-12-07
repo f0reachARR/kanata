@@ -85,8 +85,12 @@ enum Command {
         #[arg(long)]
         config: Option<PathBuf>,
     },
-    /// Show the rules in effect for a client, in evaluation order.
+    /// Show the rules in effect for a client (their order does not change decisions).
     Effective { client: String },
+    /// Show where each of a client's secrets may be written, and its routes.
+    Reach { client: String },
+    /// Print the public keys route targets verify assertions with (a JWKS).
+    AssertionKeys,
     /// Show recent requests.
     Logs {
         #[arg(long)]
@@ -215,6 +219,14 @@ fn main() -> Result<()> {
                     .await
                     .map(|_| true)
             }
+            Command::Reach { client: c } => {
+                cli::show(&admin()?, &format!("/v1/clients/{}/reach", segment(&c)))
+                    .await
+                    .map(|_| true)
+            }
+            Command::AssertionKeys => cli::show(&admin()?, "/v1/assertion-keys")
+                .await
+                .map(|_| true),
             Command::Logs {
                 client: c,
                 decision,

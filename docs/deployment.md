@@ -118,7 +118,8 @@ clients' subnet (route 0.0.0.0/0 → ENI A)        egress subnet (route 0.0.0.0/
   Limit the former with security groups and network ACLs, or put clients in a VPC of their own.
   Give client instances no instance profile.
 - **Security groups.** ENI A: inbound from the clients' subnet for all TCP (every port is
-  intercepted) and UDP 53. ENI B: no inbound; outbound to the upstreams and secret sources.
+  intercepted) and UDP 53. ENI B: no inbound; outbound to the upstreams, the secret sources and,
+  with `log.otlp`, the OTLP collector.
   Bind `admin.listen` and `admin.metrics` to ENI B's address or loopback; the generated rules
   also drop clients' connections to them.
 - **IPv6.** Set `dns.range6`, route `::/0` of the clients' subnet to ENI A too, and give the
@@ -165,15 +166,21 @@ API, the caller should check:
 - Who may combine which secret source and secret with which destination. Anyone who can write
   rulesets, profiles or secrets can send any value the proxy can read to a destination they
   choose. `allow_refs` narrows the refs per source.
-- Who may add `allow_private`, `passthrough` and `tunnel` rules.
+- Who may add `allow_private` and `relay` rules (`passthrough`, `tunnel`), and `restrict` rules
+  that other rulesets cannot widen.
 - Who may change clients' sources (they decide who gets which permissions).
-- Which warnings require confirmation (`derived-rule-widens`, `wildcard-inject`,
+- Which warnings require confirmation (`wildcard-inject`,
   `nested-client-delete`).
 
 ## Invariants
 
-1. Real values leave the proxy only in injected requests to upstreams, and to brokers in the
-   steps of a rewrite: never in the admin API, logs, metrics, responses to clients, or on disk.
+1. Real values leave the proxy only in injected requests to upstreams (including route targets of
+   inject rules with `via_routes`), to brokers in the steps of a rewrite, and to the broker of a
+   broker rule (the values of its slots, and whatever was injected into the requests it gets):
+   never in the admin API, logs, metrics, responses to clients, assertions, or on disk. The one
+   exception is request bodies logged by `log_body`: they are what the client sent, and may
+   contain real values the client obtained elsewhere (see "Not protected"); kanata writes none
+   of its values into them.
 2. Clients reach neither the admin API, nor the secret sources, nor the proxy host's metadata
    endpoint.
 3. When the configuration cannot be used, the client is unknown, or fetching a value fails, the
@@ -182,10 +189,11 @@ API, the caller should check:
    request owned by a rewrite rule, which is refused, and except when a broker answers with a
    response instead of a value.
 4. A client's placeholders and assignments are never used for another client's requests.
-5. The upstream is chosen by name (SNI, Host, or the fake-ip name), never by the address the
-   client dialed.
+5. The upstream is chosen by name (SNI, Host, or the fake-ip name) or by a route in the
+   configuration, never by the address the client dialed.
 6. Injection happens only over decrypted TLS unless a rule says `plaintext = true`.
-7. Upstream connections are not shared between clients.
+7. Upstream connections, including those to route targets, are not shared between clients.
+   What a route target (a cache) shares between requests is outside kanata.
 8. A request owned by a rewrite rule reaches the upstream only as the broker rewrote it, and the
    response of an exchange reaches the client only as the broker rewrote it.
 
@@ -214,8 +222,9 @@ API, the caller should check:
   client cannot work with rewrite rules.
 - **Exfiltration through allowed destinations.** What can be sent to an allowed destination can
   leave through it.
-- **Where placeholders are sent.** A placeholder sent to a host where it is not injected is
-  refused (`placeholder-to-unbound-host`), also when percent-encoded, escaped in JSON or encoded
+- **Where placeholders are sent.** A placeholder sent to a host where it is not injected (nor a
+  host of a broker rule with `placeholders = true` for its slot) is refused
+  (`placeholder-to-unbound-host`), also when percent-encoded, escaped in JSON or encoded
   in a form. Compressed bodies, bodies over the inspection limit or still streaming, and
   passthrough and tunnel connections are not looked at. This catches mistakes; it is not a
   control, and it does not need to be: placeholders are worthless outside the proxy.
@@ -234,7 +243,6 @@ API, the caller should check:
 
 ## Not implemented yet
 
-- Built-in signing (AWS SigV4): a broker can sign through a `sign` rewrite rule.
 - Device flows and several logins at one token endpoint (see
   [the design](design/broker-v2.md#not-supported-yet)); decoding compressed responses of
   exchanges (they are refused).

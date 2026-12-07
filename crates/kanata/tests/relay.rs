@@ -12,15 +12,15 @@ const CONFIG: &str = r#"
 api_version = "v1"
 
 [rulesets.r]
-[[rulesets.r.rules]]
+[[rulesets.r.relay]]
 hosts = ["tun.example"]
 ports = [443]
-action = "tunnel"
 allow_private = true
-[[rulesets.r.rules]]
+mode = "tunnel"
+[[rulesets.r.relay]]
 hosts = ["pass.example"]
-action = "passthrough"
 allow_private = true
+mode = "passthrough"
 
 [profiles.p]
 rulesets = ["r"]

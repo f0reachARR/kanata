@@ -328,6 +328,18 @@ call on the success path. So no `Resolve` between the broker changing stored tok
 can cache old ones. A request refused before reaching the broker drops nothing; requests that
 reach it are bounded by the rewrite rate limit.
 
+### Broker rules (`KIND_TRANSFORM`)
+
+Added later (see [stacked-rules-and-routes.md](stacked-rules-and-routes.md)): for a broker rule,
+`Rewrite` is called with `kind = KIND_TRANSFORM`, `rule` set to the broker rule's name, an empty
+`target.ref`, the request as it will be sent (values injected, routes applied) in `request`, and
+`values`: slot name to the client's value of each of the rule's slots. The broker answers with the
+request to send, in which only what the rule's `may_change` allows may differ, or with a response
+for the client. There is no response step. A broker rule with `body = "if-read"` gets a body that
+kanata did not read (over `limits.body_scan`, or still streaming) as `HttpRequest.body_omitted`
+with an empty body; it must return an empty body, and the body goes to the upstream as the client
+sent it, with the client's `content-length` and `content-encoding`.
+
 ### Outcomes
 
 | Condition | Status | Reason | Decision |
@@ -369,7 +381,7 @@ requests, so a long-lived token cannot be both gated by a sign rule and injected
   a trailing dot), the path and query as the client sent them. Rewriting happens only on port 443
   (below), so there is no port. A broker takes the IdP's URL from its own configuration for `ref`,
   not from this field.
-- Request bodies are complete and transfer-decoded, at most `limits.body_scan`, and not still
+- Request bodies (except a broker rule's omitted ones, above) are complete and transfer-decoded, at most `limits.body_scan`, and not still
   streaming after `limits.body_idle`; otherwise the request is refused (`rewrite-required`). For
   exchange rules a body with `content-encoding` is refused too; sign rules get it as sent. Today
   such bodies are forwarded uninspected (`handler::handle`, `Effective::plan`), so this is new behavior

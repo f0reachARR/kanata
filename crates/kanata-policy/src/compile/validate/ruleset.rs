@@ -16,20 +16,58 @@ pub(super) fn validate_ruleset(
     for (slot_name, slot) in &ruleset.slots {
         validate_slot(&res, slot_name, slot, report);
     }
-    let mut rule_names = BTreeSet::new();
-    for (index, rule) in ruleset.rules.iter().enumerate() {
-        let id = rule_id(name, "rules", rule.name.as_deref(), index);
-        if let Some(rule_name) = &rule.name {
-            check_rule_name(
+    validate_rules(name, &res, ruleset, settings, report);
+    let mut broker_names = BTreeSet::new();
+    for rule in &ruleset.broker {
+        let id = format!("{name}/broker/{}", rule.name);
+        if !valid_name(&rule.name) {
+            report.error(invalid_name(&res, &rule.name).rule(&id));
+        } else if !broker_names.insert(rule.name.as_str()) {
+            report.error(rule_issue(
                 &res,
                 &id,
-                rule_name,
-                &mut rule_names,
-                "two rules have the same name",
-                report,
-            );
+                IssueCode::DuplicateName,
+                format!("two broker rules are named {:?}", rule.name),
+            ));
         }
-        validate_rule(&res, &id, rule, settings, report);
+        check_conditions(
+            &res,
+            &id,
+            &rule.hosts,
+            &[],
+            &rule.paths,
+            &rule.ports,
+            report,
+        );
+        if rule.slots.is_empty() {
+            report.error(rule_issue(
+                &res,
+                &id,
+                IssueCode::MissingField,
+                "a broker rule names the slots whose values the broker gets",
+            ));
+        }
+        if rule.body == crate::config::BrokerBody::IfRead
+            && rule.may_change.contains(&crate::config::BrokerChange::Body)
+        {
+            report.error(rule_issue(
+                &res,
+                &id,
+                IssueCode::InvalidField,
+                "a broker rule with `body = \"if-read\"` may not change the body: it does not \
+                 always get it",
+            ));
+        }
+        for slot in &rule.slots {
+            if !ruleset.slots.contains_key(slot) {
+                report.error(rule_issue(
+                    &res,
+                    &id,
+                    IssueCode::UnknownReference,
+                    format!("no slot named {slot:?} in this ruleset"),
+                ));
+            }
+        }
     }
     let mut rewrite_names = BTreeSet::new();
     for rule in &ruleset.rewrite {
@@ -201,53 +239,270 @@ fn check_conditions(
     }
 }
 
-/// A manual rule.
-fn validate_rule(res: &str, id: &str, rule: &Rule, settings: &Settings, report: &mut Report) {
-    check_conditions(
-        res,
-        id,
-        &rule.hosts,
-        &rule.methods,
-        &rule.paths,
-        &rule.ports,
-        report,
-    );
-    if rule.action.is_connection_level() && (!rule.methods.is_empty() || !rule.paths.is_empty()) {
-        report.error(rule_issue(
+/// The manual rules of a ruleset: names unique per table, conditions, and what each kind needs.
+fn validate_rules(
+    name: &str,
+    res: &str,
+    ruleset: &Ruleset,
+    settings: &Settings,
+    report: &mut Report,
+) {
+    let check_name = |names: &mut BTreeSet<String>,
+                      kind: &str,
+                      id: &str,
+                      rule_name: Option<&String>,
+                      report: &mut Report| {
+        if let Some(rule_name) = rule_name {
+            check_rule_name(
+                res,
+                id,
+                rule_name,
+                names,
+                &format!("two {kind} rules have the same name"),
+                report,
+            );
+        }
+    };
+    let mut names = BTreeSet::new();
+    for (index, rule) in ruleset.allow.iter().enumerate() {
+        let id = rule_id(name, "allow", rule.name.as_deref(), index);
+        check_name(&mut names, "allow", &id, rule.name.as_ref(), report);
+        check_conditions(
+            res,
+            &id,
+            &rule.hosts,
+            &rule.methods,
+            &rule.paths,
+            &rule.ports,
+            report,
+        );
+        if let Some(route) = &rule.route {
+            validate_route(res, &id, rule, route, report);
+        }
+        validate_changes(res, &id, rule, report);
+    }
+    let mut names = BTreeSet::new();
+    for (index, rule) in ruleset.deny.iter().enumerate() {
+        let id = rule_id(name, "deny", rule.name.as_deref(), index);
+        check_name(&mut names, "deny", &id, rule.name.as_ref(), report);
+        check_conditions(
+            res,
+            &id,
+            &rule.hosts,
+            &rule.methods,
+            &rule.paths,
+            &rule.ports,
+            report,
+        );
+        if let Some(unless) = &rule.unless {
+            if unless.methods.is_empty() && unless.paths.is_empty() {
+                report.error(rule_issue(
+                    res,
+                    &id,
+                    IssueCode::InvalidField,
+                    "unless needs methods or paths (an empty one would leave every request alone)",
+                ));
+            }
+            check_conditions(
+                res,
+                &id,
+                &rule.hosts,
+                &unless.methods,
+                &unless.paths,
+                &[],
+                report,
+            );
+        }
+    }
+    let mut names = BTreeSet::new();
+    for (index, rule) in ruleset.restrict.iter().enumerate() {
+        let id = rule_id(name, "restrict", rule.name.as_deref(), index);
+        check_name(&mut names, "restrict", &id, rule.name.as_ref(), report);
+        check_conditions(
+            res,
+            &id,
+            &rule.hosts,
+            &rule.methods,
+            &rule.paths,
+            &rule.ports,
+            report,
+        );
+        if rule.methods.is_empty() && rule.paths.is_empty() && rule.headers.is_none() {
+            report.error(rule_issue(
+                res,
+                &id,
+                IssueCode::InvalidField,
+                "a restrict rule names the methods, paths or headers allowed on its hosts",
+            ));
+        }
+        if let Some(headers) = &rule.headers {
+            validate_header_allowlist(res, &id, headers, report);
+        }
+    }
+    let mut names = BTreeSet::new();
+    for (index, rule) in ruleset.relay.iter().enumerate() {
+        let id = rule_id(name, "relay", rule.name.as_deref(), index);
+        check_name(&mut names, "relay", &id, rule.name.as_ref(), report);
+        check_conditions(res, &id, &rule.hosts, &[], &[], &rule.ports, report);
+        if rule.mode == crate::config::RelayMode::Tunnel {
+            if settings.dns_mode != DnsMode::FakeIp {
+                report.error(rule_issue(
+                    res,
+                    &id,
+                    IssueCode::TunnelNeedsFakeIp,
+                    "tunnel relays need dns.mode = \"fake-ip\"",
+                ));
+            }
+            if !settings.interception
+                && rule_ports(&rule.ports)
+                    .iter()
+                    .any(|p| *p != 80 && *p != 443)
+            {
+                report.error(rule_issue(
+                    res,
+                    &id,
+                    IssueCode::TunnelNeedsInterception,
+                    "tunnel relays on ports other than 80 and 443 need redirect or tproxy interception",
+                ));
+            }
+        }
+    }
+}
+
+/// The headers a restrict rule keeps: names, or prefixes ending in `*`; never a header that is
+/// always kept (it would read as if it could be removed).
+fn validate_header_allowlist(res: &str, id: &str, headers: &[String], report: &mut Report) {
+    if headers.is_empty() {
+        report.warn(rule_issue(
             res,
             id,
-            IssueCode::ConnectionRuleWithHttpConditions,
-            format!(
-                "a {} rule is not decrypted and cannot have methods or paths",
-                rule.action.as_str()
-            ),
+            IssueCode::HeaderAllowlistEmpty,
+            "an empty header list removes every header the client sent, except those always kept",
         ));
     }
-    if rule.action == Action::Tunnel {
-        if settings.dns_mode != DnsMode::FakeIp {
+    for entry in headers {
+        let lower = entry.to_ascii_lowercase();
+        let name = lower.strip_suffix('*').unwrap_or(&lower);
+        if !is_token(name) || name.contains('*') {
             report.error(rule_issue(
                 res,
                 id,
-                IssueCode::TunnelNeedsFakeIp,
-                "tunnel rules need dns.mode = \"fake-ip\"",
+                IssueCode::InvalidField,
+                format!("{entry:?} is not a header name, or a prefix of one ending in `*`"),
             ));
-        }
-        if !settings.interception && rule_ports(rule).iter().any(|p| *p != 80 && *p != 443) {
+        } else if headers_always_kept(&lower) {
             report.error(rule_issue(
                 res,
                 id,
-                IssueCode::TunnelNeedsInterception,
-                "tunnel rules on ports other than 80 and 443 need redirect or tproxy interception",
+                IssueCode::ForbiddenHeader,
+                format!(
+                    "{entry:?} names headers that are always kept (framing, hop-by-hop, \
+                     content-encoding, sec-websocket-*)"
+                ),
             ));
         }
     }
-    if rule.on_unscannable.is_some() && rule.action != Action::Allow {
-        report.error(rule_issue(
-            res,
-            id,
-            IssueCode::InvalidField,
-            "on_unscannable is only for allow rules",
-        ));
+}
+
+/// Whether an allowlist entry names only headers that are always kept.
+fn headers_always_kept(entry: &str) -> bool {
+    match entry.strip_suffix('*') {
+        Some(prefix) => prefix.starts_with("sec-websocket-"),
+        None => crate::compile::always_kept(entry),
+    }
+}
+
+/// The header changes and fixed response of an allow rule.
+fn validate_changes(res: &str, id: &str, rule: &crate::config::AllowRule, report: &mut Report) {
+    let err = |code: IssueCode, message: String, report: &mut Report| {
+        report.error(rule_issue(res, id, code, message));
+    };
+    let check_name = |name: &str, report: &mut Report| {
+        let lower = name.to_ascii_lowercase();
+        if !is_token(name) {
+            err(
+                IssueCode::InvalidField,
+                format!("{name:?} is not a header name"),
+                report,
+            );
+        } else if FORBIDDEN_HEADERS.contains(&lower.as_str())
+            || PROTECTED_HEADERS.contains(&lower.as_str())
+        {
+            err(
+                IssueCode::ForbiddenHeader,
+                format!("header {name:?} cannot be changed by rules"),
+                report,
+            );
+        }
+    };
+    if let Some(changes) = &rule.headers {
+        for (name, value) in &changes.set {
+            check_name(name, report);
+            if !valid_header_value(value) {
+                err(
+                    IssueCode::InvalidField,
+                    format!("the value of header {name:?} must be visible ASCII"),
+                    report,
+                );
+            }
+        }
+        for name in &changes.remove {
+            check_name(name, report);
+        }
+    }
+    if let Some(respond) = &rule.respond {
+        if !(200..=599).contains(&respond.status) {
+            err(
+                IssueCode::InvalidStatus,
+                format!("respond status {} must be 200 to 599", respond.status),
+                report,
+            );
+        }
+        for (name, value) in &respond.headers {
+            check_name(name, report);
+            if !valid_header_value(value) {
+                err(
+                    IssueCode::InvalidField,
+                    format!("the value of header {name:?} must be visible ASCII"),
+                    report,
+                );
+            }
+        }
+        if rule.route.is_some() || rule.headers.is_some() {
+            err(
+                IssueCode::RespondConflict,
+                "a rule that responds sends nothing: it cannot also route or change headers".into(),
+                report,
+            );
+        }
+    }
+}
+
+/// The route of an allow rule.
+fn validate_route(
+    res: &str,
+    id: &str,
+    rule: &crate::config::AllowRule,
+    route: &crate::config::Route,
+    report: &mut Report,
+) {
+    let route_err = |message: String, report: &mut Report| {
+        report.error(rule_issue(res, id, IssueCode::InvalidRoute, message));
+    };
+    if rule.name.is_none() {
+        route_err(
+            "a rule with a route needs a name: its id must not change when rules move".into(),
+            report,
+        );
+    }
+    if rule.allow_private {
+        route_err(
+            "the address checked is the route's target: write allow_private in the route".into(),
+            report,
+        );
+    }
+    if let Err(problem) = crate::route::CompiledRoute::parse(route) {
+        route_err(format!("route target {:?} {problem}", route.to), report);
     }
 }
 

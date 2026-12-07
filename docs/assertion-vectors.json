@@ -1,0 +1,108 @@
+{
+  "jwks": {
+    "keys": [
+      {
+        "kty": "OKP",
+        "crv": "Ed25519",
+        "x": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw",
+        "kid": "_oEsEvOrTOasXbaa",
+        "use": "sig",
+        "alg": "EdDSA"
+      }
+    ]
+  },
+  "claims": {
+    "iss": "kanata.test",
+    "aud": "registry/allow/via-cache",
+    "sub": "ws-12",
+    "origin": "https://registry.example.com",
+    "scope": "mp20f6--FMHpYbNIIpvqYKOrSNsVTCK3u9gles5POLw",
+    "inj": [
+      "header:authorization"
+    ],
+    "htm": "GET",
+    "htu": "https://cache.internal/registry/pkg/a",
+    "iat": 1800000000,
+    "exp": 1800000060,
+    "jti": "AAAAAAAAAAAAAAAAAAAAAA"
+  },
+  "cases": [
+    {
+      "name": "valid",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImthbmF0YS1hc3NlcnRpb24rand0Iiwia2lkIjoiX29Fc0V2T3JUT2FzWGJhYSJ9.eyJpc3MiOiJrYW5hdGEudGVzdCIsImF1ZCI6InJlZ2lzdHJ5L2FsbG93L3ZpYS1jYWNoZSIsInN1YiI6IndzLTEyIiwib3JpZ2luIjoiaHR0cHM6Ly9yZWdpc3RyeS5leGFtcGxlLmNvbSIsInNjb3BlIjoibXAyMGY2LS1GTUhwWWJOSUlwdnFZS09yU05zVlRDSzN1OWdsZXM1UE9MdyIsImluaiI6WyJoZWFkZXI6YXV0aG9yaXphdGlvbiJdLCJodG0iOiJHRVQiLCJodHUiOiJodHRwczovL2NhY2hlLmludGVybmFsL3JlZ2lzdHJ5L3BrZy9hIiwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDAwNjAsImp0aSI6IkFBQUFBQUFBQUFBQUFBQUFBQUFBQUEifQ.awWGY1K5TqaDWCCo_9dC1IJAJ-qZEeIThvBf5TbBNIEEhAVjtxGDRge-H2L-JRjqpJabbDYj5CHuTHUf6g5qBg",
+      "expect": {
+        "aud": "registry/allow/via-cache",
+        "htm": "GET",
+        "htu": "https://cache.internal/registry/pkg/a",
+        "now": 1800000010
+      },
+      "error": null
+    },
+    {
+      "name": "tampered signature",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImthbmF0YS1hc3NlcnRpb24rand0Iiwia2lkIjoiX29Fc0V2T3JUT2FzWGJhYSJ9.eyJpc3MiOiJrYW5hdGEudGVzdCIsImF1ZCI6InJlZ2lzdHJ5L2FsbG93L3ZpYS1jYWNoZSIsInN1YiI6IndzLTEyIiwib3JpZ2luIjoiaHR0cHM6Ly9yZWdpc3RyeS5leGFtcGxlLmNvbSIsInNjb3BlIjoibXAyMGY2LS1GTUhwWWJOSUlwdnFZS09yU05zVlRDSzN1OWdsZXM1UE9MdyIsImluaiI6WyJoZWFkZXI6YXV0aG9yaXphdGlvbiJdLCJodG0iOiJHRVQiLCJodHUiOiJodHRwczovL2NhY2hlLmludGVybmFsL3JlZ2lzdHJ5L3BrZy9hIiwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDAwNjAsImp0aSI6IkFBQUFBQUFBQUFBQUFBQUFBQUFBQUEifQ.awWGY1K5TqaDWCCo_9dC1IJAJ-qZEeIThvBf5TbBNIEEhAVjtxGDRge-H2L-JRjqpJabbDYj5CHuTHUf6g5qBA",
+      "expect": {
+        "aud": "registry/allow/via-cache",
+        "htm": "GET",
+        "htu": "https://cache.internal/registry/pkg/a",
+        "now": 1800000010
+      },
+      "error": "bad signature"
+    },
+    {
+      "name": "unknown key",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImthbmF0YS1hc3NlcnRpb24rand0Iiwia2lkIjoiWENtM2p4Q2pXa21tSXgwSSJ9.eyJpc3MiOiJrYW5hdGEudGVzdCIsImF1ZCI6InJlZ2lzdHJ5L2FsbG93L3ZpYS1jYWNoZSIsInN1YiI6IndzLTEzIiwib3JpZ2luIjoiaHR0cHM6Ly9yZWdpc3RyeS5leGFtcGxlLmNvbSIsInNjb3BlIjoibXAyMGY2LS1GTUhwWWJOSUlwdnFZS09yU05zVlRDSzN1OWdsZXM1UE9MdyIsImluaiI6WyJoZWFkZXI6YXV0aG9yaXphdGlvbiJdLCJodG0iOiJHRVQiLCJodHUiOiJodHRwczovL2NhY2hlLmludGVybmFsL3JlZ2lzdHJ5L3BrZy9hIiwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDAwNjAsImp0aSI6IkFBQUFBQUFBQUFBQUFBQUFBQUFBQUEifQ.GbYmi5pLNBwiSsQnsWuh2FjijnFEtN8DzF9UK87eVaTq4W-b3Lq7cZcaBz3n7m1QYFD98i7PMbbUQzWwU5Y9BA",
+      "expect": {
+        "aud": "registry/allow/via-cache",
+        "htm": "GET",
+        "htu": "https://cache.internal/registry/pkg/a",
+        "now": 1800000010
+      },
+      "error": "unknown key"
+    },
+    {
+      "name": "expired",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImthbmF0YS1hc3NlcnRpb24rand0Iiwia2lkIjoiX29Fc0V2T3JUT2FzWGJhYSJ9.eyJpc3MiOiJrYW5hdGEudGVzdCIsImF1ZCI6InJlZ2lzdHJ5L2FsbG93L3ZpYS1jYWNoZSIsInN1YiI6IndzLTEyIiwib3JpZ2luIjoiaHR0cHM6Ly9yZWdpc3RyeS5leGFtcGxlLmNvbSIsInNjb3BlIjoibXAyMGY2LS1GTUhwWWJOSUlwdnFZS09yU05zVlRDSzN1OWdsZXM1UE9MdyIsImluaiI6WyJoZWFkZXI6YXV0aG9yaXphdGlvbiJdLCJodG0iOiJHRVQiLCJodHUiOiJodHRwczovL2NhY2hlLmludGVybmFsL3JlZ2lzdHJ5L3BrZy9hIiwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDAwNjAsImp0aSI6IkFBQUFBQUFBQUFBQUFBQUFBQUFBQUEifQ.awWGY1K5TqaDWCCo_9dC1IJAJ-qZEeIThvBf5TbBNIEEhAVjtxGDRge-H2L-JRjqpJabbDYj5CHuTHUf6g5qBg",
+      "expect": {
+        "aud": "registry/allow/via-cache",
+        "htm": "GET",
+        "htu": "https://cache.internal/registry/pkg/a",
+        "now": 1800000060
+      },
+      "error": "expired"
+    },
+    {
+      "name": "another route",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImthbmF0YS1hc3NlcnRpb24rand0Iiwia2lkIjoiX29Fc0V2T3JUT2FzWGJhYSJ9.eyJpc3MiOiJrYW5hdGEudGVzdCIsImF1ZCI6InJlZ2lzdHJ5L2FsbG93L3ZpYS1jYWNoZSIsInN1YiI6IndzLTEyIiwib3JpZ2luIjoiaHR0cHM6Ly9yZWdpc3RyeS5leGFtcGxlLmNvbSIsInNjb3BlIjoibXAyMGY2LS1GTUhwWWJOSUlwdnFZS09yU05zVlRDSzN1OWdsZXM1UE9MdyIsImluaiI6WyJoZWFkZXI6YXV0aG9yaXphdGlvbiJdLCJodG0iOiJHRVQiLCJodHUiOiJodHRwczovL2NhY2hlLmludGVybmFsL3JlZ2lzdHJ5L3BrZy9hIiwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDAwNjAsImp0aSI6IkFBQUFBQUFBQUFBQUFBQUFBQUFBQUEifQ.awWGY1K5TqaDWCCo_9dC1IJAJ-qZEeIThvBf5TbBNIEEhAVjtxGDRge-H2L-JRjqpJabbDYj5CHuTHUf6g5qBg",
+      "expect": {
+        "aud": "registry/allow/other",
+        "htm": "GET",
+        "htu": "https://cache.internal/registry/pkg/a",
+        "now": 1800000010
+      },
+      "error": "wrong audience"
+    },
+    {
+      "name": "another method",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImthbmF0YS1hc3NlcnRpb24rand0Iiwia2lkIjoiX29Fc0V2T3JUT2FzWGJhYSJ9.eyJpc3MiOiJrYW5hdGEudGVzdCIsImF1ZCI6InJlZ2lzdHJ5L2FsbG93L3ZpYS1jYWNoZSIsInN1YiI6IndzLTEyIiwib3JpZ2luIjoiaHR0cHM6Ly9yZWdpc3RyeS5leGFtcGxlLmNvbSIsInNjb3BlIjoibXAyMGY2LS1GTUhwWWJOSUlwdnFZS09yU05zVlRDSzN1OWdsZXM1UE9MdyIsImluaiI6WyJoZWFkZXI6YXV0aG9yaXphdGlvbiJdLCJodG0iOiJHRVQiLCJodHUiOiJodHRwczovL2NhY2hlLmludGVybmFsL3JlZ2lzdHJ5L3BrZy9hIiwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDAwNjAsImp0aSI6IkFBQUFBQUFBQUFBQUFBQUFBQUFBQUEifQ.awWGY1K5TqaDWCCo_9dC1IJAJ-qZEeIThvBf5TbBNIEEhAVjtxGDRge-H2L-JRjqpJabbDYj5CHuTHUf6g5qBg",
+      "expect": {
+        "aud": "registry/allow/via-cache",
+        "htm": "POST",
+        "htu": "https://cache.internal/registry/pkg/a",
+        "now": 1800000010
+      },
+      "error": "another request"
+    },
+    {
+      "name": "another URL",
+      "token": "eyJhbGciOiJFZERTQSIsInR5cCI6ImthbmF0YS1hc3NlcnRpb24rand0Iiwia2lkIjoiX29Fc0V2T3JUT2FzWGJhYSJ9.eyJpc3MiOiJrYW5hdGEudGVzdCIsImF1ZCI6InJlZ2lzdHJ5L2FsbG93L3ZpYS1jYWNoZSIsInN1YiI6IndzLTEyIiwib3JpZ2luIjoiaHR0cHM6Ly9yZWdpc3RyeS5leGFtcGxlLmNvbSIsInNjb3BlIjoibXAyMGY2LS1GTUhwWWJOSUlwdnFZS09yU05zVlRDSzN1OWdsZXM1UE9MdyIsImluaiI6WyJoZWFkZXI6YXV0aG9yaXphdGlvbiJdLCJodG0iOiJHRVQiLCJodHUiOiJodHRwczovL2NhY2hlLmludGVybmFsL3JlZ2lzdHJ5L3BrZy9hIiwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDAwNjAsImp0aSI6IkFBQUFBQUFBQUFBQUFBQUFBQUFBQUEifQ.awWGY1K5TqaDWCCo_9dC1IJAJ-qZEeIThvBf5TbBNIEEhAVjtxGDRge-H2L-JRjqpJabbDYj5CHuTHUf6g5qBg",
+      "expect": {
+        "aud": "registry/allow/via-cache",
+        "htm": "GET",
+        "htu": "https://cache.internal/registry/pkg/b",
+        "now": 1800000010
+      },
+      "error": "another request"
+    }
+  ]
+}

@@ -52,7 +52,14 @@ pub(super) async fn validate(
     };
     let (snapshot, mut report) = compile(&config, &app.policy_settings);
     diff_warnings(current, &config, &mut report);
-    let affected = snapshot.map(|s| base.affected(&s)).unwrap_or_default();
+    let (affected, growth) = snapshot
+        .map(|s| {
+            (
+                base.affected(&s),
+                base.reach_growth(&s, &app.policy_settings),
+            )
+        })
+        .unwrap_or_default();
     let status = if report.is_ok() {
         StatusCode::OK
     } else {
@@ -64,6 +71,7 @@ pub(super) async fn validate(
             "errors": report.errors,
             "warnings": report.warnings,
             "affected_clients": affected,
+            "reach_growth": growth,
         })),
     )
         .into_response())
@@ -274,9 +282,51 @@ fn evaluation(
     if let Some(rule) = verdict.rule {
         out["rule"] = serde_json::to_value(rule).unwrap_or_default();
     }
+    out["matched"] = verdict
+        .matched
+        .iter()
+        .map(|r| r.id.as_str())
+        .collect::<Vec<_>>()
+        .into();
+    if let Some(rule) = verdict.respond {
+        out["respond"] = json!({ "rule": rule.id, "response": rule.respond });
+        out["decision"] = json!(Decision::Responded);
+        return out;
+    }
+    if !verdict.changes.is_empty() {
+        out["changes"] = verdict
+            .changes
+            .iter()
+            .map(|r| json!({ "rule": r.id, "headers": r.headers }))
+            .collect::<Vec<_>>()
+            .into();
+    }
+    let mut changed = req.headers.clone();
+    // As the proxy does: headers named in `Connection` go first.
+    crate::handler::headers::drop_connection_named(&mut changed);
+    let stripped = effective.strip_headers(&verdict, &head, &mut changed);
+    if !stripped.is_empty() {
+        out["stripped_headers"] = json!(stripped);
+    }
+    kanata_policy::eval::apply_changes(&verdict, &mut changed);
+    let head = Head {
+        headers: &changed,
+        ..head
+    };
+    // A routed request is sent to the route's target, and injection is decided for it.
+    let to = verdict.destination(&head);
+    if let Some(route) = verdict.route {
+        out["route"] = json!({
+            "to": route.to,
+            "host": to.host,
+            "port": to.port,
+            "tls": to.tls,
+            "path": to.path_and_query.split('?').next().unwrap_or("/"),
+        });
+    }
     // Inject rules whose conditions fit, whether or not a placeholder is present.
     let candidates =
-        effective.inject_candidates(&req.host, req.port, req.tls, &req.method, &req.path);
+        effective.inject_candidates(&to.host, to.port, to.tls, &req.method, &to.path_and_query);
     out["candidates"] = json!(candidates);
     let view = match req.body.as_deref().map(str::as_bytes) {
         Some([]) => BodyView::Empty,
@@ -304,6 +354,28 @@ fn evaluation(
         }
     }
     out
+}
+
+/// `GET /v1/assertion-keys`: the public keys route targets verify assertions with (a JWKS).
+pub(super) async fn assertion_keys(State(app): State<Arc<App>>) -> Answer {
+    Ok(Json(app.assertions.jwks().clone()).into_response())
+}
+
+/// `GET /v1/clients/{name}/reach`: where each of the client's secrets may be written.
+pub(super) async fn reach(State(app): State<Arc<App>>, UrlPath(name): UrlPath<String>) -> Answer {
+    let snapshot = app.snapshot();
+    let client = snapshot
+        .client(&name)
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, format!("no client named {name:?}")))?;
+    Ok(with_etag(
+        Json(json!({
+            "client": name,
+            "generation": snapshot.generation,
+            "reach": client.effective.reach(),
+        }))
+        .into_response(),
+        snapshot.generation,
+    ))
 }
 
 pub(super) async fn effective(
@@ -341,16 +413,19 @@ type = "env"
 source = "env"
 ref = "KANATA_K"
 [rulesets.r]
-[[rulesets.r.rules]]
+[[rulesets.r.allow]]
 hosts = ["a.example"]
 paths = ["/api/**"]
-action = "allow"
-[[rulesets.r.rules]]
+[[rulesets.r.relay]]
 hosts = ["p.example"]
-action = "passthrough"
-[[rulesets.r.rules]]
+mode = "passthrough"
+[[rulesets.r.allow]]
 hosts = ["b.example"]
-action = "allow"
+[[rulesets.r.allow]]
+hosts = ["c.example"]
+[[rulesets.r.restrict]]
+hosts = ["c.example"]
+headers = ["accept"]
 [rulesets.r.slots.key]
 placeholder = "k-{id}"
 [[rulesets.r.inject]]
@@ -401,10 +476,10 @@ profile = "p"
         let out = evaluate(json!({ "host": "P.example." }));
         assert_eq!(
             out["connection"],
-            json!({ "kind": "passthrough", "rule": "r/rules/1" })
+            json!({ "kind": "passthrough", "rule": "r/relay/0" })
         );
         assert_eq!(out["decision"], "allowed");
-        assert_eq!(out["rule"]["id"], "r/rules/1");
+        assert_eq!(out["rule"]["id"], "r/relay/0");
         let out = evaluate(json!({ "host": "a.example", "port": 8080 }));
         assert_eq!(out["connection"]["kind"], "blocked");
         assert_eq!(out["decision"], "blocked");
@@ -421,13 +496,31 @@ profile = "p"
         }));
         assert_eq!(out["decision"], "allowed", "{out}");
         assert_eq!(out["connection"]["kind"], "http");
-        assert_eq!(out["rule"]["id"], "r/rules/0");
+        assert_eq!(out["rule"]["id"], "r/allow/0");
         assert_eq!(out["candidates"], json!(["r/inject/0"]));
         assert_eq!(out["plan"]["items"][0]["secret"], "k");
         assert_eq!(out["keys"], json!({ "r/inject/0": {} }));
         // Header names alone: nothing to replace.
         let out = evaluate(json!({ "host": "a.example", "path": "/api/x", "headers": ["x-key"] }));
         assert_eq!(out["plan"], json!({ "items": [] }));
+    }
+
+    /// Headers a restrict rule's list removes are shown, and are gone before placeholders are
+    /// checked (a placeholder in a removed header never leaves).
+    #[test]
+    fn shows_stripped_headers() {
+        let out = evaluate(json!({
+            "host": "c.example",
+            "headers": { "accept": "*/*", "cookie": "a=b", "x-other": "k-abc" },
+        }));
+        assert_eq!(
+            out["stripped_headers"],
+            json!(["cookie", "x-other"]),
+            "{out}"
+        );
+        assert_eq!(out["decision"], "allowed", "{out}");
+        let out = evaluate(json!({ "host": "b.example", "headers": { "cookie": "a=b" } }));
+        assert!(out.get("stripped_headers").is_none(), "{out}");
     }
 
     #[test]

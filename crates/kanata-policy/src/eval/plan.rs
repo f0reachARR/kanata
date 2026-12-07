@@ -6,9 +6,15 @@ use super::*;
 struct Scan<'r> {
     head: &'r Head<'r>,
     body: Body<'r>,
-    /// Normalized.
+    /// Where the request is sent (a route's target for a routed request): injection and
+    /// placeholder binding are decided for it. The host is normalized.
     host: String,
+    port: u16,
+    tls: bool,
     readings: Vec<Vec<String>>,
+    /// For a routed request, the request as the client sent it (host normalized), which inject
+    /// rules with `via_routes` are matched against, and whether the target is reached over TLS.
+    sent: Option<Sent>,
     /// Upper-case.
     method: String,
     query: Option<Vec<(String, String)>>,
@@ -16,15 +22,78 @@ struct Scan<'r> {
     encoded: bool,
 }
 
+/// A routed request as the client sent it.
+struct Sent {
+    host: String,
+    readings: Vec<Vec<String>>,
+    query: Option<Vec<(String, String)>>,
+    target_tls: bool,
+}
+
 impl<'r> Scan<'r> {
-    fn new(head: &'r Head<'r>, body: Body<'r>) -> Self {
+    /// Whether an inject rule applies, and how: `Some(false)` when it fits where the request is
+    /// sent; `Some(true)` when, with `via_routes`, it fits the routed request as sent and the
+    /// target is reached over TLS (or the rule allows plain HTTP).
+    fn inject_fits(&self, inject: &CompiledInject) -> Option<bool> {
+        let direct = inject.matches_all(
+            &self.host,
+            self.port,
+            self.tls,
+            &self.method,
+            &self.readings,
+            self.query.as_deref(),
+        );
+        let carried = !direct
+            && self.carries(inject)
+            && inject.matches_all(
+                &self.sent.as_ref().expect("carries").host,
+                self.head.port,
+                self.head.tls,
+                &self.method,
+                &self.sent.as_ref().expect("carries").readings,
+                self.sent.as_ref().expect("carries").query.as_deref(),
+            );
+        (direct || carried).then_some(carried)
+    }
+
+    /// Whether the request is routed and an inject rule carries its value through the route.
+    fn carries(&self, inject: &CompiledInject) -> bool {
+        inject.via_routes
+            && self
+                .sent
+                .as_ref()
+                .is_some_and(|s| s.target_tls || inject.plaintext)
+    }
+
+    /// Whether a placeholder of the inject rule's slot may be in this request: the rule names
+    /// where it is sent, or carries it through the route from the host the client named.
+    fn binds(&self, inject: &CompiledInject) -> bool {
+        crate::host::host_matches(&self.host, &inject.hosts)
+            || self.carries(inject)
+                && crate::host::host_matches(
+                    &self.sent.as_ref().expect("carries").host,
+                    &inject.hosts,
+                )
+    }
+
+    fn new(head: &'r Head<'r>, verdict: &Verdict<'_>, body: Body<'r>) -> Self {
+        let to = verdict.destination(head);
+        let sent = verdict.route.map(|route| Sent {
+            host: normalize_host(head.host),
+            readings: path::readings(head.path_and_query).unwrap_or_default(),
+            query: path::query_pairs(head.path_and_query),
+            target_tls: route.tls,
+        });
         Scan {
             head,
             body,
-            host: normalize_host(head.host),
-            readings: path::readings(head.path_and_query).unwrap_or_default(),
+            sent,
+            readings: path::readings(&to.path_and_query).unwrap_or_default(),
+            query: path::query_pairs(&to.path_and_query),
+            host: to.host,
+            port: to.port,
+            tls: to.tls,
             method: head.method.to_ascii_uppercase(),
-            query: path::query_pairs(head.path_and_query),
             encoded: header(head.headers, "content-encoding").is_some(),
         }
     }
@@ -58,15 +127,14 @@ impl Effective {
         body: Body<'_>,
         placeholders: &[Placeholder],
     ) -> Result<Plan, Blocked> {
-        let scan = Scan::new(head, body);
+        let scan = Scan::new(head, verdict, body);
         self.check_placeholders(&scan, verdict, placeholders)?;
         // A body that cannot be inspected, from a client that holds placeholders.
         let unscannable =
             matches!(body, Body::TooLarge) || (scan.encoded && !matches!(body, Body::Empty));
         if unscannable
             && !placeholders.is_empty()
-            && let Some(rule) = verdict.rule
-            && rule.on_unscannable == OnUnscannable::Block
+            && let Some(rule) = verdict.unscannable
         {
             return Err(Blocked::by(BlockReason::UnscannableBody, &rule.id));
         }
@@ -83,16 +151,9 @@ impl Effective {
         let mut claims = Claims::default();
         for (inject_index, inject) in self.injects.iter().enumerate() {
             // Injected only when every reading of the path fits the rule.
-            if !inject.matches_all(
-                &scan.host,
-                head.port,
-                head.tls,
-                &scan.method,
-                &scan.readings,
-                scan.query.as_deref(),
-            ) {
+            let Some(carried) = scan.inject_fits(inject) else {
                 continue;
-            }
+            };
             let Some(slot) = self.slots.iter().find(|s| s.key == inject.slot) else {
                 continue;
             };
@@ -135,6 +196,7 @@ impl Effective {
                     key_names: inject.keys.iter().map(|(k, _)| k.clone()).collect(),
                     target,
                     placeholder: placeholder.unwrap_or_default().to_string(),
+                    carried,
                 });
             }
         }
@@ -187,18 +249,27 @@ impl Effective {
             }
             // The owner's slot is bound to the requests it owns, every field of it.
             let owned = verdict.rewrite.is_some_and(|rw| rw.slot == ph.slot) && self.is_current(ph);
+            // A broker rule with `placeholders` binds every field of its slots to its hosts.
+            let brokered =
+                self.brokers.iter().any(|b| b.binds(&ph.slot, &scan.host)) && self.is_current(ph);
             let bound = owned
-                || self.injects.iter().any(|i| {
-                    i.slot == ph.slot
-                        && i.field == ph.field
-                        && crate::host::host_matches(&scan.host, &i.hosts)
-                });
+                || brokered
+                || self
+                    .injects
+                    .iter()
+                    .any(|i| i.slot == ph.slot && i.field == ph.field && scan.binds(i));
             if !bound {
                 let rule = self
                     .injects
                     .iter()
                     .find(|i| i.slot == ph.slot)
-                    .map(|i| i.id.as_str());
+                    .map(|i| i.id.as_str())
+                    .or_else(|| {
+                        self.brokers
+                            .iter()
+                            .find(|b| b.placeholders && b.slots.iter().any(|s| s.1 == ph.slot))
+                            .map(|b| b.id.as_str())
+                    });
                 return Err(Blocked {
                     reason: BlockReason::PlaceholderToUnboundHost,
                     rule: rule.map(str::to_string),

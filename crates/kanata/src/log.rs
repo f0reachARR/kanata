@@ -1,7 +1,9 @@
 //! Request and audit logs.
 //!
-//! Records are JSON Lines. Bodies, header values and query values are never logged. Recent
-//! records are also kept in memory per client for `GET /v1/logs`, and streamed to followers.
+//! Records are JSON Lines. Header values and query values are never logged, and bodies only
+//! when an allow rule asks for them (`log_body`): the body as the client sent it, in the request
+//! log (and its OTLP export) only. Recent records are also kept in memory per client for
+//! `GET /v1/logs`, and streamed to followers, without captured bodies.
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
@@ -58,6 +60,8 @@ labels! {
         Rewritten = "rewritten",
         /// A broker answered instead of the upstream.
         Answered = "answered",
+        /// An allow rule's fixed response (`respond`) answered instead of the upstream.
+        Responded = "responded",
     }
 }
 
@@ -191,11 +195,21 @@ pub struct RequestRecord {
     pub ruleset: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rule: Option<String>,
+    /// Every allow that matched an allowed request (`rule` is one of them).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub injected: Vec<Injected>,
     /// Keys that could not be taken out, as `rule:key:reason`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub key_notes: Vec<String>,
+    /// The body the client sent, for allow rules with `log_body` (only in the first record of
+    /// the request, and only in the request log).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<CapturedBody>,
+    /// Headers the client sent that a restrict rule's header list removed (names only).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stripped_headers: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -209,6 +223,116 @@ pub struct RequestRecord {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upgrade: Option<String>,
+    /// The route's target (`host:port`) when the request was sent there instead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routed_to: Option<String>,
+    /// The broker rule that got the request before it was sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub broker: Option<String>,
+}
+
+/// A request body captured for the log (`log_body`), as the client sent it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct CapturedBody {
+    /// The captured bytes as text, when they are UTF-8 (placeholders masked).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// The captured bytes in base64, when they are not UTF-8.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base64: Option<String>,
+    /// How many bytes were logged (after masking, so not always the body's bytes).
+    pub bytes: usize,
+    /// The body was longer than what was captured.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    /// Why nothing was captured (`compressed`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<&'static str>,
+}
+
+impl CapturedBody {
+    /// Captures up to `max` bytes of `read` (what was read of the body; `more` when the body
+    /// goes on beyond it), with each placeholder, as it is spelled (not percent-encoded or
+    /// JSON-escaped), replaced by `<placeholder:slot[.field]>`.
+    pub fn capture(
+        read: &[u8],
+        more: bool,
+        max: usize,
+        placeholders: &[kanata_policy::eval::Placeholder],
+    ) -> Self {
+        let markers: Vec<(&[u8], String)> = placeholders
+            .iter()
+            .filter(|p| !p.value.is_empty())
+            .map(|p| {
+                let marker = if p.field.is_empty() {
+                    format!("<placeholder:{}>", p.slot)
+                } else {
+                    format!("<placeholder:{}.{}>", p.slot, p.field)
+                };
+                (p.value.as_bytes(), marker)
+            })
+            .collect();
+        // One pass that stops once `max` bytes are written, so that what is logged is masked
+        // whatever the markers' lengths.
+        let mut out = Vec::with_capacity(max.min(read.len()));
+        let mut i = 0;
+        while i < read.len() && out.len() < max {
+            let rest = &read[i..];
+            if let Some((value, marker)) = markers.iter().find(|(v, _)| rest.starts_with(v)) {
+                out.extend_from_slice(marker.as_bytes());
+                i += value.len();
+            } else if more
+                && markers
+                    .iter()
+                    .any(|(v, _)| v.len() > rest.len() && v.starts_with(rest))
+            {
+                // The start of a placeholder cut by the end of what was read: left out.
+                break;
+            } else {
+                out.push(read[i]);
+                i += 1;
+            }
+        }
+        let truncated = more || i < read.len() || out.len() > max;
+        out.truncate(max);
+        let text = match std::str::from_utf8(&out) {
+            Ok(s) => Some(s.to_string()),
+            // Cut in the middle of a character by the limit: the character is left out.
+            Err(e) if truncated && e.error_len().is_none() => {
+                out.truncate(e.valid_up_to());
+                Some(String::from_utf8_lossy(&out).into_owned())
+            }
+            Err(_) => None,
+        };
+        let base64 = text.is_none().then(|| {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD.encode(&out)
+        });
+        Self {
+            text,
+            base64,
+            bytes: out.len(),
+            truncated,
+            skipped: None,
+        }
+    }
+
+    /// A body that was not captured, and why.
+    pub fn skipped(why: &'static str) -> Self {
+        Self {
+            skipped: Some(why),
+            ..Self::default()
+        }
+    }
+
+    /// Without the captured bytes (for records kept in memory).
+    fn without_bytes(&self) -> Self {
+        Self {
+            text: None,
+            base64: None,
+            ..self.clone()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -344,6 +468,8 @@ pub struct Logger {
     per_client: usize,
     seq: AtomicU64,
     follow: broadcast::Sender<Arc<Record>>,
+    /// Every record is also exported here (`log.otlp`).
+    otlp: Option<crate::otlp::Otlp>,
 }
 
 /// The current time as RFC 3339 with milliseconds.
@@ -389,7 +515,28 @@ impl Logger {
             per_client,
             seq: AtomicU64::new(1),
             follow: broadcast::Sender::new(1024),
+            otlp: None,
         })
+    }
+
+    /// Exports every record to an OTLP collector as well.
+    pub fn with_otlp(mut self, otlp: crate::otlp::Otlp) -> Self {
+        self.otlp = Some(otlp);
+        self
+    }
+
+    /// The OTLP export counters as Prometheus text (nothing without export).
+    pub fn render_otlp(&self, out: &mut String) {
+        if let Some(otlp) = &self.otlp {
+            otlp.render(out);
+        }
+    }
+
+    /// Queues a line, as written to a log, for the OTLP collector (converted off this path).
+    fn export(&self, line: &[u8]) {
+        if let Some(otlp) = &self.otlp {
+            otlp.send(line);
+        }
     }
 
     /// A logger that keeps records in memory only (for tests).
@@ -410,9 +557,23 @@ impl Logger {
             event,
         });
         if let Ok(mut line) = serde_json::to_vec(&*record) {
+            self.export(&line);
             line.push(b'\n');
             self.requests.lock().expect("lock").write_line(&line);
         }
+        // Captured bodies stay in the request log: not kept in memory nor streamed.
+        let record = match &record.event {
+            Event::Request(r) if r.body.is_some() => {
+                let mut r = r.clone();
+                r.body = r.body.as_ref().map(CapturedBody::without_bytes);
+                Arc::new(Record {
+                    seq: record.seq,
+                    ts: record.ts.clone(),
+                    event: Event::Request(r),
+                })
+            }
+            _ => record,
+        };
         let client = record.event.client().unwrap_or("-").to_string();
         {
             let mut memory = self.memory.lock().expect("lock");
@@ -444,6 +605,7 @@ impl Logger {
             ts: now_rfc3339(),
             audit: &audit,
         }) {
+            self.export(&line);
             line.push(b'\n');
             self.audit.lock().expect("lock").write_line(&line);
         }
@@ -559,5 +721,75 @@ mod tests {
         assert_eq!(logger.recent(Some("a"), None, 10).len(), 2);
         assert_eq!(logger.recent(None, Some("allowed"), 10).len(), 2);
         assert_eq!(logger.recent(None, None, 1)[0].seq, 4);
+    }
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::CapturedBody;
+    use kanata_policy::eval::Placeholder;
+
+    #[test]
+    fn masks_cuts_and_encodes() {
+        let placeholders = [
+            Placeholder {
+                slot: "api.key".into(),
+                field: String::new(),
+                value: "k-AAAA".into(),
+            },
+            Placeholder {
+                slot: "oauth.session".into(),
+                field: "access_token".into(),
+                value: "at-BBBB".into(),
+            },
+        ];
+        let c = CapturedBody::capture(
+            b"{\"a\":\"k-AAAA\",\"b\":\"at-BBBB\"}",
+            false,
+            100,
+            &placeholders,
+        );
+        assert_eq!(
+            c.text.as_deref(),
+            Some(
+                "{\"a\":\"<placeholder:api.key>\",\"b\":\"<placeholder:oauth.session.access_token>\"}"
+            )
+        );
+        assert!(!c.truncated);
+        // Masked before cutting, so no part of a placeholder is left.
+        let c = CapturedBody::capture(b"xx k-AAAA", false, 5, &placeholders);
+        assert_eq!(c.text.as_deref(), Some("xx <p"));
+        assert!(c.truncated);
+        // A character cut by the limit is left out; bytes that are not UTF-8 go in base64.
+        let c = CapturedBody::capture("aé".as_bytes(), false, 2, &[]);
+        assert_eq!(c.text.as_deref(), Some("a"));
+        assert_eq!(c.bytes, 1);
+        // Not cut: a body ending in an incomplete character is not text.
+        let c = CapturedBody::capture(&[b'a', 0xc3], false, 10, &[]);
+        assert!(c.base64.is_some(), "{c:?}");
+        // Markers shorter than the placeholders they replace pull later bytes in: still masked.
+        let long = Placeholder {
+            slot: "a.k".into(),
+            field: String::new(),
+            value: "sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWX".into(),
+        };
+        let body = format!("{0} {0} {0} {0}", long.value);
+        for max in 1..body.len() {
+            for read in [max, max + 10, max + 40, body.len()] {
+                let read = read.min(body.len());
+                let c = CapturedBody::capture(
+                    &body.as_bytes()[..read],
+                    read < body.len(),
+                    max,
+                    std::slice::from_ref(&long),
+                );
+                let text = c.text.unwrap();
+                assert!(!text.contains("sk-ant-api03-ABC"), "{max}: {text}");
+            }
+        }
+        let c = CapturedBody::capture(&[0xff, 0x00], true, 10, &[]);
+        assert_eq!(c.base64.as_deref(), Some("/wA="));
+        assert!(c.truncated);
+        assert_eq!(c.bytes, 2);
     }
 }

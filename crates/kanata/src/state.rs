@@ -72,6 +72,8 @@ pub struct App {
     pub rewrites: tokio_util::task::TaskTracker,
     pub upstream: Upstream,
     pub fake_ip: Option<Arc<crate::dns::FakeIp>>,
+    /// Keys of the assertions added to routed requests.
+    pub assertions: Arc<crate::assertion::Assertions>,
     pub metrics: Metrics,
     pub node: String,
     /// Errors of the last application (for `/readyz` and the admin API).
@@ -85,6 +87,7 @@ impl App {
         logger: Arc<Logger>,
         upstream: Upstream,
         fake_ip: Option<Arc<crate::dns::FakeIp>>,
+        assertions: Arc<crate::assertion::Assertions>,
     ) -> Arc<Self> {
         let policy_settings = settings.policy_settings();
         let node = settings.node_name();
@@ -101,11 +104,12 @@ impl App {
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(crate::ca::Resolver(ca.clone())));
         tls_server.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let secrets = Secrets::new(settings.limits.secrets());
         Arc::new(Self {
             settings,
             policy_settings,
             store,
-            secrets: Secrets::default(),
+            secrets,
             configurator: Configurator::default(),
             build_ctx,
             snapshot: ArcSwap::from_pointee(Snapshot::empty()),
@@ -122,6 +126,7 @@ impl App {
             rewrites: tokio_util::task::TaskTracker::new(),
             upstream,
             fake_ip,
+            assertions,
             metrics: Metrics::default(),
             node,
             source_errors: Mutex::default(),

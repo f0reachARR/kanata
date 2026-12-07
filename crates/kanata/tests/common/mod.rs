@@ -224,6 +224,43 @@ pub async fn send(
     headers: &[(&str, &str)],
     body: &str,
 ) -> Reply {
+    let body = Full::new(Bytes::from(body.to_string()));
+    send_body(proxy, ca, host, method, path, headers, body).await
+}
+
+/// [`send`] with any body, for example one of unknown length (sent chunked).
+#[allow(dead_code)]
+pub async fn send_chunks(
+    proxy: SocketAddr,
+    ca: Option<&Path>,
+    host: &str,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    chunks: Vec<String>,
+) -> Reply {
+    let frames = futures_util::stream::iter(
+        chunks
+            .into_iter()
+            .map(|c| Ok::<_, std::convert::Infallible>(hyper::body::Frame::data(Bytes::from(c)))),
+    );
+    let body = http_body_util::StreamBody::new(frames);
+    send_body(proxy, ca, host, method, path, headers, body).await
+}
+
+async fn send_body<B>(
+    proxy: SocketAddr,
+    ca: Option<&Path>,
+    host: &str,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: B,
+) -> Reply
+where
+    B: hyper::body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     let tcp = tokio::net::TcpStream::connect(proxy).await.unwrap();
     let mut builder = Request::builder()
         .method(method)
@@ -232,9 +269,7 @@ pub async fn send(
     for (n, v) in headers {
         builder = builder.header(*n, *v);
     }
-    let request = builder
-        .body(Full::new(Bytes::from(body.to_string())))
-        .unwrap();
+    let request = builder.body(body).unwrap();
     let response = match ca {
         Some(ca) => {
             let mut roots = rustls::RootCertStore::empty();
