@@ -293,6 +293,11 @@ struct Env {
 }
 
 async fn start() -> Env {
+    start_with("").await
+}
+
+/// With more `[limits]` settings.
+async fn start_with(limits: &str) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let upstream = start_upstream(dir.path()).await;
     let secrets = dir.path().join("secrets");
@@ -325,6 +330,7 @@ connect_to = ["localhost:443={tls}"]
 file_refs = ["{{dir}}/secrets/"]
 [limits]
 body_scan = 1024
+{limits}
 [log]
 file = "{{dir}}/requests.jsonl"
 "#,
@@ -571,4 +577,19 @@ async fn signs_what_sdks_send() {
     ] {
         assert!(auth.signed_headers.iter().any(|h| h == signed), "{signed}");
     }
+}
+
+/// Broker rules count against the per-client limits of sign rewrites, which are settings.
+#[tokio::test]
+async fn broker_rules_are_rate_limited_by_settings() {
+    let env = start_with("sign_rate = 0.001\nsign_burst = 1").await;
+    let first = env
+        .send_signed("bedrock", "/aws/model/invoke", &[], "{}")
+        .await;
+    assert_eq!(first.status, 200, "{:?}", first.body);
+    let second = env
+        .send_signed("bedrock", "/aws/model/invoke", &[], "{}")
+        .await;
+    assert_eq!(second.status, 503, "{:?}", second.body);
+    assert_eq!(second.headers["x-kanata-reason"], "rate-limited");
 }

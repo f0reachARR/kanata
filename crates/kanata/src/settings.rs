@@ -279,6 +279,18 @@ pub struct Limits {
     pub handshake_timeout: DurationStr,
     /// Connecting to an upstream.
     pub connect_timeout: DurationStr,
+    /// Per client: `sign` rewrites and broker rules (they carry API traffic), per second.
+    pub sign_rate: f64,
+    /// Per client: the burst of `sign` rewrites and broker rules above `sign_rate`.
+    pub sign_burst: u32,
+    /// Per client: `sign` rewrites and broker rules at a time.
+    pub sign_concurrency: usize,
+    /// Per client: `exchange` rewrites, per second.
+    pub exchange_rate: f64,
+    /// Per client: the burst of `exchange` rewrites above `exchange_rate`.
+    pub exchange_burst: u32,
+    /// Per client: `exchange` rewrites at a time.
+    pub exchange_concurrency: usize,
 }
 
 impl Default for Limits {
@@ -290,6 +302,28 @@ impl Default for Limits {
             idle_timeout: DurationStr(Duration::from_secs(300)),
             handshake_timeout: DurationStr(Duration::from_secs(10)),
             connect_timeout: DurationStr(Duration::from_secs(10)),
+            sign_rate: 100.0,
+            sign_burst: 200,
+            sign_concurrency: 32,
+            exchange_rate: 10.0,
+            exchange_burst: 20,
+            exchange_concurrency: 4,
+        }
+    }
+}
+
+impl Limits {
+    /// The limits of the secret cache: the per-client rewrite limits from here, the rest at
+    /// their defaults.
+    pub fn secrets(&self) -> kanata_secrets::Limits {
+        kanata_secrets::Limits {
+            sign_rate: self.sign_rate,
+            sign_burst: f64::from(self.sign_burst),
+            sign_concurrency: self.sign_concurrency,
+            exchange_rate: self.exchange_rate,
+            exchange_burst: f64::from(self.exchange_burst),
+            exchange_concurrency: self.exchange_concurrency,
+            ..kanata_secrets::Limits::default()
         }
     }
 }
@@ -343,6 +377,25 @@ impl Settings {
             && !matches!(range6, IpNet::V6(r) if r.prefix_len() <= 126)
         {
             anyhow::bail!("dns.range6 must be an IPv6 range of /126 or larger");
+        }
+        let l = &self.limits;
+        for (name, rate, burst, concurrency) in [
+            ("sign", l.sign_rate, l.sign_burst, l.sign_concurrency),
+            (
+                "exchange",
+                l.exchange_rate,
+                l.exchange_burst,
+                l.exchange_concurrency,
+            ),
+        ] {
+            if !(rate.is_finite() && rate > 0.0) {
+                anyhow::bail!("limits.{name}_rate must be a number above 0");
+            }
+            if burst == 0 || concurrency == 0 {
+                anyhow::bail!(
+                    "limits.{name}_burst and limits.{name}_concurrency must be 1 or more"
+                );
+            }
         }
         Ok(())
     }
@@ -460,6 +513,29 @@ to = "unix:/run/chloe/ask.sock"
         );
         assert_eq!(s.log.memory, 1000);
         assert_eq!(s.admin.socket, Path::new(DEFAULT_ADMIN_SOCKET));
+    }
+
+    #[test]
+    fn rewrite_limits_are_settings() {
+        let s: Settings = toml::from_str(
+            "state_dir = \"/x\"\n[limits]\nsign_rate = 500.0\nsign_burst = 1000\nsign_concurrency = 64",
+        )
+        .unwrap();
+        s.check().unwrap();
+        let limits = s.limits.secrets();
+        assert_eq!(limits.sign_rate, 500.0);
+        assert_eq!(limits.sign_burst, 1000.0);
+        assert_eq!(limits.sign_concurrency, 64);
+        assert_eq!(limits.exchange_concurrency, 4);
+        for bad in [
+            "sign_rate = 0.0",
+            "exchange_burst = 0",
+            "sign_concurrency = 0",
+        ] {
+            let s: Settings =
+                toml::from_str(&format!("state_dir = \"/x\"\n[limits]\n{bad}")).unwrap();
+            assert!(s.check().is_err(), "{bad}");
+        }
     }
 
     #[test]

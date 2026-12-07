@@ -85,6 +85,13 @@ handshake_timeout = "10s"  # first bytes and the TLS handshake
 idle_timeout = "5m"        # waiting for (or reading) a request head, or for more of a body being inspected; closes connections (HTTP/1 and HTTP/2) with no request in flight
 upstream_timeout = "300s"  # from the end of the request body until the response head
 connect_timeout = "10s"
+# Per client: sign rewrites and broker rules, and exchange rewrites (beyond them: rate-limited).
+sign_rate = 100.0          # per second
+sign_burst = 200
+sign_concurrency = 32      # at a time
+exchange_rate = 10.0
+exchange_burst = 20
+exchange_concurrency = 4
 
 # Requests to these internal names are forwarded with the client's name in x-proxy-client.
 [[forward]]
@@ -423,9 +430,9 @@ streaming or, for an exchange, compressed. An exchange's upstream response is re
 `limits.body_scan`; a compressed one is refused with 502) and goes back to the client only as the
 broker rewrote it. An exchange finishes even if the client goes away (it is still recorded), and
 afterwards the client's cached values of the secret are dropped, so the next request gets the new
-token. Rewrites have limits per client: exchanges 4 at a time, 10 per second (burst 20), counted
-once per exchange; sign rewrites 32 at a time, 100 per second (burst 200). Beyond them requests
-are refused with `rate-limited`; at most 8 requests wait for an exchange of the same client and
+token. Rewrites have limits per client, set by `limits.exchange_*` and `limits.sign_*`: by
+default exchanges 4 at a time, 10 per second (burst 20), counted once per exchange; sign rewrites
+32 at a time, 100 per second (burst 200). Beyond them requests are refused with `rate-limited`; at most 8 requests wait for an exchange of the same client and
 secret (`rewrite-busy` beyond).
 
 With an assignment, a rewrite rule allows its requests (a derived rule for port 443 and every
@@ -476,7 +483,7 @@ name the rule in `broker`, and the reach lists with `via: broker` the slots' sec
 secrets of inject rules whose requests may reach the broker (directly or through a route). Broker
 rules make their slots issue placeholders only with `placeholders = true`; the existing `sign`
 and `exchange` rewrite kinds are unchanged. Broker rules share the per-client limits of `sign`
-rewrites (32 at a time, 100 per second, burst 200; beyond them `rate-limited`).
+rewrites (`limits.sign_*`; beyond them `rate-limited`).
 
 A broker is trusted: the operator runs it, and it gets real values. kanata keeps the request's
 destination fixed, so that where values go stays known from the configuration, and checks

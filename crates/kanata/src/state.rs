@@ -104,11 +104,12 @@ impl App {
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(crate::ca::Resolver(ca.clone())));
         tls_server.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let secrets = Secrets::new(settings.limits.secrets());
         Arc::new(Self {
             settings,
             policy_settings,
             store,
-            secrets: Secrets::default(),
+            secrets,
             configurator: Configurator::default(),
             build_ctx,
             snapshot: ArcSwap::from_pointee(Snapshot::empty()),
