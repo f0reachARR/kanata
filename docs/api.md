@@ -83,7 +83,8 @@ the target of a routed request) and the planned injections with the chosen secre
 
 `GET /v1/clients/{name}/effective` returns the rules in effect for a client (their order does not
 change decisions), with their origin (`ruleset`, `index`, `derived_from`) and `ineffective` for
-allows that a deny always overrides. The evaluation lists every matching allow in `matched`.
+allows that a deny always overrides. Empty `ports` (deny and restrict rules written without ports)
+means every port. The evaluation lists every matching allow in `matched`.
 
 ## Secrets and placeholders
 
