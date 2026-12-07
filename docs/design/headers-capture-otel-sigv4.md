@@ -17,6 +17,9 @@ Differences from this design in the OpenTelemetry implementation:
   (64 MiB) as well as records; semantic-convention names are given only on request, connection
   and DNS records; any record with an `error` is `WARN`; records a collector rejects (partial
   success) count as failed.
+- Records keep the line's `ts` as their time (`observed_time_unix_nano` is the conversion);
+  the endpoint may not carry user info, nor a path for gRPC; one export (connecting included)
+  is limited to 10 seconds.
 
 Differences from this design in the body capture implementation:
 

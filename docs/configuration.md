@@ -81,7 +81,7 @@ body_max = 16384                         # bytes of a body logged by `log_body` 
 
 # Every record (requests, connections, DNS, audit) is also sent to an OpenTelemetry collector.
 # [log.otlp]
-# endpoint = "https://otel-collector.internal:4317"   # http:// or https://
+# endpoint = "https://otel-collector.internal:4317"   # http:// or https://; no path for gRPC, no user info
 # protocol = "grpc"                                    # or "http/protobuf" (/v1/logs appended)
 # headers = { authorization = { env = "KANATA_OTLP_AUTH" } }   # or { file = "/etc/kanata/otlp-token" }
 # ca = "/etc/kanata/otel-ca.pem"                       # extra CA for https://
@@ -118,20 +118,23 @@ attribute named `kanata.<field>`, and for request, connection and DNS records `m
 `http.response.status_code` and `client.address`. Records that are blocked or carry an `error`
 (a failed secret fetch, an upstream that failed, a client that went away) are `WARN`, the rest
 `INFO`. Records are the same as in the log files (bodies logged by `log_body` included), so they
-hold no values, header values or query values either.
+hold no values, header values or query values either. A record's time is the line's `ts`; its
+observed time is when it was converted.
 
 The request path only queues the line: conversion and sending happen in the background, so the
 proxy never waits for the collector. Records wait up to a second to be sent with others, longer
-while an export is in progress (up to its 10-second timeout). A batch holds at most 512 records
+while an export is in progress (connecting and sending take 10 seconds at most). A batch holds at most 512 records
 and 3 MiB. When `queue` records or 64 MiB are waiting, records are dropped for OTLP only (the log
 files still have them). A batch that fails, or records the collector rejects, are counted, not
 sent again; `/metrics` counts records in `kanata_otlp_exported_total`,
 `kanata_otlp_failed_total` and `kanata_otlp_dropped_total`, and failures are logged at most once
-a minute with the collector's reason. Records still queued when the proxy stops are lost.
+a minute with the collector's reason (cut to 200 characters). Records still queued when the proxy stops are lost.
 
 Header values are read at start, from the environment or a file, so that they stay out of the
-settings. Both protocols trust the webpki roots and `ca` (with the ring provider), and reach the
-collector directly from the proxy host (not through `upstream.proxy` nor `HTTP(S)_PROXY`).
+settings. Both protocols trust the webpki roots and `ca` (with the ring provider; a `ca` file
+without a certificate stops the proxy at start, and one given with an `http://` endpoint is
+reported as unused), and reach the collector directly from the proxy host (not through
+`upstream.proxy` nor `HTTP(S)_PROXY`).
 
 `SIGHUP` reopens the log files and, in `static` mode, reloads the configuration file (which is
 also reloaded when it changes). A file that does not validate is reported and the running
