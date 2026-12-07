@@ -240,7 +240,7 @@ pub struct CapturedBody {
     /// The captured bytes in base64, when they are not UTF-8.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base64: Option<String>,
-    /// How many bytes were captured.
+    /// How many bytes were logged (after masking, so not always the body's bytes).
     pub bytes: usize,
     /// The body was longer than what was captured.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
