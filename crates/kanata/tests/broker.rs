@@ -193,7 +193,7 @@ impl Broker {
 impl Broker {
     /// A broker rule: signs with the value it is given; misbehaves on request.
     fn transform(call: pb::RewriteRequest) -> pb::RewriteResponse {
-        assert_eq!(call.rule, "hmac");
+        assert!(call.rule == "hmac" || call.rule == "down", "{}", call.rule);
         let Some(pb::rewrite_request::Message::Request(mut request)) = call.message else {
             panic!("a broker rule gets a request");
         };
@@ -451,6 +451,16 @@ source = "broker"
 slots = ["key"]
 hosts = ["localhost"]
 paths = ["/brokered/**"]
+[[rulesets.hmac.allow]]
+name = "down"
+hosts = ["down.test"]
+route = { to = "https://127.0.0.1:1", allow_private = true }
+[[rulesets.hmac.broker]]
+name = "down"
+source = "broker"
+slots = ["key"]
+hosts = ["127.0.0.1"]
+ports = [1]
 
 [profiles.p]
 rulesets = ["api", "old", "oauth", "hmac"]
@@ -969,6 +979,19 @@ async fn broker_rules_get_values_and_change_what_they_may() {
         assert_eq!(reply.status, 502, "{path}: {:?}", reply.body);
         assert_eq!(reply.body["reason"], "rewrite-failed");
     }
+    // The upstream's failures stay the upstream's.
+    let reply = common::send(
+        env.running.https[0],
+        Some(&env.ca()),
+        "down.test",
+        "GET",
+        "/x",
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, 502, "{:?}", reply.body);
+    assert_ne!(reply.body["reason"], "rewrite-failed");
     let log = std::fs::read_to_string(env.dir.path().join("requests.jsonl")).unwrap();
     assert!(log.contains("\"broker\":\"hmac/broker/hmac\""));
     assert!(!log.contains(TOKEN));

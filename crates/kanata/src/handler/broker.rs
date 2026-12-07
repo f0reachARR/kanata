@@ -147,8 +147,8 @@ pub(super) async fn run(
     w.path_and_query = rest.to_string();
     // The body is whole: sent with its length, as the broker saw it.
     w.body = Some(rewritten.body);
-    // From here on, a request that cannot be sent is the broker's failure.
-    w.signing = true;
+    // A request that cannot be built from what the broker returned is the broker's failure.
+    w.brokered = true;
     Ok(Brokered::Send)
 }
 

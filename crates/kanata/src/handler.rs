@@ -97,6 +97,9 @@ struct Written {
     /// A sign rule's request as the broker wants it sent: failures from here on are the
     /// rewrite's.
     signing: bool,
+    /// Changed by a broker rule: a request that cannot be built is the broker's failure (the
+    /// upstream's own failures stay the upstream's).
+    brokered: bool,
     /// The assertion for a routed request whose route asks for one.
     assertion: Option<String>,
 }

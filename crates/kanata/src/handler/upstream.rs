@@ -41,7 +41,7 @@ pub(super) async fn send(
     let upstream_body = body::notify_on_end(upstream_body, sent_tx);
     let upstream_req = match builder.body(upstream_body) {
         Ok(r) => r,
-        Err(error) if w.signing => {
+        Err(error) if w.signing || w.brokered => {
             let failure = rewrite::Failure::failed(format!("the broker's request: {error}"));
             return rewrite_failed(ctx, record, failure, started);
         }
