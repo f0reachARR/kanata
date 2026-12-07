@@ -327,13 +327,16 @@ fn validate_rules(
             &rule.ports,
             report,
         );
-        if rule.methods.is_empty() && rule.paths.is_empty() {
+        if rule.methods.is_empty() && rule.paths.is_empty() && rule.headers.is_none() {
             report.error(rule_issue(
                 res,
                 &id,
                 IssueCode::InvalidField,
-                "a restrict rule names the methods or paths allowed on its hosts",
+                "a restrict rule names the methods, paths or headers allowed on its hosts",
             ));
+        }
+        if let Some(headers) = &rule.headers {
+            validate_header_allowlist(res, &id, headers, report);
         }
     }
     let mut names = BTreeSet::new();
@@ -363,6 +366,49 @@ fn validate_rules(
                 ));
             }
         }
+    }
+}
+
+/// The headers a restrict rule keeps: names, or prefixes ending in `*`; never a header that is
+/// always kept (it would read as if it could be removed).
+fn validate_header_allowlist(res: &str, id: &str, headers: &[String], report: &mut Report) {
+    if headers.is_empty() {
+        report.warn(rule_issue(
+            res,
+            id,
+            IssueCode::HeaderAllowlistEmpty,
+            "an empty header list removes every header the client sent, except those always kept",
+        ));
+    }
+    for entry in headers {
+        let lower = entry.to_ascii_lowercase();
+        let name = lower.strip_suffix('*').unwrap_or(&lower);
+        if !is_token(name) || name.contains('*') {
+            report.error(rule_issue(
+                res,
+                id,
+                IssueCode::InvalidField,
+                format!("{entry:?} is not a header name, or a prefix of one ending in `*`"),
+            ));
+        } else if headers_always_kept(&lower) {
+            report.error(rule_issue(
+                res,
+                id,
+                IssueCode::ForbiddenHeader,
+                format!(
+                    "{entry:?} names headers that are always kept (framing, hop-by-hop, \
+                     content-encoding, sec-websocket-*)"
+                ),
+            ));
+        }
+    }
+}
+
+/// Whether an allowlist entry names only headers that are always kept.
+fn headers_always_kept(entry: &str) -> bool {
+    match entry.strip_suffix('*') {
+        Some(prefix) => prefix.starts_with("sec-websocket-"),
+        None => crate::compile::always_kept(entry),
     }
 }
 

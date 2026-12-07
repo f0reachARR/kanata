@@ -1618,6 +1618,16 @@
               "type": "string"
             },
             "description": "The paths allowed (empty: any)."
+          },
+          "headers": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "The client's request headers that may go to the hosts: names, or prefixes ending in `*`.\nEvery other header the client sent is removed (framing, hop-by-hop, `content-encoding`,\n`sec-websocket-*` and headers written by the client's inject rules are always kept)."
           }
         },
         "required": [
@@ -2235,6 +2245,7 @@
           "duplicate-ruleset",
           "duplicate-source",
           "forbidden-header",
+          "header-allowlist-empty",
           "inconsistent-keys",
           "invalid-endpoint",
           "invalid-field",

@@ -327,6 +327,58 @@ pub fn apply_changes(verdict: &Verdict<'_>, headers: &mut Vec<(String, Vec<u8>)>
     }
 }
 
+impl Effective {
+    /// Removes the headers the client sent that a restrict rule with a header list on the
+    /// request's host and port does not keep (every such rule must keep a header for it to
+    /// stay). Framing, hop-by-hop, `content-encoding`, `sec-websocket-*` and headers written by
+    /// the client's inject rules for the request's host (or its route's target) are always kept.
+    /// Applies before header changes, so nothing kanata writes is removed. Returns the names
+    /// removed, sorted, once each.
+    pub fn strip_headers(
+        &self,
+        verdict: &Verdict<'_>,
+        head: &Head<'_>,
+        headers: &mut Vec<(String, Vec<u8>)>,
+    ) -> Vec<String> {
+        let host = normalize_host(head.host);
+        let lists: Vec<&Vec<String>> = self
+            .rules
+            .iter()
+            .filter(|r| r.action == Action::Restrict && r.matches_host_port(&host, head.port))
+            .filter_map(|r| r.keep_headers.as_ref())
+            .collect();
+        if lists.is_empty() {
+            return vec![];
+        }
+        let to = verdict.destination(head);
+        let injected: Vec<&str> = self
+            .injects
+            .iter()
+            .filter(|i| {
+                i.location == InjectIn::Header
+                    && (crate::host::host_matches(&to.host, &i.hosts)
+                        || crate::host::host_matches(&host, &i.hosts))
+            })
+            .filter_map(|i| i.header.as_deref())
+            .collect();
+        let mut removed = Vec::new();
+        headers.retain(|(name, _)| {
+            let kept = crate::compile::always_kept(name)
+                || injected.iter().any(|h| h.eq_ignore_ascii_case(name))
+                || lists
+                    .iter()
+                    .all(|l| l.iter().any(|e| crate::compile::keeps(e, name)));
+            if !kept {
+                removed.push(name.clone());
+            }
+            kept
+        });
+        removed.sort();
+        removed.dedup();
+        removed
+    }
+}
+
 /// Where a request is sent: its host, port, whether over TLS, and its path and query.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Destination<'h> {

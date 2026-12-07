@@ -944,3 +944,28 @@ fn broker_body_and_placeholders() {
         "invalid-field",
     );
 }
+
+#[test]
+fn validates_header_lists() {
+    let base = |headers: &str| {
+        format!(
+            "api_version = \"v1\"\n[rulesets.g]\n[[rulesets.g.restrict]]\nhosts = [\"a.example\"]\n{headers}\n[profiles.p]\nrulesets = [\"g\"]\n[[clients]]\nname = \"c\"\nsource = \"10.0.0.1\"\nprofile = \"p\"\n"
+        )
+    };
+    let (snap, report) = ok(&base("headers = [\"Accept\", \"x-trace-*\"]"));
+    let rule = &snap.client("c").unwrap().effective.rules[0];
+    assert_eq!(
+        rule.keep_headers.as_deref(),
+        Some(&["accept".to_string(), "x-trace-*".to_string()][..])
+    );
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let (_, report) = ok(&base("headers = []"));
+    assert!(codes(&report.warnings).contains(&"header-allowlist-empty"));
+    fails_with(&base("headers = [\"content-length\"]"), "forbidden-header");
+    fails_with(&base("headers = [\"sec-websocket-*\"]"), "forbidden-header");
+    fails_with(&base("headers = [\"*\"]"), "invalid-field");
+    fails_with(&base("headers = [\"x*y\"]"), "invalid-field");
+    fails_with(&base("headers = [\"a b\"]"), "invalid-field");
+    // Without methods, paths or headers a restrict rule says nothing.
+    fails_with(&base(""), "invalid-field");
+}

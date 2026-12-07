@@ -522,6 +522,11 @@ pub struct RestrictRule {
     /// The paths allowed (empty: any).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
+    /// The client's request headers that may go to the hosts: names, or prefixes ending in `*`.
+    /// Every other header the client sent is removed (framing, hop-by-hop, `content-encoding`,
+    /// `sec-websocket-*` and headers written by the client's inject rules are always kept).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headers: Option<Vec<String>>,
 }
 
 /// Relays connections to its hosts and ports without reading HTTP. It must not overlap other

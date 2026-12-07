@@ -80,6 +80,37 @@ const PROTECTED_HEADERS: &[&str] = &[
     "content-encoding",
 ];
 
+/// Headers a header allowlist never removes: framing, hop-by-hop and `content-encoding` (it
+/// decides how kanata and the upstream read the body). `sec-websocket-*` is kept too (see
+/// [`always_kept`]).
+const ALWAYS_KEPT: &[&str] = &[
+    "host",
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "transfer-encoding",
+    "te",
+    "trailer",
+    "upgrade",
+    "content-length",
+    "content-encoding",
+];
+
+/// Whether a header allowlist always keeps `name` (lower case).
+pub fn always_kept(name: &str) -> bool {
+    ALWAYS_KEPT.contains(&name) || name.starts_with("sec-websocket-")
+}
+
+/// Whether a header allowlist entry (lower case; a trailing `*` is a prefix) keeps `name`.
+pub fn keeps(entry: &str, name: &str) -> bool {
+    match entry.strip_suffix('*') {
+        Some(prefix) => name.starts_with(prefix),
+        None => entry == name,
+    }
+}
+
 /// Whether a header value is a constant that is safe to send (visible ASCII, spaces and tabs).
 fn valid_header_value(value: &str) -> bool {
     value
@@ -124,6 +155,10 @@ pub struct CompiledRule {
     /// A fixed response instead of sending the request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub respond: Option<crate::config::Respond>,
+    /// Restrict rules: the client's headers kept on the hosts (lower case; a trailing `*` is a
+    /// prefix). Other headers the client sent are removed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_headers: Option<Vec<String>>,
     /// An allow that a deny always overrides: it never takes effect.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub ineffective: bool,

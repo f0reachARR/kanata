@@ -17,6 +17,7 @@ crate::labels! {
         DuplicateRuleset = "duplicate-ruleset",
         DuplicateSource = "duplicate-source",
         ForbiddenHeader = "forbidden-header",
+        HeaderAllowlistEmpty = "header-allowlist-empty",
         InconsistentKeys = "inconsistent-keys",
         InvalidEndpoint = "invalid-endpoint",
         InvalidField = "invalid-field",

@@ -198,7 +198,7 @@ fn compile_rules(rs_name: &str, rs: &crate::config::Ruleset) -> Vec<CompiledRule
     }
     for (index, r) in rs.restrict.iter().enumerate() {
         let id = rule_id(rs_name, "restrict", r.name.as_deref(), index);
-        out.push(manual_rule(
+        let mut rule = manual_rule(
             id,
             rs_name,
             index,
@@ -207,7 +207,12 @@ fn compile_rules(rs_name: &str, rs: &crate::config::Ruleset) -> Vec<CompiledRule
             &r.methods,
             &r.paths,
             Action::Restrict,
-        ));
+        );
+        rule.keep_headers = r
+            .headers
+            .as_ref()
+            .map(|h| h.iter().map(|n| n.to_ascii_lowercase()).collect());
+        out.push(rule);
     }
     for (index, r) in rs.allow.iter().enumerate() {
         let id = rule_id(rs_name, "allow", r.name.as_deref(), index);
@@ -271,6 +276,7 @@ fn manual_rule(
         route: None,
         headers: None,
         respond: None,
+        keep_headers: None,
         ineffective: false,
         path_patterns: paths.iter().map(|p| path::pattern(p)).collect(),
     }
@@ -350,6 +356,7 @@ fn derived_allow(
         route: None,
         headers: None,
         respond: None,
+        keep_headers: None,
         ineffective: false,
         path_patterns: paths.1.to_vec(),
     }

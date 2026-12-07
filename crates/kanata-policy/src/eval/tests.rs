@@ -1722,3 +1722,67 @@ profile = "p"
     let e = testutil::effective(&text.replace("placeholders = true\n", ""), &settings(), "c");
     assert!(e.slots.is_empty());
 }
+
+/// Header lists of restrict rules: every list on the host must keep a header; framing and the
+/// headers the client's inject rules write stay; other hosts are not touched.
+#[test]
+fn restrict_rules_remove_headers_they_do_not_keep() {
+    let text = r#"
+api_version = "v1"
+[secret_sources.env]
+type = "env"
+[secrets.k]
+source = "env"
+ref = "KANATA_K"
+[rulesets.api.slots.key]
+placeholder = "k-{id}"
+[[rulesets.api.inject]]
+slot = "key"
+hosts = ["api.example"]
+header = "authorization"
+[[rulesets.api.allow]]
+hosts = ["other.example"]
+[rulesets.guard]
+[[rulesets.guard.restrict]]
+hosts = ["api.example"]
+headers = ["accept", "content-type", "x-trace-*"]
+[[rulesets.guard.restrict]]
+hosts = ["*.example"]
+headers = ["accept", "x-trace-*", "user-agent"]
+[profiles.p]
+rulesets = ["guard", "api"]
+secrets = { "api.key" = "k" }
+[[clients]]
+name = "c"
+source = "10.0.0.1"
+profile = "p"
+"#;
+    let mut s = settings();
+    s.env_refs = vec!["KANATA_".into()];
+    let e = testutil::effective(text, &s, "c");
+    let strip = |host: &str| {
+        let req = Req::https(host, "/v1/x")
+            .header("accept", "*/*")
+            .header("content-type", "application/json")
+            .header("user-agent", "curl")
+            .header("x-trace-id", "1")
+            .header("cookie", "a=b")
+            .header("authorization", "Bearer k-AAAA")
+            .header("content-length", "2");
+        let head = req.head();
+        let verdict = e.check(&head).unwrap();
+        let mut headers = head.headers.to_vec();
+        let removed = e.strip_headers(&verdict, &head, &mut headers);
+        let kept: Vec<String> = headers.into_iter().map(|(n, _)| n).collect();
+        (removed, kept)
+    };
+    let (removed, kept) = strip("api.example");
+    // content-type and user-agent are each kept by one list only.
+    assert_eq!(removed, ["content-type", "cookie", "user-agent"]);
+    assert!(kept.iter().any(|k| k == "authorization"), "{kept:?}");
+    assert!(kept.iter().any(|k| k == "content-length"), "{kept:?}");
+    assert!(kept.iter().any(|k| k == "x-trace-id"), "{kept:?}");
+    // Only the wildcard list applies here, and no inject rule writes authorization.
+    let (removed, _) = strip("other.example");
+    assert_eq!(removed, ["authorization", "content-type", "cookie"]);
+}
