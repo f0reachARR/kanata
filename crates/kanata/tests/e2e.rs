@@ -425,6 +425,19 @@ async fn sends_routed_requests_to_their_target() {
     .await;
     assert_eq!(reply.body["headers"]["x-team"], "a");
     assert!(reply.body["headers"].get("cookie").is_none());
+    // Naming a set header in `Connection` does not drop it; the named header is still dropped.
+    let reply = send(
+        env.http(),
+        None,
+        "plain.test",
+        "GET",
+        "/echo",
+        &[("connection", "x-team, x-hop"), ("x-hop", "1")],
+        "",
+    )
+    .await;
+    assert_eq!(reply.body["headers"]["x-team"], "a", "{:?}", reply.body);
+    assert!(reply.body["headers"].get("x-hop").is_none());
 
     // A plain HTTP target gets its own name in Host.
     let reply = send(env.http(), None, "plain.test", "GET", "/echo", &[], "").await;

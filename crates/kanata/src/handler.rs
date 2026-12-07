@@ -174,6 +174,7 @@ pub async fn handle(ctx: Arc<ConnCtx>, req: Request<Incoming>) -> Response<Body>
     // Header changes apply before planning, so that placeholders are checked and values written
     // in the request that is sent; rules matched the request as the client sent it.
     let mut headers = headers.clone();
+    headers::drop_connection_named(&mut headers);
     eval::apply_changes(&verdict, &mut headers);
     let head = Head {
         headers: &headers,
