@@ -317,7 +317,11 @@ appears as it is spelled (percent-encoded or JSON-escaped forms are not masked).
   where it is not bound, say) are logged with it too.
 - When the body is inspected anyway (the client holds placeholders), the start of what was read is
   logged. Otherwise it is read only up to `log.body_max`, and not inspected; the rest goes on as it
-  comes. Logging never changes what is injected or refused.
+  comes. Logging never changes what is injected or refused, but reading does change forwarding
+  as inspection does: a body of unknown length is held until `log.body_max` bytes arrive or it
+  pauses for `limits.body_idle` (a streaming upload starts late by up to that), a small one is
+  sent with a length, and a body that stops arriving is answered by kanata (408) rather than
+  forwarded.
 - Bodies are written to the request log only: records kept in memory for `GET /v1/logs` and
   streamed to followers keep `bytes` and `truncated` without the bytes.
 - Requests a rewrite rule owns (credential endpoints) are never logged, and a `log_body` allow
