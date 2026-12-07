@@ -463,6 +463,8 @@ pub struct Logger {
     per_client: usize,
     seq: AtomicU64,
     follow: broadcast::Sender<Arc<Record>>,
+    /// Every record is also exported here (`log.otlp`).
+    otlp: Option<crate::otlp::Otlp>,
 }
 
 /// The current time as RFC 3339 with milliseconds.
@@ -508,7 +510,30 @@ impl Logger {
             per_client,
             seq: AtomicU64::new(1),
             follow: broadcast::Sender::new(1024),
+            otlp: None,
         })
+    }
+
+    /// Exports every record to an OTLP collector as well.
+    pub fn with_otlp(mut self, otlp: crate::otlp::Otlp) -> Self {
+        self.otlp = Some(otlp);
+        self
+    }
+
+    /// The OTLP export counters as Prometheus text (nothing without export).
+    pub fn render_otlp(&self, out: &mut String) {
+        if let Some(otlp) = &self.otlp {
+            otlp.render(out);
+        }
+    }
+
+    /// Sends a line, as written to a log, to the OTLP collector.
+    fn export(&self, line: &[u8]) {
+        if let Some(otlp) = &self.otlp
+            && let Ok(value) = serde_json::from_slice::<serde_json::Value>(line)
+        {
+            otlp.send(crate::otlp::record(&value));
+        }
     }
 
     /// A logger that keeps records in memory only (for tests).
@@ -529,6 +554,7 @@ impl Logger {
             event,
         });
         if let Ok(mut line) = serde_json::to_vec(&*record) {
+            self.export(&line);
             line.push(b'\n');
             self.requests.lock().expect("lock").write_line(&line);
         }
@@ -576,6 +602,7 @@ impl Logger {
             ts: now_rfc3339(),
             audit: &audit,
         }) {
+            self.export(&line);
             line.push(b'\n');
             self.audit.lock().expect("lock").write_line(&line);
         }

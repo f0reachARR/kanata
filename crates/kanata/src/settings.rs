@@ -251,6 +251,59 @@ pub struct Log {
     pub memory: usize,
     /// Bytes of a request body captured by `log_body` (at most `limits.body_scan`).
     pub body_max: usize,
+    /// Export every record to an OpenTelemetry collector as well.
+    pub otlp: Option<Otlp>,
+}
+
+/// OTLP log export (`[log.otlp]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Otlp {
+    /// `https://host:port` or `http://host:port` (for HTTP, `/v1/logs` is appended unless the
+    /// URL already has a path).
+    pub endpoint: String,
+    #[serde(default)]
+    pub protocol: OtlpProtocol,
+    /// Headers sent with every export (authentication), each read from an environment variable
+    /// or a file at start.
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, ValueFrom>,
+    /// Extra CA certificates (PEM) for an `https://` endpoint.
+    #[serde(default)]
+    pub ca: Option<PathBuf>,
+    #[serde(default = "default_service_name")]
+    pub service_name: String,
+    /// Resource attributes added to every record.
+    #[serde(default)]
+    pub resource: std::collections::BTreeMap<String, String>,
+    /// Records waiting to be sent; beyond it, records are dropped for OTLP (and counted).
+    #[serde(default = "default_otlp_queue")]
+    pub queue: usize,
+}
+
+fn default_service_name() -> String {
+    "kanata".into()
+}
+
+fn default_otlp_queue() -> usize {
+    2048
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OtlpProtocol {
+    #[default]
+    #[serde(rename = "grpc")]
+    Grpc,
+    #[serde(rename = "http/protobuf")]
+    HttpProtobuf,
+}
+
+/// A value read at start, from an environment variable or a file (kept out of the settings).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "lowercase")]
+pub enum ValueFrom {
+    Env(String),
+    File(PathBuf),
 }
 
 impl Default for Log {
@@ -260,6 +313,7 @@ impl Default for Log {
             audit: None,
             memory: 1000,
             body_max: 16 * 1024,
+            otlp: None,
         }
     }
 }
@@ -380,6 +434,14 @@ impl Settings {
             && !matches!(range6, IpNet::V6(r) if r.prefix_len() <= 126)
         {
             anyhow::bail!("dns.range6 must be an IPv6 range of /126 or larger");
+        }
+        if let Some(otlp) = &self.log.otlp {
+            if !(otlp.endpoint.starts_with("https://") || otlp.endpoint.starts_with("http://")) {
+                anyhow::bail!("log.otlp.endpoint must be an http:// or https:// URL");
+            }
+            if otlp.queue == 0 {
+                anyhow::bail!("log.otlp.queue must be 1 or more");
+            }
         }
         let l = &self.limits;
         for (name, rate, burst, concurrency) in [
@@ -516,6 +578,30 @@ to = "unix:/run/chloe/ask.sock"
         );
         assert_eq!(s.log.memory, 1000);
         assert_eq!(s.admin.socket, Path::new(DEFAULT_ADMIN_SOCKET));
+    }
+
+    #[test]
+    fn otlp_settings() {
+        let s: Settings = toml::from_str(
+            "state_dir = \"/x\"\n[log.otlp]\nendpoint = \"https://otel:4317\"\n\
+             headers = { authorization = { env = \"OTLP_AUTH\" } }",
+        )
+        .unwrap();
+        s.check().unwrap();
+        let otlp = s.log.otlp.unwrap();
+        assert_eq!(otlp.protocol, OtlpProtocol::Grpc);
+        assert_eq!(otlp.service_name, "kanata");
+        assert_eq!(otlp.queue, 2048);
+        assert!(matches!(&otlp.headers["authorization"], ValueFrom::Env(v) if v == "OTLP_AUTH"));
+        let s: Settings =
+            toml::from_str("state_dir = \"/x\"\n[log.otlp]\nendpoint = \"otel:4317\"").unwrap();
+        assert!(s.check().is_err());
+        assert!(
+            toml::from_str::<Settings>(
+                "state_dir = \"/x\"\n[log.otlp]\nendpoint = \"http://o\"\nprotocol = \"http/json\""
+            )
+            .is_err()
+        );
     }
 
     #[test]

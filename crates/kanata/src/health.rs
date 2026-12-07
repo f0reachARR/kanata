@@ -28,8 +28,11 @@ pub async fn readyz(State(app): State<Arc<App>>) -> (StatusCode, &'static str) {
 
 pub async fn metrics(State(app): State<Arc<App>>) -> String {
     let snapshot = app.snapshot();
-    app.metrics
-        .render(snapshot.clients.len(), &app.conns.count_by_kind())
+    let mut out = app
+        .metrics
+        .render(snapshot.clients.len(), &app.conns.count_by_kind());
+    app.logger.render_otlp(&mut out);
+    out
 }
 
 pub async fn serve(app: Arc<App>, listener: tokio::net::TcpListener) {

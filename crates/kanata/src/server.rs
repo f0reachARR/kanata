@@ -67,11 +67,15 @@ pub async fn start(settings: Settings) -> Result<Running> {
         .with_context(|| format!("create {}", settings.state_dir.display()))?;
     let store: Arc<dyn kanata_store::Store> = Arc::new(SqliteStore::open(&settings.store_path())?);
     let ca = Arc::new(ca::Ca::load(&settings.ca, &settings.state_dir)?);
-    let logger = Arc::new(log::Logger::open(
+    let mut logger = log::Logger::open(
         settings.log.file.as_ref(),
         settings.log.audit.as_ref(),
         settings.log.memory,
-    )?);
+    )?;
+    if let Some(otlp) = &settings.log.otlp {
+        logger = logger.with_otlp(crate::otlp::Otlp::start(otlp).context("log.otlp")?);
+    }
+    let logger = Arc::new(logger);
     let upstream = upstream::Upstream::new(&settings)?;
     let fake_ip = (settings.dns.mode == kanata_policy::DnsMode::FakeIp).then(|| {
         Arc::new(dns::FakeIp::new(

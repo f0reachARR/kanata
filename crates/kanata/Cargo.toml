@@ -27,6 +27,9 @@ ipnet = "2.12.3"
 kanata-policy.workspace = true
 kanata-secrets.workspace = true
 kanata-store.workspace = true
+opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic", "logs"] }
+prost = "0.14.6"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
 nix = { version = "0.32.0", features = ["socket", "net", "signal", "user", "hostname", "fs"] }
 rand = "0.9"
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem", "crypto", "x509-parser"] }
@@ -40,6 +43,7 @@ time = "0.3.55"
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
+tonic = { version = "0.14.9", default-features = false, features = ["transport", "channel", "codegen", "tls-ring", "tls-webpki-roots"] }
 toml = "1.2.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
