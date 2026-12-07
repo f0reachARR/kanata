@@ -96,13 +96,24 @@ hosts = ["registry.test"]
 header = "x-carry"
 via_routes = true
 
+[rulesets.setter.slots.key]
+placeholder = "setter-{id}"
+[[rulesets.setter.inject]]
+slot = "key"
+hosts = ["localhost"]
+paths = ["/cache/set/**"]
+header = "x-cache-auth"
+mode = "set"
+allow_private = true
+
 [profiles.p]
-rulesets = ["guard", "api", "broken", "routes", "carry"]
+rulesets = ["guard", "api", "broken", "routes", "carry", "setter"]
 hint = "ask for {host}"
 [profiles.p.secrets]
 "api.key" = "key"
 "broken.key" = "missing"
 "carry.key" = "key"
+"setter.key" = "key"
 
 [[clients]]
 name = "me"
@@ -308,6 +319,24 @@ async fn sends_routed_requests_to_their_target() {
     assert_eq!(claims.origin, "https://registry.test");
     assert!(claims.scope.is_some());
     assert_eq!(claims.inj, ["header:x-carry"]);
+    // A header set for the target moves the others: `inj` still names the carried one.
+    let reply = send(
+        env.https(),
+        Some(&ca),
+        "registry.test",
+        "GET",
+        "/set/x",
+        &[
+            ("x-cache-auth", "dummy"),
+            ("x-carry", &carry),
+            ("cookie", "own"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    assert_eq!(reply.body["headers"]["x-cache-auth"], REAL);
+    assert_eq!(verify(&reply, "/set/x").inj, ["header:x-carry"]);
     // A value injected for the target itself is not the origin's: no scope.
     let reply = send(
         env.https(),
