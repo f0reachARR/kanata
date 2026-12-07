@@ -164,6 +164,7 @@ impl Owned {
                 .cloned()
                 .collect(),
             body: self.body.clone(),
+            body_omitted: false,
         }
     }
 
@@ -496,6 +497,7 @@ mod tests {
             url: url.into(),
             headers: vec![],
             body: vec![],
+            body_omitted: false,
         }
     }
 

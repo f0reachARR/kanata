@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use kanata_policy::compile::CompiledBroker;
-use kanata_policy::config::BrokerChange;
+use kanata_policy::config::{BrokerBody, BrokerChange};
 use kanata_policy::eval::BlockReason;
 use kanata_secrets::{
     FetchError, HttpAnswer, HttpRequestMessage, Outcome, ResolveRequest, RewriteCall, RewriteKind,
@@ -42,17 +42,21 @@ pub(super) async fn run(
     p: &Planned,
     w: &mut Written,
 ) -> Result<Brokered, Failure> {
-    let body: Vec<u8> = match (&w.body, &p.body) {
-        (Some(changed), _) => changed.clone(),
-        (None, RequestBody::Read(crate::body::ReadBody::Complete(b, _))) => b.to_vec(),
-        (None, RequestBody::Read(crate::body::ReadBody::Empty)) => Vec::new(),
-        // The broker gets the whole request or nothing.
+    let (body, omitted): (Vec<u8>, bool) = match (&w.body, &p.body) {
+        (Some(changed), _) => (changed.clone(), false),
+        (None, RequestBody::Read(crate::body::ReadBody::Complete(b, _))) => (b.to_vec(), false),
+        (None, RequestBody::Read(crate::body::ReadBody::Empty)) => (Vec::new(), false),
+        // A body that was not read: the broker is told so (`if-read`) and the body goes on as
+        // the client sent it, or the request is refused.
         (None, RequestBody::Read(crate::body::ReadBody::TooLarge(..)) | RequestBody::Unread(_)) => {
-            return Err(Failure {
-                reason: BlockReason::RewriteRequired,
-                status: 403,
-                error: "the body is too large or still streaming for the broker".into(),
-            });
+            if broker.body != BrokerBody::IfRead {
+                return Err(Failure {
+                    reason: BlockReason::RewriteRequired,
+                    status: 403,
+                    error: "the body is too large or still streaming for the broker".into(),
+                });
+            }
+            (Vec::new(), true)
         }
     };
     let values = match slot_values(app, broker, p).await? {
@@ -71,6 +75,7 @@ pub(super) async fn run(
         url: format!("https://{authority}{}", w.path_and_query),
         headers: headers.clone(),
         body: body.clone(),
+        body_omitted: omitted,
     };
     let call = RewriteCall {
         reference: String::new(),
@@ -112,6 +117,11 @@ pub(super) async fn run(
             "the broker changed the query, which its rule does not let it",
         ));
     }
+    if omitted && !rewritten.body.is_empty() {
+        return Err(Failure::failed(
+            "the broker returned a body for a request whose body it did not get",
+        ));
+    }
     if rewritten.body != body && !broker.may(BrokerChange::Body) {
         return Err(Failure::failed(
             "the broker changed the body, which its rule does not let it",
@@ -133,10 +143,15 @@ pub(super) async fn run(
         ));
     }
     // What the broker never sees goes on as it was (framing headers are kanata's).
+    // An omitted body goes on as the client sent it, so its framing stays the client's too.
     let mut kept: Vec<(String, Vec<u8>)> = w
         .headers
         .iter()
-        .filter(|(n, _)| kept_from_broker(n) && !BROKER_DROPPED.contains(&n.as_str()))
+        .filter(|(n, _)| {
+            kept_from_broker(n)
+                && (!BROKER_DROPPED.contains(&n.as_str())
+                    || omitted && (n == "content-length" || n == "trailer"))
+        })
         .cloned()
         .collect();
     if let Some(encoding) = w.headers.iter().find(|(n, _)| n == "content-encoding") {
@@ -145,8 +160,10 @@ pub(super) async fn run(
     kept.extend(new_headers);
     w.headers = kept;
     w.path_and_query = rest.to_string();
-    // The body is whole: sent with its length, as the broker saw it.
-    w.body = Some(rewritten.body);
+    // A whole body is sent with its length, as the broker saw it; an omitted one is left alone.
+    if !omitted {
+        w.body = Some(rewritten.body);
+    }
     // A request that cannot be built from what the broker returned is the broker's failure.
     w.brokered = true;
     Ok(Brokered::Send)

@@ -79,6 +79,7 @@ impl Broker {
                     url: request.url.replace("/oauth/token", "/oauth/other"),
                     headers: vec![],
                     body: request.body,
+                    body_omitted: false,
                 })),
             };
         }
@@ -109,6 +110,7 @@ impl Broker {
                     value: b"application/x-www-form-urlencoded".to_vec(),
                 }],
                 body: body.into_bytes(),
+                body_omitted: false,
             })),
         }
     }

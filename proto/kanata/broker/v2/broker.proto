@@ -91,6 +91,11 @@ message HttpRequest {
   string url = 2;
   repeated Header headers = 3;
   bytes body = 4;
+  // Broker rules with `body = "if-read"` only: the body was not read (larger than kanata's
+  // limit, or still streaming), so `body` is empty and the body goes to the upstream as the
+  // client sent it. The broker returns an empty `body`; the framing headers
+  // (`content-length`, `content-encoding`) stay the client's. Ignored in answers.
+  bool body_omitted = 5;
 }
 
 message HttpResponse {

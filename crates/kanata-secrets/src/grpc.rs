@@ -184,6 +184,8 @@ fn request_in(request: pb::HttpRequest) -> Result<HttpRequestMessage, FetchError
         url: request.url,
         headers,
         body: request.body,
+        // kanata decides whether a body was omitted, not the broker.
+        body_omitted: false,
     })
 }
 
@@ -196,6 +198,7 @@ impl Provider for GrpcProvider {
                 method: r.method,
                 url: r.url,
                 body: r.body,
+                body_omitted: r.body_omitted,
             }),
             RewriteMessage::Response(r) => {
                 pb::rewrite_request::Message::Response(pb::HttpResponse {

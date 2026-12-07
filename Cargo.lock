@@ -1573,6 +1573,8 @@ dependencies = [
  "anyhow",
  "arc-swap",
  "async-trait",
+ "aws-credential-types",
+ "aws-sigv4",
  "axum",
  "base64 0.23.1",
  "bytes",

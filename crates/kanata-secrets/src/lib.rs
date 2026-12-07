@@ -130,6 +130,9 @@ pub struct HttpRequestMessage {
     pub url: String,
     pub headers: Vec<(String, Vec<u8>)>,
     pub body: Vec<u8>,
+    /// The body was not read and goes to the upstream as the client sent it (broker rules with
+    /// `body = "if-read"`); `body` is empty.
+    pub body_omitted: bool,
 }
 
 /// The message of a rewrite step.
@@ -205,6 +208,7 @@ impl fmt::Debug for HttpRequestMessage {
                 &self.headers.iter().map(|(n, _)| n).collect::<Vec<_>>(),
             )
             .field("body_len", &self.body.len())
+            .field("body_omitted", &self.body_omitted)
             .finish()
     }
 }
