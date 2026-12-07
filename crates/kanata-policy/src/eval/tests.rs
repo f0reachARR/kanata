@@ -1341,6 +1341,31 @@ fn denies_and_restricts_without_ports_apply_on_every_port() {
 }
 
 #[test]
+fn denies_without_ports_do_not_open_connections() {
+    let e = testutil::effective(STACKED, &settings(), "c");
+    // Only rules naming the port decide on the connection.
+    assert_eq!(e.connection(Some("api.example"), 8443), Connection::Http);
+    assert_eq!(
+        e.connection(Some("api.example"), 5432),
+        Connection::Blocked(Blocked::new(BlockReason::NotAllowed))
+    );
+    // A relay on a host with such a deny overlaps it.
+    let config = STACKED.replace(
+        "[profiles.p]",
+        "[[rulesets.guard.relay]]\nhosts = [\"api.example\"]\nports = [22]\nmode = \"tunnel\"\n[profiles.p]",
+    );
+    let report = crate::compile::compile(&Config::from_toml(&config).unwrap(), &settings()).1;
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|i| i.code.as_str() == "connection-rule-overlap"),
+        "{:?}",
+        report.errors
+    );
+}
+
+#[test]
 fn restrict_denies_what_it_does_not_name() {
     assert_eq!(stacked("GET", "files.example", "/pub/a"), Ok(None));
     assert_eq!(
