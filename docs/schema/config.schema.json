@@ -402,6 +402,10 @@
               "type": "null"
             }
           ]
+        },
+        "log_body": {
+          "description": "Write the body the client sent (up to `log.body_max`, placeholders masked) into the\nrequest log. Never for requests a rewrite rule owns.",
+          "type": "boolean"
         }
       },
       "additionalProperties": false,

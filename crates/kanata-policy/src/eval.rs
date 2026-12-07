@@ -284,6 +284,12 @@ pub struct Verdict<'e> {
 }
 
 impl Verdict<'_> {
+    /// Whether the body the client sent is written into the request log: a matching allow has
+    /// `log_body`, and no rewrite rule owns the request.
+    pub fn log_body(&self) -> bool {
+        self.rewrite.is_none() && self.matched.iter().any(|r| r.log_body)
+    }
+
     pub fn rule_id(&self) -> Option<&str> {
         self.rule.map(|r| r.id.as_str())
     }

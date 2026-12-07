@@ -1423,6 +1423,10 @@
               }
             ],
             "description": "Answer the requests with this response instead of sending them."
+          },
+          "log_body": {
+            "type": "boolean",
+            "description": "Write the body the client sent (up to `log.body_max`, placeholders masked) into the\nrequest log. Never for requests a rewrite rule owns."
           }
         },
         "required": [
@@ -2259,6 +2263,7 @@
           "invalid-route",
           "invalid-slot",
           "invalid-slot-key",
+          "log-body-rewrite",
           "invalid-status",
           "missing-field",
           "nested-client-delete",

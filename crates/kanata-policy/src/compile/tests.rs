@@ -969,3 +969,44 @@ fn validates_header_lists() {
     // Without methods, paths or headers a restrict rule says nothing.
     fails_with(&base(""), "invalid-field");
 }
+
+#[test]
+fn log_body_never_meets_rewrite_rules() {
+    let text = |paths: &str| {
+        format!(
+            r#"
+api_version = "v1"
+[secret_sources.b]
+type = "grpc"
+endpoint = "unix:/run/broker.sock"
+[secrets.s]
+source = "b"
+ref = "session"
+[rulesets.o.slots.session]
+fields = {{ access_token = "at-{{id}}", refresh_token = "rt-{{id}}" }}
+[[rulesets.o.rewrite]]
+name = "token"
+kind = "exchange"
+slot = "session"
+hosts = ["idp.example"]
+paths = ["/oauth/token"]
+[rulesets.log]
+[[rulesets.log.allow]]
+hosts = ["idp.example"]
+{paths}
+log_body = true
+[profiles.p]
+rulesets = ["o", "log"]
+secrets = {{ "o.session" = "s" }}
+[[clients]]
+name = "c"
+source = "10.0.0.1"
+profile = "p"
+"#
+        )
+    };
+    fails_with(&text(""), "log-body-rewrite");
+    let (snap, _) = ok(&text("paths = [\"/api/**\"]"));
+    let e = &snap.client("c").unwrap().effective;
+    assert!(e.rules.iter().any(|r| r.log_body));
+}

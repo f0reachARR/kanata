@@ -155,6 +155,9 @@ pub struct CompiledRule {
     /// A fixed response instead of sending the request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub respond: Option<crate::config::Respond>,
+    /// Allow rules: the body the client sent is written into the request log.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub log_body: bool,
     /// Restrict rules: the client's headers kept on the hosts (lower case; a trailing `*` is a
     /// prefix). Other headers the client sent are removed.
     #[serde(skip_serializing_if = "Option::is_none")]

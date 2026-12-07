@@ -452,6 +452,10 @@ pub struct AllowRule {
     /// Answer the requests with this response instead of sending them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub respond: Option<Respond>,
+    /// Write the body the client sent (up to `log.body_max`, placeholders masked) into the
+    /// request log. Never for requests a rewrite rule owns.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub log_body: bool,
 }
 
 /// Header changes of an allow rule: constants only.

@@ -239,6 +239,7 @@ fn compile_rules(rs_name: &str, rs: &crate::config::Ruleset) -> Vec<CompiledRule
             remove: h.remove.iter().map(|k| k.to_ascii_lowercase()).collect(),
         });
         rule.respond = r.respond.clone();
+        rule.log_body = r.log_body;
         out.push(rule);
     }
     out
@@ -276,6 +277,7 @@ fn manual_rule(
         route: None,
         headers: None,
         respond: None,
+        log_body: false,
         keep_headers: None,
         ineffective: false,
         path_patterns: paths.iter().map(|p| path::pattern(p)).collect(),
@@ -356,6 +358,7 @@ fn derived_allow(
         route: None,
         headers: None,
         respond: None,
+        log_body: false,
         keep_headers: None,
         ineffective: false,
         path_patterns: paths.1.to_vec(),

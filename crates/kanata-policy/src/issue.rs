@@ -31,6 +31,7 @@ crate::labels! {
         InvalidRoute = "invalid-route",
         InvalidSlot = "invalid-slot",
         InvalidSlotKey = "invalid-slot-key",
+        LogBodyRewrite = "log-body-rewrite",
         InvalidStatus = "invalid-status",
         MissingField = "missing-field",
         NestedClientDelete = "nested-client-delete",
