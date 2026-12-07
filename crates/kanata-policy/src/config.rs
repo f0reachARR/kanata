@@ -527,8 +527,10 @@ pub struct RestrictRule {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
     /// The client's request headers that may go to the hosts: names, or prefixes ending in `*`.
-    /// Every other header the client sent is removed (framing, hop-by-hop, `content-encoding`,
-    /// `sec-websocket-*` and headers written by the client's inject rules are always kept).
+    /// Every other header the client sent is removed. Always kept: framing, hop-by-hop,
+    /// `trailer`, `content-encoding`, `sec-websocket-*`, and what the client's inject rules for
+    /// the host read (the header they write, their keys' headers, `content-type` for body keys or
+    /// body injection).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headers: Option<Vec<String>>,
 }

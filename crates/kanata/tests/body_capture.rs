@@ -124,6 +124,27 @@ async fn logs_bodies_of_matching_allows_only() {
         .await;
     let records = env.records("/logged/gzip");
     assert_eq!(records[0]["body"]["skipped"], "compressed");
+    // Also when `Connection` names the header away, and not for `identity`.
+    env.post(
+        "/logged/named",
+        &[
+            ("content-encoding", "gzip"),
+            ("connection", "content-encoding"),
+        ],
+        "xx",
+    )
+    .await;
+    assert_eq!(
+        env.records("/logged/named")[0]["body"]["skipped"],
+        "compressed"
+    );
+    env.post(
+        "/logged/identity",
+        &[("content-encoding", "identity")],
+        "plain",
+    )
+    .await;
+    assert_eq!(env.records("/logged/identity")[0]["body"]["text"], "plain");
 
     // Other paths are not logged.
     env.post("/other", &[], "secret-ish").await;

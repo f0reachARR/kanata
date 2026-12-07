@@ -179,6 +179,11 @@ pub async fn handle(ctx: Arc<ConnCtx>, req: Request<Incoming>) -> Response<Body>
     }
     // Header changes apply before planning, so that placeholders are checked and values written
     // in the request that is sent; rules matched the request as the client sent it.
+    // Whether the body as the client sent it is encoded (before `Connection` can name the header
+    // away), for logging it.
+    let encoded = headers
+        .iter()
+        .any(|(n, v)| n == "content-encoding" && !v.trim_ascii().eq_ignore_ascii_case(b"identity"));
     let mut headers = headers.clone();
     headers::drop_connection_named(&mut headers);
     // Header lists of restrict rules filter what the client sent, before anything is written.
@@ -242,7 +247,7 @@ pub async fn handle(ctx: Arc<ConnCtx>, req: Request<Incoming>) -> Response<Body>
     };
     if capture {
         let max = app.settings.log.body_max.min(app.settings.limits.body_scan);
-        record.body = captured(max, &headers, &body, &placeholders);
+        record.body = captured(max, encoded, &body, &placeholders);
     }
     let plan = match effective.plan(&head, &verdict, view, &placeholders) {
         Ok(p) => p,
@@ -566,12 +571,12 @@ async fn read_body(
 /// compressed body is not captured.
 fn captured(
     max: usize,
-    headers: &[(String, Vec<u8>)],
+    encoded: bool,
     body: &RequestBody,
     placeholders: &[eval::Placeholder],
 ) -> Option<crate::log::CapturedBody> {
     use crate::log::CapturedBody;
-    if headers.iter().any(|(n, _)| n == "content-encoding") {
+    if encoded {
         return Some(CapturedBody::skipped("compressed"));
     }
     match body {
@@ -587,7 +592,8 @@ fn captured(
                 .max()
                 .unwrap_or(0);
             let need = max.saturating_mul(4).saturating_add(longest);
-            let mut read = Vec::with_capacity(need.min(1 << 20));
+            let total: usize = prefix.iter().map(|c| c.len()).sum();
+            let mut read = Vec::with_capacity(need.min(total));
             for chunk in prefix {
                 if read.len() >= need {
                     break;

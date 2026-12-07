@@ -291,7 +291,8 @@ matching allow) and every matching allow in `rules`.
 
 A restrict rule with `headers` removes every header the client sent that the list does not name,
 before the request goes to its hosts. It is a guard: it does not allow the hosts, and other
-rulesets cannot widen it.
+rulesets cannot widen it for requests that name its hosts (a route from another host is not
+filtered, see below).
 
 ```toml
 [[rulesets.openai-guard.restrict]]
@@ -306,11 +307,12 @@ headers = ["authorization", "content-type", "accept", "user-agent", "openai-*"]
   it does not name, so restrict rules with different `paths` on one host cannot give per-path
   lists. With only `headers`, a restrict rule blocks nothing.
 - Always kept, and refused in a list (`forbidden-header`): `host`, `content-length`,
-  `transfer-encoding`, `content-encoding`, hop-by-hop headers and `sec-websocket-*`. What the
-  client's inject rules for the request's host (or its route's target) read is kept too: the
-  header they write (so that a placeholder in it can be replaced), the headers their `keys` come
-  from, and `content-type` when they take `body_json` keys or write into the body. Listing them is
-  allowed.
+  `transfer-encoding`, `trailer`, `content-encoding`, hop-by-hop headers and `sec-websocket-*`.
+  What the client's inject rules for the request's host (or its route's target) read is kept too:
+  the header they write (so that a placeholder in it can be replaced), the headers their `keys`
+  come from, and `content-type` when they take `body_json` keys or write into the body. Listing
+  them is allowed. These are matched by host only: on every path, port and method of the host,
+  whatever value the client sends in them passes.
 - Lists filter what the client sent, before header changes, injection and broker rules: what
   rules set, injected values and what a broker writes are never removed. They apply in monitor
   mode too, like header changes.
@@ -335,7 +337,8 @@ paths = ["/v1/messages"]
 log_body = true
 ```
 
-The first record of a request that a `log_body` allow matches has `body`: the body **as the
+The first record of a request that a `log_body` allow matches has `body` (unless the body is
+empty, a `respond` rule answers, or the request is refused before its body is read): the body **as the
 client sent it** (before injection, header changes or brokers), up to `log.body_max` bytes, with
 each of the client's placeholders replaced by `<placeholder:<ruleset>.<slot>[.<field>]>` where it
 appears as it is spelled (percent-encoded or JSON-escaped forms are not masked).
@@ -344,8 +347,8 @@ appears as it is spelled (percent-encoded or JSON-escaped forms are not masked).
 "body": { "text": "{\"model\":...", "bytes": 16384, "truncated": true }
 ```
 
-- UTF-8 is logged as `text`, anything else as `base64`. A body with `content-encoding` is not
-  logged (`"skipped": "compressed"`). Requests refused after the body was read (a placeholder sent
+- UTF-8 is logged as `text`, anything else as `base64`. A body the client sent with a
+  `content-encoding` other than `identity` is not logged (`"skipped": "compressed"`). Requests refused after the body was read (a placeholder sent
   where it is not bound, say) are logged with it too.
 - When the body is inspected anyway (the client holds placeholders), the start of what was read is
   logged. Otherwise it is read only up to `log.body_max`, and not inspected; the rest goes on as it
@@ -582,7 +585,7 @@ may_change = ["headers"]      # also "query", "body"
 | `name`, `source`, `slots`, `hosts` | Required |
 | `ports`, `paths` | Where the request is sent (a route's target for a routed request); ports default to 443, TLS only |
 | `may_change` | What the broker may change: `headers` (default), `query`, `body`. Method, scheme, host, port and path never change |
-| `body` | `required` (default): the broker gets the whole body, and a body over `limits.body_scan` or still streaming is refused (`rewrite-required`). `if-read`: such a body is not given to the broker (it is told so, `body_omitted`) and goes to the upstream as the client sent it, with the client's `content-length` and `content-encoding`; `may_change` may then not contain `body` |
+| `body` | `required` (default): the broker gets the whole body, and a body over `limits.body_scan` or still streaming is refused (`rewrite-required`). `if-read`: such a body is not given to the broker (it is told so, `body_omitted`) and goes to the upstream as the client sent it, with the client's `content-length` and `content-encoding`; `may_change` may then not contain `body`. An allow with `on_unscannable = "block"` still refuses such a body from a client holding placeholders (with `placeholders = true` it always does) before the broker is reached |
 | `placeholders` | `true`: the slots issue placeholders (with their `hints`), which may go to the rule's hosts, like an inject rule's (any port, path or method of those hosts; elsewhere `placeholder-to-unbound-host`) |
 
 The broker gets the request as it will be sent (method, URL, headers without hop-by-hop,
