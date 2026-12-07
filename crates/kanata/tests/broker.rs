@@ -950,6 +950,15 @@ async fn broker_rules_get_values_and_change_what_they_may() {
             .ends_with("/brokered/a?x=1")
     );
     assert_eq!(reply.body["body"], "payload");
+    // Naming the broker's header in `Connection` does not strip it.
+    let reply = env
+        .https("POST", "/brokered/a", &[("connection", "x-signature")], "p")
+        .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    assert_eq!(
+        reply.body["headers"]["x-signature"],
+        format!("sig({TOKEN}|)")
+    );
     // The broker may answer instead.
     let reply = env.https("GET", "/brokered/answer", &[], "").await;
     assert_eq!(reply.status, 403);
