@@ -85,6 +85,14 @@ hosts = ["plain.test"]
 route = { to = "http://127.0.0.1/mirror", allow_private = true }
 headers = { set = { "x-team" = "a" }, remove = ["cookie"] }
 [[rulesets.routes.allow]]
+name = "stripped"
+hosts = ["strip.test"]
+route = { to = "http://127.0.0.1/strip", allow_private = true }
+headers = { set = { "x-team" = "a" } }
+[[rulesets.routes.restrict]]
+hosts = ["strip.test"]
+headers = ["accept", "x-keep-*"]
+[[rulesets.routes.allow]]
 hosts = ["old.test"]
 respond = { status = 301, headers = { location = "https://registry.test/" }, body = "moved" }
 [[rulesets.routes.allow]]
@@ -972,4 +980,43 @@ async fn inspects_bodies_with_a_length_that_pause() {
     conn.read_to_string(&mut out).await.unwrap();
     // 127.0.0.1 is not where the placeholder is injected.
     assert!(out.contains("placeholder-to-unbound-host"), "{out}");
+}
+
+/// A restrict rule's header list removes the other headers the client sent; headers set by
+/// rules are kept, and the record names what was removed.
+#[tokio::test]
+async fn removes_headers_a_restrict_rule_does_not_keep() {
+    let env = start().await;
+    let reply = send(
+        env.http(),
+        None,
+        "strip.test",
+        "GET",
+        "/echo",
+        &[
+            ("accept", "*/*"),
+            ("x-keep-me", "1"),
+            ("cookie", "a=b"),
+            ("x-forwarded-for", "10.0.0.9"),
+            ("x-team", "client"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    let headers = &reply.body["headers"];
+    assert_eq!(headers["accept"], "*/*");
+    assert_eq!(headers["x-keep-me"], "1");
+    assert_eq!(headers["x-team"], "a");
+    assert!(headers.get("cookie").is_none(), "{headers}");
+    assert!(headers.get("x-forwarded-for").is_none(), "{headers}");
+    let log = std::fs::read_to_string(env.dir.path().join("requests.jsonl")).unwrap();
+    let record = log
+        .lines()
+        .find(|l| l.contains("strip.test"))
+        .expect("a record");
+    assert!(
+        record.contains(r#""stripped_headers":["cookie","x-forwarded-for","x-team"]"#),
+        "{record}"
+    );
 }

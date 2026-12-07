@@ -181,6 +181,8 @@ pub async fn handle(ctx: Arc<ConnCtx>, req: Request<Incoming>) -> Response<Body>
     // in the request that is sent; rules matched the request as the client sent it.
     let mut headers = headers.clone();
     headers::drop_connection_named(&mut headers);
+    // Header lists of restrict rules filter what the client sent, before anything is written.
+    record.stripped_headers = effective.strip_headers(&verdict, &head, &mut headers);
     eval::apply_changes(&verdict, &mut headers);
     let head = Head {
         headers: &headers,

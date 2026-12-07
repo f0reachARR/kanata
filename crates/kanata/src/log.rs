@@ -201,6 +201,9 @@ pub struct RequestRecord {
     /// Keys that could not be taken out, as `rule:key:reason`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub key_notes: Vec<String>,
+    /// Headers the client sent that a restrict rule's header list removed (names only).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stripped_headers: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]

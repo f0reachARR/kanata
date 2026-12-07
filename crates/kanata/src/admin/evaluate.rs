@@ -302,6 +302,10 @@ fn evaluation(
             .into();
     }
     let mut changed = req.headers.clone();
+    let stripped = effective.strip_headers(&verdict, &head, &mut changed);
+    if !stripped.is_empty() {
+        out["stripped_headers"] = json!(stripped);
+    }
     kanata_policy::eval::apply_changes(&verdict, &mut changed);
     let head = Head {
         headers: &changed,
