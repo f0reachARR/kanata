@@ -299,7 +299,8 @@ log_body = true
 
 The first record of a request that a `log_body` allow matches has `body`: the body **as the
 client sent it** (before injection, header changes or brokers), up to `log.body_max` bytes, with
-each of the client's placeholders replaced by `<placeholder:<ruleset>.<slot>[.<field>]>`.
+each of the client's placeholders replaced by `<placeholder:<ruleset>.<slot>[.<field>]>` where it
+appears as it is spelled (percent-encoded or JSON-escaped forms are not masked).
 
 ```json
 "body": { "text": "{\"model\":...", "bytes": 16384, "truncated": true }
