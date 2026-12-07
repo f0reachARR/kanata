@@ -182,6 +182,12 @@ path always fixed; added beside the `sign` and `exchange` rewrite kinds, which a
 scan for given values (with the destination fixed, values can only reach the rule's hosts). The
 protocol gained `KIND_TRANSFORM` and `RewriteRequest.values`.
 
+Brokers are trusted (decided after implementation): like the cache server, a broker is run by
+the operator and is responsible for what it writes. kanata keeps the destination fixed (so the
+reach is computed from the configuration, and a broker bug cannot send values elsewhere) and
+checks `may_change` as a guard against mistakes. It does not scrub values a broker wrote from
+responses, nor keep `inj` in step with headers a broker moved.
+
 ## Secret reach
 
 For each client, kanata computes where each secret's real value can go, from the configuration
@@ -353,7 +359,9 @@ Order:
 ## Open questions
 
 - Brokers: whether the path stays fixed, or may change with the decision checked again on the
-  request the broker returns.
+  request the broker returns. No use case found so far: signing schemes (HMAC, SigV4, OAuth 1.0a,
+  presigned URLs) change headers or the query only, and APIs with credentials in the path
+  (webhook URLs, bot tokens) are better served by inject rules writing into the path.
 - Whether routes need a path mapping beyond appending to a prefix (stripping a prefix). The
   first version only appends.
 - Whether lints and semantic diffs are wanted at all, which decides whether the SMT analysis

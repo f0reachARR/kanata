@@ -476,6 +476,16 @@ secrets of inject rules whose requests may reach the broker (directly or through
 rules do not make their slots issue placeholders; the existing `sign` and `exchange` rewrite
 kinds are unchanged.
 
+A broker is trusted: the operator runs it, and it gets real values. kanata keeps the request's
+destination fixed, so that where values go stays known from the configuration, and checks
+`may_change` against mistakes, not against a hostile broker. What the broker writes is its own
+responsibility: kanata does not look for the values it was given in the request, nor take them
+out of responses (an upstream that echoes a query with a real value in `Location` returns it to
+the client; a broker that writes values as they are, rather than signatures, keeps them out of
+such places). An assertion's `inj` says where kanata wrote carried values before the broker
+ran. A request that cannot be built from what the broker returned is the broker's failure
+(`rewrite-failed`); the upstream's failures stay the upstream's.
+
 ### Profiles
 
 ```toml
