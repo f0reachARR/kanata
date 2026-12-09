@@ -1,6 +1,7 @@
 //! The effective rules of a client or profile, and the checks that need them.
 
 use super::*;
+use crate::config::InjectMode;
 
 /// Builds the effective rules for a list of rulesets and slot assignments. The configuration must
 /// have been validated.
@@ -413,8 +414,11 @@ fn inject_target(inject: &crate::compile::CompiledInject) -> Option<(InjectIn, S
     }
 }
 
-/// Two active inject rules that may write the same header or parameter of the same request:
-/// the first in the order of rulesets writes, so the result depends on that order.
+/// Two active inject rules that may write the same header or parameter of the same request in a
+/// way that depends on the order of rulesets: a `set` header rule writes the header whatever the
+/// client sent, so it and any other rule on that header compete; two rules for the same slot and
+/// field compete for the same placeholder. Replace-mode rules of different slots each replace
+/// only their own placeholder, so they do not depend on the order.
 fn check_inject_overlaps(
     effective: &Effective,
     report: &mut Report,
@@ -426,7 +430,11 @@ fn check_inject_overlaps(
             continue;
         };
         for earlier in &injects[..j] {
-            let same_place = inject_target(earlier).as_ref() == Some(&target)
+            let competing = earlier.mode == InjectMode::Set
+                || later.mode == InjectMode::Set
+                || (earlier.slot == later.slot && earlier.field == later.field);
+            let same_place = competing
+                && inject_target(earlier).as_ref() == Some(&target)
                 && lists_overlap(&earlier.hosts, &later.hosts)
                 && earlier.ports.iter().any(|p| later.ports.contains(p))
                 && (earlier.methods.is_empty()
@@ -446,8 +454,8 @@ fn check_inject_overlaps(
                 Issue::new(
                     IssueCode::InjectOverlap,
                     format!(
-                        "inject rules {} and {} may write {what} {name} of the same request; {} \
-                         writes it, by the order of rulesets",
+                        "inject rules {} and {} may both write {what} {name} of the same request; \
+                         {} writes it, by the order of rulesets",
                         earlier.id, later.id, earlier.id
                     ),
                 )

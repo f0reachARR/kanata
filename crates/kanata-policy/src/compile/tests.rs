@@ -1033,6 +1033,7 @@ placeholder = "two-{id}"
 slot = "token"
 hosts = ["*.example.com"]
 header = "authorization"
+mode = "set"
 [profiles.p]
 rulesets = ["one", "two"]
 secrets = { "one.token" = "a", "two.token" = "b" }
@@ -1050,8 +1051,10 @@ fn inject_rules_writing_the_same_header_are_reported() {
     assert_eq!(overlap[0].rule.as_deref(), Some("two/inject/0"));
     assert_eq!(overlap[0].related_rule.as_deref(), Some("one/inject/0"));
     assert_eq!(overlap[0].profiles, vec!["p".to_string()]);
-    // Another header, another host or another port: nothing to report.
+    // Another header, another host or another port, or two replace-mode rules of different
+    // slots (each replaces only its own placeholder): nothing to report.
     for other in [
+        TWO_INJECTS.replace("mode = \"set\"\n", ""),
         TWO_INJECTS.replace("header = \"authorization\"", "header = \"x-other\""),
         TWO_INJECTS.replace(
             "hosts = [\"*.example.com\"]",
@@ -1068,6 +1071,16 @@ fn inject_rules_writing_the_same_header_are_reported() {
             "{other}"
         );
     }
+    // Two replace-mode rules of the same slot compete for its placeholder.
+    let same_slot = TWO_INJECTS.replace("mode = \"set\"\n", "").replace(
+        "[rulesets.two.slots.token]",
+        "[[rulesets.one.inject]]\nslot = \"token\"\nhosts = [\"*.example.com\"]\nheader = \"authorization\"\n[rulesets.two.slots.token]",
+    );
+    let (_, report) = ok(&same_slot);
+    assert!(
+        codes(&report.warnings).contains(&"inject-overlap"),
+        "{same_slot}"
+    );
 }
 
 #[test]

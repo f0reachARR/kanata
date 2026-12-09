@@ -173,3 +173,31 @@ async fn not_kept_when_turned_off() {
     let reply = admin.get("/v1/denials").await.unwrap();
     assert_eq!(reply.status, 404);
 }
+
+#[tokio::test]
+async fn long_paths_are_cut_and_gaps_show_what_the_limits_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let (running, admin) = start(dir.path(), "denials = 10\ndenials_per_client = 2").await;
+    let long = format!("/{}", "x".repeat(5000));
+    assert_eq!(get(&running, &long, &[]).await, 403);
+    let page = denials(&admin, 0, 1).await;
+    let path = page["records"][0]["record"]["path"].as_str().unwrap();
+    assert!(
+        path.len() <= 1024 + '…'.len_utf8() && path.ends_with('…'),
+        "{}",
+        path.len()
+    );
+    for i in 0..3 {
+        assert_eq!(get(&running, &format!("/no/{i}"), &[]).await, 403);
+        denials(&admin, i + 1, 1).await;
+    }
+    // Per client, the oldest went: the reader at 0 sees numbers start after a gap.
+    let page = denials(&admin, 0, 2).await;
+    let seqs: Vec<u64> = page["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["seq"].as_u64().unwrap())
+        .collect();
+    assert_eq!(seqs, [3, 4], "{page}");
+}

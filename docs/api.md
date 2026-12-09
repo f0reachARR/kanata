@@ -144,13 +144,21 @@ order:
 
 Unlike the request log and `GET /v1/logs`, nothing is dropped silently:
 
-- Numbers survive restarts and are never reused. A caller keeps `next` and asks with `after`
-  for the rest. `store` changes when the store is replaced (numbers start again): a caller that
-  sees another `store` starts from `after=0`.
-- `log.denials` and `log.denials_per_client` bound what is kept; the oldest go first. A caller
-  whose cursor is before `oldest - 1` missed those.
+- Numbers survive restarts, are never reused and are consecutive as assigned. A caller keeps
+  `next` and asks with `after` for the rest. `store` changes when the store is replaced (numbers
+  start again): a caller that sees another `store` starts from `after=0`.
+- `log.denials` and `log.denials_per_client` bound what is kept; the oldest go first (per
+  client first, so from the middle of the sequence). A gap between `after` and the first record,
+  or between two records, is that many records dropped by the limits. `oldest` is the first
+  number still kept.
 - Records are written in batches off the request path. When the queue is full or the store
-  fails, a `dropped` record with the number of records lost takes their place.
+  fails, a `dropped` record with the number of records lost takes their place (it has no client
+  and counts against the limits like traffic from no client). Records still queued when the
+  proxy stops are lost without one.
+- Strings longer than 1024 bytes are cut (ending with `…`) and lists keep their first 32 items,
+  so the limits bound the store's size too. The `seq` inside `record` is the request log's
+  number, which starts again when the proxy restarts; the denial's own number is the outer
+  `seq`.
 - With `wait`, the call waits up to that many seconds (at most 60) for a record after `after`.
 
 ## Refusal codes

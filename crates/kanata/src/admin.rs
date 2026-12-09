@@ -101,6 +101,7 @@ const CAPABILITIES: &[&str] = &[
     "denials",
     "private.own",
     "warnings.inject-overlap",
+    "warnings.rewrite-overlap",
     "reach.target",
 ];
 

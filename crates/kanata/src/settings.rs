@@ -323,8 +323,8 @@ impl Default for Log {
             memory: 1000,
             body_max: 16 * 1024,
             otlp: None,
-            denials: 100_000,
-            denials_per_client: 10_000,
+            denials: 50_000,
+            denials_per_client: 5_000,
         }
     }
 }

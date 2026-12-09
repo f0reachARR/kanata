@@ -14,6 +14,31 @@ use crate::log::{Decision, Event, Record};
 
 /// Records written in one transaction at most.
 const BATCH: usize = 256;
+/// Longest string kept in a record (path, host, SNI, error, ...), in bytes.
+const MAX_TEXT: usize = 1024;
+/// Most items of a list kept in a record (query keys, rules, ...).
+const MAX_ITEMS: usize = 32;
+
+/// The record with long strings and lists cut, so that what a client sends bounds the store by
+/// bytes too, not only by count. Cut strings end with `…`.
+fn bounded(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(s) if s.len() > MAX_TEXT => {
+            let mut end = MAX_TEXT;
+            while !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            s.truncate(end);
+            s.push('…');
+        }
+        serde_json::Value::Array(items) => {
+            items.truncate(MAX_ITEMS);
+            items.iter_mut().for_each(bounded);
+        }
+        serde_json::Value::Object(map) => map.values_mut().for_each(bounded),
+        _ => {}
+    }
+}
 
 #[derive(Default)]
 struct Counters {
@@ -65,9 +90,11 @@ impl Denials {
         if !is_denial(record) {
             return;
         }
-        let Ok(json) = serde_json::to_string(record) else {
+        let Ok(mut value) = serde_json::to_value(record) else {
             return;
         };
+        bounded(&mut value);
+        let json = value.to_string();
         let denial = NewDenial {
             at_ms: now_ms(),
             client: record.client().unwrap_or_default().to_string(),

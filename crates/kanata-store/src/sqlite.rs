@@ -391,14 +391,17 @@ impl Store for SqliteStore {
                  LIMIT ?2",
             )?;
             let records = stmt
-                .query_map(params![after as i64, limit as i64], |r| {
-                    Ok(Denial {
-                        seq: r.get::<_, i64>(0)? as u64,
-                        at_ms: r.get(1)?,
-                        client: r.get(2)?,
-                        record: r.get(3)?,
-                    })
-                })?
+                .query_map(
+                    params![after.min(i64::MAX as u64) as i64, limit as i64],
+                    |r| {
+                        Ok(Denial {
+                            seq: r.get::<_, i64>(0)? as u64,
+                            at_ms: r.get(1)?,
+                            client: r.get(2)?,
+                            record: r.get(3)?,
+                        })
+                    },
+                )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(Denials {
                 store,
