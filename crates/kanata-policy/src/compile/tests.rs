@@ -1010,3 +1010,73 @@ profile = "p"
     let e = &snap.client("c").unwrap().effective;
     assert!(e.rules.iter().any(|r| r.log_body));
 }
+
+const TWO_INJECTS: &str = r#"
+api_version = "v1"
+[secret_sources.env]
+type = "env"
+[secrets.a]
+source = "env"
+ref = "KANATA_A"
+[secrets.b]
+source = "env"
+ref = "KANATA_B"
+[rulesets.one.slots.token]
+placeholder = "one-{id}"
+[[rulesets.one.inject]]
+slot = "token"
+hosts = ["api.example.com"]
+header = "Authorization"
+[rulesets.two.slots.token]
+placeholder = "two-{id}"
+[[rulesets.two.inject]]
+slot = "token"
+hosts = ["*.example.com"]
+header = "authorization"
+[profiles.p]
+rulesets = ["one", "two"]
+secrets = { "one.token" = "a", "two.token" = "b" }
+"#;
+
+#[test]
+fn inject_rules_writing_the_same_header_are_reported() {
+    let (_, report) = ok(TWO_INJECTS);
+    let overlap: Vec<_> = report
+        .warnings
+        .iter()
+        .filter(|i| i.code.as_str() == "inject-overlap")
+        .collect();
+    assert_eq!(overlap.len(), 1, "{:#?}", report.warnings);
+    assert_eq!(overlap[0].rule.as_deref(), Some("two/inject/0"));
+    assert_eq!(overlap[0].related_rule.as_deref(), Some("one/inject/0"));
+    assert_eq!(overlap[0].profiles, vec!["p".to_string()]);
+    // Another header, another host or another port: nothing to report.
+    for other in [
+        TWO_INJECTS.replace("header = \"authorization\"", "header = \"x-other\""),
+        TWO_INJECTS.replace(
+            "hosts = [\"*.example.com\"]",
+            "hosts = [\"api.example.org\"]",
+        ),
+        TWO_INJECTS.replace(
+            "hosts = [\"*.example.com\"]",
+            "hosts = [\"*.example.com\"]\nports = [8443]",
+        ),
+    ] {
+        let (_, report) = ok(&other);
+        assert!(
+            !codes(&report.warnings).contains(&"inject-overlap"),
+            "{other}"
+        );
+    }
+}
+
+#[test]
+fn rewrite_rules_that_partly_overlap_are_reported() {
+    let (_, report) = ok(&REWRITE.replace(
+        "[[rulesets.claude.inject]]",
+        "[[rulesets.claude.rewrite]]\nname = \"again\"\nkind = \"exchange\"\nslot = \"session\"\nhosts = [\"idp.example\", \"other.example\"]\npaths = [\"/oauth/**\"]\n[[rulesets.claude.inject]]",
+    ));
+    let codes = codes(&report.warnings);
+    assert!(codes.contains(&"rewrite-overlap"), "{codes:?}");
+    assert!(!codes.contains(&"rewrite-shadowed"), "{codes:?}");
+}

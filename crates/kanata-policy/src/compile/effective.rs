@@ -402,6 +402,62 @@ fn activate_slot(
     });
 }
 
+/// Where an inject rule writes, to compare rules: header names ignore case.
+fn inject_target(inject: &crate::compile::CompiledInject) -> Option<(InjectIn, String)> {
+    match inject.location {
+        InjectIn::Header => inject
+            .header
+            .as_ref()
+            .map(|h| (InjectIn::Header, h.to_ascii_lowercase())),
+        loc => inject.param.clone().map(|p| (loc, p)),
+    }
+}
+
+/// Two active inject rules that may write the same header or parameter of the same request:
+/// the first in the order of rulesets writes, so the result depends on that order.
+fn check_inject_overlaps(
+    effective: &Effective,
+    report: &mut Report,
+    scope: &dyn Fn(Issue) -> Issue,
+) {
+    let injects = &effective.injects;
+    for (j, later) in injects.iter().enumerate() {
+        let Some(target) = inject_target(later) else {
+            continue;
+        };
+        for earlier in &injects[..j] {
+            let same_place = inject_target(earlier).as_ref() == Some(&target)
+                && lists_overlap(&earlier.hosts, &later.hosts)
+                && earlier.ports.iter().any(|p| later.ports.contains(p))
+                && (earlier.methods.is_empty()
+                    || later.methods.is_empty()
+                    || earlier.methods.iter().any(|m| later.methods.contains(m)))
+                && path::pattern_sets_may_intersect(&earlier.path_patterns, &later.path_patterns);
+            if !same_place {
+                continue;
+            }
+            let (kind, name) = &target;
+            let what = match kind {
+                InjectIn::Header => "header",
+                InjectIn::Query => "query parameter",
+                InjectIn::Body => "body parameter",
+            };
+            report.warn(scope(
+                Issue::new(
+                    IssueCode::InjectOverlap,
+                    format!(
+                        "inject rules {} and {} may write {what} {name} of the same request; {} \
+                         writes it, by the order of rulesets",
+                        earlier.id, later.id, earlier.id
+                    ),
+                )
+                .rule(&later.id)
+                .related(&earlier.id),
+            ));
+        }
+    }
+}
+
 /// Checks that depend on the combination of rulesets (one client or profile).
 pub(super) fn check_effective(
     effective: &Effective,
@@ -429,6 +485,7 @@ pub(super) fn check_effective(
     }
     check_rewrites(effective, config, report, &scope);
     check_brokers(effective, config, report, &scope);
+    check_inject_overlaps(effective, report, &scope);
     // Slots used by inject rules but without an assignment.
     for rs_name in &effective.rulesets {
         let rs = &config.rulesets[rs_name];

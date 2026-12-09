@@ -564,7 +564,8 @@ method) and makes its slot active; the slot's placeholders may go to the request
 Validation refuses a sign rule that may own an exchange's requests, a slot with `fields` assigned
 a secret from a source other than `grpc`, a `passthrough` or `tunnel`
 rule on a rewrite host, and another slot assigned the same source and `ref`; it warns about rewrite
-rules that never own a request (`rewrite-shadowed`) and rewrite rules in monitor profiles.
+rules that never own a request (`rewrite-shadowed`), rewrite rules that may own some of the
+same requests (`rewrite-overlap`) and rewrite rules in monitor profiles.
 
 #### Broker rules (`broker`)
 
@@ -725,6 +726,8 @@ Errors stop a change. Warnings have stable codes; kanata never refuses a change 
 | `unused-ruleset` | No profile or client uses the ruleset |
 | `unassigned-slot` | An inject rule's slot has no secret |
 | `wildcard-inject` | An inject rule uses a wildcard host |
+| `inject-overlap` | Two inject rules of a client or profile may write the same header (case ignored) or parameter of the same request: the first in the order of rulesets writes |
+| `rewrite-overlap` | Two rewrite rules of the same kind may own the same requests without one covering the other: the first in the order of rulesets owns them |
 | `header-allowlist-empty` | A restrict rule's `headers` is empty: every header the client sent is removed |
 | `assignment-shadowed` | An assignment entry never matches |
 | `nested-client-delete` | Addresses a client loses (removed, or a range removed) fall to an outer client |

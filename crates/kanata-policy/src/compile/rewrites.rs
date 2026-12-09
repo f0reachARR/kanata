@@ -225,6 +225,19 @@ fn check_earlier_rewrites(
                 .rule(&rw.id)
                 .related(&earlier.id),
             ));
+        } else {
+            report.warn(scope(
+                Issue::new(
+                    IssueCode::RewriteOverlap,
+                    format!(
+                        "rewrite rules {} and {} may own the same requests; {} owns them, by the \
+                         order of rulesets",
+                        earlier.id, rw.id, earlier.id
+                    ),
+                )
+                .rule(&rw.id)
+                .related(&earlier.id),
+            ));
         }
     }
 }
