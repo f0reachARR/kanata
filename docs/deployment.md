@@ -232,8 +232,9 @@ API, the caller should check:
   values in memory briefly, it is not a guarantee.
 - **Addresses the proxy host gains later.** The proxy reads its own addresses at start. An
   address added afterwards (a tap or veth per new VM, for example) is only private, so an
-  `allow_private` rule matching it reaches the proxy host. Restart the proxy after adding
-  interfaces, or keep `allow_private` rules to exact hosts.
+  `allow_private` rule matching it reaches the proxy host. Declare the range such addresses
+  come from in `private.own`, restart the proxy after adding interfaces, or keep
+  `allow_private` rules to exact hosts.
 - **Files changed while they are read.** `file` sources and token files are checked against
   `secrets.file_refs` after resolving symbolic links, and then read by their path. Someone who
   can write to an allowed directory can swap a link in between, so only the proxy's user and root

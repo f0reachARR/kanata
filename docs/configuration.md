@@ -68,6 +68,9 @@ rate_per_client = 100.0     # queries per second, over all DNS listeners
 # Internal ranges reachable by `allow_private` rules even though they are loopback, link-local
 # or the proxy's own addresses (private ranges need only `allow_private`).
 allow = []
+# Ranges that are the proxy host's own besides its interfaces' addresses at start, for example
+# the host side of links created per VM later: refused like the proxy's own addresses.
+own = []
 
 [secrets]
 file_refs = ["/etc/kanata/secrets/"]   # directories `file` sources and token files may read (symbolic links are resolved)

@@ -229,6 +229,10 @@ pub struct Private {
     /// Internal ranges that may be reached anyway (loopback, link-local and the proxy's own
     /// addresses are only reachable when listed here, and then only for `allow_private` rules).
     pub allow: Vec<IpNet>,
+    /// Ranges that belong to the proxy host besides the addresses its interfaces have at start,
+    /// for example the host side of a link created for each new VM. They are treated as the
+    /// proxy's own addresses: reachable only when also listed in `allow`.
+    pub own: Vec<IpNet>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

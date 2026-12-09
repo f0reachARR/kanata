@@ -58,6 +58,8 @@ pub enum AddressClass {
 pub struct AddressPolicy {
     allow: Vec<IpNet>,
     own: Vec<IpAddr>,
+    /// Declared in the settings (`private.own`): the host's even if no interface has them yet.
+    own_ranges: Vec<IpNet>,
     fake: Vec<IpNet>,
 }
 
@@ -126,6 +128,7 @@ impl AddressPolicy {
         Self {
             allow: settings.private.allow.clone(),
             own: own_addresses(),
+            own_ranges: settings.private.own.clone(),
             fake,
         }
     }
@@ -138,7 +141,7 @@ impl AddressPolicy {
         if self.fake.iter().any(|n| n.contains(&ip)) {
             return AddressClass::Forbidden;
         }
-        if self.own.contains(&ip) {
+        if self.own.contains(&ip) || self.own_ranges.iter().any(|n| n.contains(&ip)) {
             return AddressClass::Special;
         }
         RANGES
@@ -522,8 +525,25 @@ mod tests {
         AddressPolicy {
             allow: allow.iter().map(|a| a.parse().unwrap()).collect(),
             own: vec!["192.0.2.10".parse().unwrap()],
+            own_ranges: vec!["10.77.0.0/16".parse().unwrap()],
             fake: vec!["198.18.0.0/15".parse().unwrap()],
         }
+    }
+
+    #[test]
+    fn declared_own_ranges_are_the_proxys_own() {
+        // Private otherwise, so an allow_private rule would reach it.
+        assert_eq!(policy(&[]).classify(ip("10.78.0.1")), AddressClass::Private);
+        for addr in ["10.77.0.1", "10.77.200.2", "::ffff:10.77.3.1"] {
+            assert_eq!(
+                policy(&[]).classify(ip(addr)),
+                AddressClass::Special,
+                "{addr}"
+            );
+            assert!(!policy(&[]).allowed(ip(addr), true), "{addr}");
+        }
+        // Listed in `allow` too: reachable, as for the interfaces' own addresses.
+        assert!(policy(&["10.77.5.0/24"]).allowed(ip("10.77.5.1"), true));
     }
 
     fn ip(s: &str) -> IpAddr {
