@@ -44,6 +44,10 @@ pub struct Destination {
     /// Also over plain HTTP.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub plaintext: bool,
+    /// Where in the request an inject rule writes the value: `header <name>` (lower case),
+    /// `query <param>` or `body <param>`. Absent for rules whose broker writes the request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
     /// The assignment conditions under which this secret is the one chosen.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub when: BTreeMap<String, String>,
@@ -62,6 +66,7 @@ impl Destination {
             && self.methods == other.methods
             && self.paths == other.paths
             && self.plaintext == other.plaintext
+            && self.target == other.target
     }
 }
 
@@ -94,6 +99,18 @@ pub struct ReachGrowth {
     pub client: String,
     pub secret: String,
     pub added: Vec<Destination>,
+}
+
+fn inject_target(inject: &crate::compile::CompiledInject) -> Option<String> {
+    use crate::config::InjectIn;
+    match inject.location {
+        InjectIn::Header => inject
+            .header
+            .as_ref()
+            .map(|h| format!("header {}", h.to_ascii_lowercase())),
+        InjectIn::Query => inject.param.as_ref().map(|p| format!("query {p}")),
+        InjectIn::Body => inject.param.as_ref().map(|p| format!("body {p}")),
+    }
 }
 
 impl Effective {
@@ -151,6 +168,7 @@ impl Effective {
                         methods: inject.methods.clone(),
                         paths: inject.paths.clone(),
                         plaintext: inject.plaintext,
+                        target: inject_target(inject),
                         when: BTreeMap::new(),
                         denied: is_denied,
                     },
@@ -180,6 +198,7 @@ impl Effective {
                             methods: vec![],
                             paths: vec![],
                             plaintext: !route.tls,
+                            target: inject_target(inject),
                             when: BTreeMap::new(),
                             denied: false,
                         },
@@ -201,6 +220,7 @@ impl Effective {
                         methods: vec![],
                         paths: rw.paths.clone(),
                         plaintext: false,
+                        target: None,
                         when: BTreeMap::new(),
                         denied: is_denied,
                     },
@@ -224,6 +244,7 @@ impl Effective {
                         methods: vec![],
                         paths: broker.paths.clone(),
                         plaintext: false,
+                        target: None,
                         when: BTreeMap::new(),
                         denied: is_denied,
                     },
@@ -263,6 +284,7 @@ impl Effective {
                             methods: vec![],
                             paths: broker.paths.clone(),
                             plaintext: false,
+                            target: inject_target(inject),
                             when: BTreeMap::new(),
                             denied: false,
                         },
@@ -454,6 +476,37 @@ profile = "p"
         );
         assert_eq!(reach.secrets[4].destinations[0].via, Via::Rewrite);
         assert_eq!(reach.routes[0].to, "https://cache.internal/registry");
+    }
+
+    #[test]
+    fn growth_includes_another_header_on_the_same_host() {
+        let old = testutil::snapshot(CONFIG, &settings());
+        // The same token, also written into another header of the same host.
+        let new = testutil::snapshot(
+            &CONFIG.replace(
+                "[[rulesets.github.deny]]",
+                "[[rulesets.github.inject]]\nslot = \"token\"\nhosts = [\"api.github.com\"]\nheader = \"X-Forwarded-Token\"\n[[rulesets.github.deny]]",
+            ),
+            &settings(),
+        );
+        let growth = reach_growth(Some(&old), &new);
+        assert_eq!(growth.len(), 1, "{growth:#?}");
+        assert_eq!(growth[0].secret, "gh");
+        let added: Vec<_> = growth[0]
+            .added
+            .iter()
+            .map(|d| d.target.as_deref())
+            .collect();
+        assert!(
+            added.contains(&Some("header x-forwarded-token")),
+            "{added:?}"
+        );
+        assert!(!added.contains(&Some("header authorization")), "{added:?}");
+        let e = testutil::effective(CONFIG, &settings(), "c");
+        assert_eq!(
+            e.reach().secrets[0].destinations[0].target.as_deref(),
+            Some("header authorization")
+        );
     }
 
     #[test]

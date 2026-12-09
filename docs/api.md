@@ -64,7 +64,10 @@ A successful change returns:
 ```
 
 `reach_growth` lists, per client and secret, the destinations a secret's real value gains with
-the change (see the reach below), including destinations a removed deny no longer covers.
+the change (see the reach below), including destinations a removed deny no longer covers. A
+destination includes where an inject rule writes the value (`target`, such as
+`header authorization`), so writing a secret into another header of a host it already reaches
+is growth too.
 Callers may require confirmation when it is not empty.
 
 ## Checking before changing

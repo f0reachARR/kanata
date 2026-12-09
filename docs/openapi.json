@@ -2259,6 +2259,7 @@
           "invalid-name",
           "invalid-path",
           "invalid-placeholder",
+          "inject-overlap",
           "invalid-port",
           "invalid-route",
           "invalid-slot",
@@ -2273,6 +2274,7 @@
           "rewrite-assignment",
           "rewrite-in-monitor",
           "rewrite-kind-overlap",
+          "rewrite-overlap",
           "rewrite-shadowed",
           "rewrite-shared-target",
           "route-conflict",
@@ -2394,6 +2396,13 @@
           "plaintext": {
             "type": "boolean",
             "description": "Also over plain HTTP."
+          },
+          "target": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where in the request an inject rule writes the value: `header <name>` (lower case),\n`query <param>` or `body <param>`. Absent for rules whose broker writes the request."
           },
           "when": {
             "type": "object",
