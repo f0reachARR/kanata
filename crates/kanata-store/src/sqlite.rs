@@ -9,7 +9,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use tokio::sync::watch;
 
 use crate::{
-    Committed, Error, Event, FakeIp, NewCommit, NodeStatus, PlaceholderKey, Result, Store,
+    Committed, Denial, DenialLimits, Denials, Error, Event, FakeIp, NewCommit, NewDenial,
+    NodeStatus, PlaceholderKey, Result, Store,
 };
 
 /// How many past configurations keep their content.
@@ -45,12 +46,27 @@ CREATE TABLE IF NOT EXISTS nodes (
     generation INTEGER NOT NULL,
     at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+INSERT OR IGNORE INTO meta (key, value) VALUES ('store_id', lower(hex(randomblob(16))));
+CREATE TABLE IF NOT EXISTS denials (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    at_ms INTEGER NOT NULL,
+    client TEXT NOT NULL,
+    record TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS denials_client ON denials (client, seq);
 "#;
 
 pub struct SqliteStore {
     conn: Arc<Mutex<Connection>>,
     /// The latest sequence number, to wake up watchers.
     latest: Arc<watch::Sender<u64>>,
+    /// The latest denial's number, to wake up readers.
+    denials_latest: Arc<watch::Sender<u64>>,
+    store_id: String,
 }
 
 fn backend(e: impl std::fmt::Display) -> Error {
@@ -128,9 +144,19 @@ impl SqliteStore {
         let latest: u64 = conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| {
             r.get::<_, i64>(0)
         })? as u64;
+        let denials_latest: u64 =
+            conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM denials", [], |r| {
+                r.get::<_, i64>(0)
+            })? as u64;
+        let store_id: String =
+            conn.query_row("SELECT value FROM meta WHERE key = 'store_id'", [], |r| {
+                r.get(0)
+            })?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             latest: Arc::new(watch::Sender::new(latest)),
+            denials_latest: Arc::new(watch::Sender::new(denials_latest)),
+            store_id,
         })
     }
 
@@ -301,6 +327,84 @@ impl Store for SqliteStore {
             let seq = conn.last_insert_rowid() as u64;
             notify(&latest, seq);
             Ok(seq)
+        })
+        .await
+    }
+
+    async fn denials_append(&self, batch: Vec<NewDenial>, limits: DenialLimits) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let latest = self.denials_latest.clone();
+        self.with(move |conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let mut clients = std::collections::BTreeSet::new();
+            for d in &batch {
+                tx.execute(
+                    "INSERT INTO denials (at_ms, client, record) VALUES (?1, ?2, ?3)",
+                    params![d.at_ms, d.client, d.record],
+                )?;
+                clients.insert(d.client.clone());
+            }
+            let seq = tx.last_insert_rowid() as u64;
+            for client in clients {
+                tx.execute(
+                    "DELETE FROM denials WHERE client = ?1 AND seq <= (SELECT seq FROM denials \
+                     WHERE client = ?1 ORDER BY seq DESC LIMIT 1 OFFSET ?2)",
+                    params![client, limits.per_client as i64],
+                )?;
+            }
+            tx.execute(
+                "DELETE FROM denials WHERE seq <= (SELECT seq FROM denials ORDER BY seq DESC \
+                 LIMIT 1 OFFSET ?1)",
+                [limits.total as i64],
+            )?;
+            tx.commit()?;
+            notify(&latest, seq);
+            Ok(())
+        })
+        .await
+    }
+
+    async fn denials(
+        &self,
+        after: u64,
+        limit: usize,
+        wait: Option<std::time::Duration>,
+    ) -> Result<Denials> {
+        if let Some(wait) = wait {
+            let mut rx = self.denials_latest.subscribe();
+            // Timing out is an empty answer, not an error.
+            let _ = tokio::time::timeout(wait, rx.wait_for(|latest| *latest > after)).await;
+        }
+        let store = self.store_id.clone();
+        self.with(move |conn| {
+            // Numbers are never reused (AUTOINCREMENT): with nothing kept, the next one.
+            let oldest: u64 = conn.query_row(
+                "SELECT COALESCE((SELECT MIN(seq) FROM denials), \
+                 (SELECT seq FROM sqlite_sequence WHERE name = 'denials') + 1, 1)",
+                [],
+                |r| r.get::<_, i64>(0),
+            )? as u64;
+            let mut stmt = conn.prepare(
+                "SELECT seq, at_ms, client, record FROM denials WHERE seq > ?1 ORDER BY seq \
+                 LIMIT ?2",
+            )?;
+            let records = stmt
+                .query_map(params![after as i64, limit as i64], |r| {
+                    Ok(Denial {
+                        seq: r.get::<_, i64>(0)? as u64,
+                        at_ms: r.get(1)?,
+                        client: r.get(2)?,
+                        record: r.get(3)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(Denials {
+                store,
+                oldest,
+                records,
+            })
         })
         .await
     }
@@ -582,6 +686,88 @@ mod tests {
             change: "test".into(),
             purge_clients: vec![],
         }
+    }
+
+    fn denial(client: &str, n: i64) -> NewDenial {
+        NewDenial {
+            at_ms: n,
+            client: client.into(),
+            record: format!("{{\"n\":{n}}}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn denials_are_numbered_kept_within_limits_and_read_after_a_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        let store = SqliteStore::open(&path).unwrap();
+        let limits = DenialLimits {
+            total: 5,
+            per_client: 3,
+        };
+        let empty = store.denials(0, 10, None).await.unwrap();
+        assert_eq!((empty.oldest, empty.records.len()), (1, 0));
+        let id = empty.store.clone();
+        store
+            .denials_append((1..=4).map(|n| denial("a", n)).collect(), limits)
+            .await
+            .unwrap();
+        // Per client: a keeps its last 3.
+        let page = store.denials(0, 10, None).await.unwrap();
+        let seqs: Vec<u64> = page.records.iter().map(|d| d.seq).collect();
+        assert_eq!(seqs, [2, 3, 4]);
+        assert_eq!(page.oldest, 2);
+        store
+            .denials_append((5..=7).map(|n| denial("b", n)).collect(), limits)
+            .await
+            .unwrap();
+        // In total: the last 5 of all.
+        let page = store.denials(0, 10, None).await.unwrap();
+        let seqs: Vec<u64> = page.records.iter().map(|d| d.seq).collect();
+        assert_eq!(seqs, [3, 4, 5, 6, 7]);
+        // After a cursor, in pages.
+        let page = store.denials(4, 2, None).await.unwrap();
+        let seqs: Vec<u64> = page.records.iter().map(|d| d.seq).collect();
+        assert_eq!(seqs, [5, 6]);
+        assert_eq!(page.records[0].client, "b");
+        assert_eq!(page.records[0].record, "{\"n\":5}");
+
+        // A reader waiting at the end is woken by the next one.
+        let waiting = std::sync::Arc::new(SqliteStore::open(&path).unwrap());
+        let w = waiting.clone();
+        let wait = tokio::spawn(async move {
+            w.denials(7, 10, Some(std::time::Duration::from_secs(5)))
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        waiting
+            .denials_append(vec![denial("a", 8)], limits)
+            .await
+            .unwrap();
+        let page = wait.await.unwrap().unwrap();
+        assert_eq!(page.records.iter().map(|d| d.seq).collect::<Vec<_>>(), [8]);
+        // Nothing new: an empty answer after the wait.
+        let page = store
+            .denials(8, 10, Some(std::time::Duration::from_millis(50)))
+            .await
+            .unwrap();
+        assert!(page.records.is_empty());
+
+        // Reopened: the same store, numbers go on.
+        drop(store);
+        drop(waiting);
+        let store = SqliteStore::open(&path).unwrap();
+        let page = store.denials(0, 10, None).await.unwrap();
+        assert_eq!(page.store, id);
+        store
+            .denials_append(vec![denial("a", 9)], limits)
+            .await
+            .unwrap();
+        let page = store.denials(8, 10, None).await.unwrap();
+        assert_eq!(page.records[0].seq, 9);
+        // Another file: another store.
+        let other = SqliteStore::open(&dir.path().join("other.db")).unwrap();
+        assert_ne!(other.denials(0, 1, None).await.unwrap().store, id);
     }
 
     #[tokio::test]

@@ -257,6 +257,11 @@ pub struct Log {
     pub body_max: usize,
     /// Export every record to an OpenTelemetry collector as well.
     pub otlp: Option<Otlp>,
+    /// Refused requests and connections kept in the store for `GET /v1/denials`, in total
+    /// (0: not kept).
+    pub denials: usize,
+    /// At most this many of them per client (the oldest go first).
+    pub denials_per_client: usize,
 }
 
 /// OTLP log export (`[log.otlp]`).
@@ -318,6 +323,8 @@ impl Default for Log {
             memory: 1000,
             body_max: 16 * 1024,
             otlp: None,
+            denials: 100_000,
+            denials_per_client: 10_000,
         }
     }
 }

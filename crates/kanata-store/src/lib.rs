@@ -86,6 +86,43 @@ pub struct FakeIp {
     pub last_used: i64,
 }
 
+/// A refused request or connection to keep (its log record without bodies, as JSON).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewDenial {
+    /// Milliseconds since the epoch.
+    pub at_ms: i64,
+    /// The client's name (empty for traffic from no client).
+    pub client: String,
+    pub record: String,
+}
+
+/// A kept denial, numbered by the store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Denial {
+    pub seq: u64,
+    pub at_ms: i64,
+    pub client: String,
+    pub record: String,
+}
+
+/// Denials after a cursor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Denials {
+    /// The store's identity: numbers start again in another store.
+    pub store: String,
+    /// The first number still kept (older ones were dropped by the limits); the next number to
+    /// be assigned when nothing is kept.
+    pub oldest: u64,
+    pub records: Vec<Denial>,
+}
+
+/// How many denials to keep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DenialLimits {
+    pub total: usize,
+    pub per_client: usize,
+}
+
 /// How far each proxy has got (for several proxies sharing a store).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeStatus {
@@ -174,4 +211,17 @@ pub trait Store: Send + Sync + 'static {
     async fn report_applied(&self, node: &str, generation: u64) -> Result<()>;
 
     async fn nodes(&self) -> Result<Vec<NodeStatus>>;
+
+    /// Keeps denials, numbered in order, and drops the oldest beyond `limits` (per client, then
+    /// in total) in the same transaction.
+    async fn denials_append(&self, batch: Vec<NewDenial>, limits: DenialLimits) -> Result<()>;
+
+    /// Up to `limit` denials numbered after `after`, oldest first. With `wait`, waits that long
+    /// for one when there is none yet.
+    async fn denials(
+        &self,
+        after: u64,
+        limit: usize,
+        wait: Option<std::time::Duration>,
+    ) -> Result<Denials>;
 }

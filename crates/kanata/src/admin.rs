@@ -98,6 +98,10 @@ const CAPABILITIES: &[&str] = &[
     "history",
     "openapi",
     "admin.mtls",
+    "denials",
+    "private.own",
+    "warnings.inject-overlap",
+    "reach.target",
 ];
 
 mod config;
@@ -116,7 +120,7 @@ pub use placeholders::RegisterInput;
 use config::{delete_resource, get_config, get_resource, list_resources, put_config, put_resource};
 use evaluate::{assertion_keys, effective, evaluate, reach, validate};
 use history::{history, history_version, nodes, rollback};
-use logs::logs;
+use logs::{denials, logs};
 use placeholders::{list_placeholders, register_placeholder};
 use secrets::{list_secrets, refresh_secret};
 
@@ -148,6 +152,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/v1/secrets", get(list_secrets))
         .route("/v1/secrets/{name}/refresh", post(refresh_secret))
         .route("/v1/logs", get(logs))
+        .route("/v1/denials", get(denials))
         .route("/v1/{kind}", get(list_resources))
         .route(
             "/v1/{kind}/{name}",

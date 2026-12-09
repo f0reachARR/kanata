@@ -128,6 +128,31 @@ with `follow`, keeps streaming. Bodies logged by `log_body` are left out (only t
 `admin.metrics`. The proxy is ready when its configuration is usable and its listeners are up; a
 secret source being down does not make it unready.
 
+## Denials
+
+`GET /v1/denials?after=&limit=&wait=` returns refused requests and connections (the records
+`GET /v1/logs` shows with `decision=blocked`, without bodies) kept in the store, numbered in
+order:
+
+```json
+{ "store": "5f0c...", "oldest": 118, "next": 120,
+  "records": [ { "seq": 119, "at_ms": 1765330000000, "client": "ws-12",
+                 "record": { "event": "request", "decision": "blocked", "reason": "not-allowed", "...": "..." } },
+               { "seq": 120, "at_ms": 1765330000500, "client": null,
+                 "record": { "event": "dropped", "count": 3 } } ] }
+```
+
+Unlike the request log and `GET /v1/logs`, nothing is dropped silently:
+
+- Numbers survive restarts and are never reused. A caller keeps `next` and asks with `after`
+  for the rest. `store` changes when the store is replaced (numbers start again): a caller that
+  sees another `store` starts from `after=0`.
+- `log.denials` and `log.denials_per_client` bound what is kept; the oldest go first. A caller
+  whose cursor is before `oldest - 1` missed those.
+- Records are written in batches off the request path. When the queue is full or the store
+  fails, a `dropped` record with the number of records lost takes their place.
+- With `wait`, the call waits up to that many seconds (at most 60) for a record after `after`.
+
 ## Refusal codes
 
 Blocked requests are answered with this JSON and the header `x-kanata-reason`:

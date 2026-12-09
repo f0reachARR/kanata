@@ -310,6 +310,21 @@ pub fn document() -> Value {
         }}),
     );
     path(
+        "/v1/denials",
+        json!({ "get": {
+            "summary": "Refused requests and connections kept in the store, after a cursor",
+            "parameters": [
+                param("after", "query", "Records numbered after this one.", json!({ "type": "integer", "default": 0 })),
+                param("limit", "query", "At most this many (1 to 1000).", json!({ "type": "integer", "default": 100 })),
+                param("wait", "query", "Seconds to wait for a record when there is none yet (at most 60).", json!({ "type": "integer", "default": 0 })),
+            ],
+            "responses": {
+                "200": ok("Records, oldest first.", object("`store`, `oldest`, `next`, `records` (`seq`, `at_ms`, `client`, `record`)")),
+                "404": error("Denials are not kept (`log.denials = 0`)."),
+            },
+        }}),
+    );
+    path(
         "/v1/history",
         json!({ "get": {
             "summary": "Past generations",

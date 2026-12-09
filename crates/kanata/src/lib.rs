@@ -5,6 +5,7 @@ pub mod assertion;
 pub mod body;
 pub mod ca;
 pub mod cli;
+pub mod denials;
 pub mod dns;
 pub mod handler;
 pub mod health;

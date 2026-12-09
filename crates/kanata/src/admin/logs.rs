@@ -65,3 +65,53 @@ pub(super) async fn logs(State(app): State<Arc<App>>, Query(q): Query<LogQuery>)
     let stream = futures_util::StreamExt::chain(first, rest);
     (headers, Body::from_stream(stream)).into_response()
 }
+
+#[derive(Deserialize)]
+pub(super) struct DenialQuery {
+    #[serde(default)]
+    after: u64,
+    #[serde(default = "default_limit")]
+    limit: usize,
+    /// Seconds to wait for a denial when there is none after `after` yet (at most 60).
+    #[serde(default)]
+    wait: u64,
+}
+
+/// Refusals kept in the store, after a cursor (`log.denials`).
+pub(super) async fn denials(State(app): State<Arc<App>>, Query(q): Query<DenialQuery>) -> Response {
+    if !app.logger.keeps_denials() {
+        return error(
+            StatusCode::NOT_FOUND,
+            "denials are not kept (log.denials = 0)",
+        );
+    }
+    let wait = (q.wait > 0).then(|| std::time::Duration::from_secs(q.wait.min(60)));
+    let page = match app
+        .store
+        .denials(q.after, q.limit.clamp(1, 1000), wait)
+        .await
+    {
+        Ok(page) => page,
+        Err(e) => return unavailable(e),
+    };
+    let next = page.records.last().map_or(q.after, |d| d.seq);
+    let records: Vec<Value> = page
+        .records
+        .into_iter()
+        .map(|d| {
+            json!({
+                "seq": d.seq,
+                "at_ms": d.at_ms,
+                "client": (!d.client.is_empty()).then_some(d.client),
+                "record": serde_json::from_str::<Value>(&d.record).unwrap_or(Value::Null),
+            })
+        })
+        .collect();
+    Json(json!({
+        "store": page.store,
+        "oldest": page.oldest,
+        "next": next,
+        "records": records,
+    }))
+    .into_response()
+}

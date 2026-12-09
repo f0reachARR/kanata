@@ -793,6 +793,66 @@
         }
       }
     },
+    "/v1/denials": {
+      "get": {
+        "summary": "Refused requests and connections kept in the store, after a cursor",
+        "parameters": [
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "description": "Records numbered after this one.",
+            "schema": {
+              "type": "integer",
+              "default": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "At most this many (1 to 1000).",
+            "schema": {
+              "type": "integer",
+              "default": 100
+            }
+          },
+          {
+            "name": "wait",
+            "in": "query",
+            "required": false,
+            "description": "Seconds to wait for a record when there is none yet (at most 60).",
+            "schema": {
+              "type": "integer",
+              "default": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "`store`, `oldest`, `next`, `records` (`seq`, `at_ms`, `client`, `record`)"
+                }
+              }
+            },
+            "description": "Records, oldest first."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Denials are not kept (`log.denials = 0`)."
+          }
+        }
+      }
+    },
     "/v1/history": {
       "get": {
         "summary": "Past generations",

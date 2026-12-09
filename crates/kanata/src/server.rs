@@ -78,6 +78,19 @@ pub async fn start(settings: Settings) -> Result<Running> {
         logger = logger.with_otlp(otlp);
         otlp_task = Some(task);
     }
+    let mut denials_task = None;
+    if settings.log.denials > 0 {
+        let (denials, task) = crate::denials::Denials::start(
+            store.clone(),
+            kanata_store::DenialLimits {
+                total: settings.log.denials,
+                per_client: settings.log.denials_per_client.max(1),
+            },
+            4096,
+        );
+        logger = logger.with_denials(denials);
+        denials_task = Some(task);
+    }
     let logger = Arc::new(logger);
     let upstream = upstream::Upstream::new(&settings)?;
     let fake_ip = (settings.dns.mode == kanata_policy::DnsMode::FakeIp).then(|| {
@@ -99,6 +112,9 @@ pub async fn start(settings: Settings) -> Result<Running> {
     let mut tasks = Tasks::default();
     if let Some(task) = otlp_task {
         tasks.spawn("exporting logs over OTLP", task);
+    }
+    if let Some(task) = denials_task {
+        tasks.spawn("keeping denials", task);
     }
     tasks.spawn("watching the store", app.clone().watch_store());
     source::startup(&app).await?;

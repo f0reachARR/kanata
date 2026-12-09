@@ -470,6 +470,8 @@ pub struct Logger {
     follow: broadcast::Sender<Arc<Record>>,
     /// Every record is also exported here (`log.otlp`).
     otlp: Option<crate::otlp::Otlp>,
+    /// Refusals are also kept in the store (`log.denials`).
+    denials: Option<crate::denials::Denials>,
 }
 
 /// The current time as RFC 3339 with milliseconds.
@@ -516,6 +518,7 @@ impl Logger {
             seq: AtomicU64::new(1),
             follow: broadcast::Sender::new(1024),
             otlp: None,
+            denials: None,
         })
     }
 
@@ -525,10 +528,24 @@ impl Logger {
         self
     }
 
-    /// The OTLP export counters as Prometheus text (nothing without export).
+    /// Keeps refusals in the store as well.
+    pub fn with_denials(mut self, denials: crate::denials::Denials) -> Self {
+        self.denials = Some(denials);
+        self
+    }
+
+    /// Whether refusals are kept in the store.
+    pub fn keeps_denials(&self) -> bool {
+        self.denials.is_some()
+    }
+
+    /// The OTLP export and denial counters as Prometheus text.
     pub fn render_otlp(&self, out: &mut String) {
         if let Some(otlp) = &self.otlp {
             otlp.render(out);
+        }
+        if let Some(denials) = &self.denials {
+            denials.render(out);
         }
     }
 
@@ -574,6 +591,9 @@ impl Logger {
             }
             _ => record,
         };
+        if let Some(denials) = &self.denials {
+            denials.offer(&record);
+        }
         let client = record.event.client().unwrap_or("-").to_string();
         {
             let mut memory = self.memory.lock().expect("lock");

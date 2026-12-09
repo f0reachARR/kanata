@@ -81,6 +81,8 @@ file = "/var/log/kanata/requests.jsonl"  # standard output when omitted; reopene
 audit = "/var/log/kanata/audit.jsonl"
 memory = 1000                            # recent records per client for GET /v1/logs
 body_max = 16384                         # bytes of a body logged by `log_body` (at most limits.body_scan)
+denials = 100000                         # refusals kept in the store for GET /v1/denials (0: none)
+denials_per_client = 10000               # of which at most this many per client
 
 # Every record (requests, connections, DNS, audit) is also sent to an OpenTelemetry collector.
 # [log.otlp]
